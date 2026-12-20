@@ -1,5 +1,7 @@
 # Mesa NVK for macOS Apple Silicon (`mesa-nvk-macos`)
 
+> **Full Setup Guide:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete end-to-end hardware, macOS/Recovery OS, firmware, Mesa NVK, and Windows gaming setup guide.
+
 Fork of Mesa 27.0-devel adding a native macOS Apple Silicon backend (`nvkmd/nvgpu/`) to **NVK** (the open-source NVIDIA Vulkan 1.4 driver) backed by [`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext).
 
 Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `sm_120`, 12 GB GDDR7)** connected over USB4 / PCIe Gen4 x4 on macOS 15.6 Apple Silicon.
@@ -15,8 +17,11 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `sm_120`, 12 GB GDD
 * **Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_ray_tracing_pipeline`):**
   * Complete BVH build/encode (`src/nouveau/vulkan/bvh/`), ray-query lowering (`nvk_nir_lower_ray_queries.c`), and monolithic SBT ray-tracing pipeline compiler (`nvk_rt_pipeline.c`) with RayGen, ClosestHit, AnyHit, Miss, Intersection, Callable, `shaderRecordEXT`, `VK_KHR_pipeline_library`, and `vkCmdTraceRaysIndirectKHR`.
   * Exposes `VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR` (enabling **DX12 RaytracingTier 1.1 / DXR 1.1** under VKD3D-Proton 3.2).
-* **Hardware Video Decode (`NVDEC0`):**
-  * Vulkan Video H.264 decode wired through Blackwell NVDEC0 (`0xCFB0`).
+  * Adds **Opacity Micromap** (`VK_EXT_opacity_micromap`) and **Shader Execution Reordering** (`VK_NV_ray_tracing_invocation_reorder`).
+* **Modern Gaming, ML & Latency Extensions:**
+  * **Low Latency 2** (`VK_NV_low_latency2`), **DLSS / Cubin binary import** (`VK_NVX_binary_import`), **Optical Flow** (`VK_NV_optical_flow`, compute path with `OFA0` broker channel), **FP8** (`VK_EXT_shader_float8`), and **Cooperative Matrix 2**.
+* **Hardware Video (`NVDEC0`):**
+  * Vulkan Video H.264 / HEVC / AV1 (`-Dvideo-codecs=all`) wired through Blackwell NVDEC0 (`0xCFB0`).
 * **Universal (`arm64` + `x86_64`) Binary Support:**
   * Cross-compiles both `arm64` (native macOS Vulkan apps) and `x86_64` (Rosetta 2 Wine / DXVK / VKD3D-Proton) slices into a single Universal `libvulkan_nouveau.dylib`.
 
@@ -33,6 +38,8 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `sm_120`, 12 GB GDD
 
 ```bash
 export LIBCLANG_PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+export SDKROOT="$(xcrun --show-sdk-path)"
+export PATH="$PWD/.venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:$PATH"
 
 # 1. Native macOS arm64 build
 meson setup build-macos \
@@ -40,7 +47,7 @@ meson setup build-macos \
   -Dgallium-drivers= \
   -Dvulkan-drivers=nouveau \
   -Dglx=disabled -Degl=disabled -Dopengl=false \
-  -Dvideo-codecs=h264dec \
+  -Dvideo-codecs=all \
   -Dbuildtype=release
 ninja -C build-macos src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/nouveau/vulkan/libvulkan_nouveau.dylib
 
@@ -52,8 +59,10 @@ meson setup build-macos-x86_64 \
   -Dgallium-drivers= \
   -Dvulkan-drivers=nouveau \
   -Dglx=disabled -Degl=disabled -Dopengl=false \
-  -Dvideo-codecs=h264dec \
+  -Dvideo-codecs=all \
   -Dbuildtype=release
+# If Meson picked system /usr/bin/bison instead of Homebrew bison:
+sed -i '' 's|/usr/bin/bison|/opt/homebrew/opt/bison/bin/bison|g' build-macos-x86_64/build.ninja
 ninja -C build-macos-x86_64 src/nouveau/vulkan/libvulkan_nouveau.dylib
 
 # 3. Combine into a Universal dylib and ad-hoc sign
