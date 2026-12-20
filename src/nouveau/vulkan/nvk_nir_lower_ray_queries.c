@@ -1,0 +1,1188 @@
+/*
+ * Copyright © 2021 Google
+ * Copyright © 2023 Valve Corporation
+ * Copyright © 2026 Antigravity / NVGPU-macOS Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Complete VK_KHR_ray_query NIR lowering for Mesa NVK (compiles natively
+ * to Blackwell sm_120 SASS via Mesa NAK with watertight Woop-Benthin-Wald
+ * ray/triangle intersection and full TLAS->BLAS instance traversal).
+ */
+
+#include "nvk_shader.h"
+#include "bvh/nvk_bvh_defines.h"
+
+#include "compiler/nir/nir_builder.h"
+#include "compiler/spirv/spirv.h"
+#include "util/hash_table.h"
+
+#include <float.h>
+#include <math.h>
+#include <string.h>
+
+typedef struct {
+   nir_variable *variable;
+   unsigned array_length;
+} rq_variable;
+
+struct nvk_ray_flags {
+   nir_def *force_opaque;
+   nir_def *force_not_opaque;
+   nir_def *terminate_on_first_hit;
+   nir_def *no_cull_front;
+   nir_def *no_cull_back;
+   nir_def *no_cull_opaque;
+   nir_def *no_cull_no_opaque;
+   nir_def *no_skip_triangles;
+   nir_def *no_skip_aabbs;
+};
+
+struct nvk_leaf_intersection {
+   nir_def *node_addr;
+   nir_def *primitive_id;
+   nir_def *geometry_id_and_flags;
+   nir_def *opaque;
+};
+
+struct nvk_triangle_intersection {
+   struct nvk_leaf_intersection base;
+   nir_def *t;
+   nir_def *barycentrics;
+   nir_def *frontface;
+};
+
+struct nvk_ray_traversal_vars {
+   nir_deref_instr *tmax;
+   nir_deref_instr *origin;
+   nir_deref_instr *dir;
+   nir_deref_instr *inv_dir;
+   nir_deref_instr *bvh_base;
+   nir_deref_instr *current_node;
+   nir_deref_instr *stack_ptr;
+   nir_deref_instr *stack_base;
+   nir_deref_instr *stack;
+   nir_deref_instr *instance_addr;
+   nir_deref_instr *sbt_offset_and_flags;
+};
+
+struct nvk_ray_traversal_args;
+
+typedef void (*nvk_aabb_intersection_cb)(nir_builder *b,
+                                         struct nvk_leaf_intersection *intersection,
+                                         const struct nvk_ray_traversal_args *args,
+                                         const struct nvk_ray_flags *ray_flags);
+
+typedef void (*nvk_triangle_intersection_cb)(nir_builder *b,
+                                             struct nvk_triangle_intersection *intersection,
+                                             const struct nvk_ray_traversal_args *args,
+                                             const struct nvk_ray_flags *ray_flags);
+
+struct nvk_ray_traversal_args {
+   nir_def *root_bvh_base;
+   nir_def *flags;
+   nir_def *cull_mask;
+   nir_def *origin;
+   nir_def *tmin;
+   nir_def *dir;
+
+   struct nvk_ray_traversal_vars vars;
+   nvk_aabb_intersection_cb aabb_cb;
+   nvk_triangle_intersection_cb triangle_cb;
+   void *data;
+};
+
+static nir_def *
+nvk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translation)
+{
+   nir_def *result_components[3] = {
+      nir_channel(b, matrix[0], 3),
+      nir_channel(b, matrix[1], 3),
+      nir_channel(b, matrix[2], 3),
+   };
+   for (unsigned i = 0; i < 3; ++i) {
+      for (unsigned j = 0; j < 3; ++j) {
+         nir_def *v =
+            nir_fmul(b, nir_channels(b, vec, 1 << j), nir_channels(b, matrix[i], 1 << j));
+         result_components[i] = (translation || j) ? nir_fadd(b, result_components[i], v) : v;
+      }
+   }
+   return nir_vec(b, result_components, 3);
+}
+
+static nir_def *
+nvk_load_node_data(nir_builder *b, nir_def *addr, nir_def **node_data, uint32_t offset)
+{
+   if (offset < NVK_BVH_NODE_PREFETCH_SIZE && node_data)
+      return node_data[offset / 4];
+
+   return nir_load_global(b, 1, 32, nir_iadd_imm(b, addr, offset));
+}
+
+static void
+nvk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **node_data, nir_def **out)
+{
+   unsigned offset = offsetof(struct nvk_bvh_instance_node, wto_matrix);
+   for (unsigned i = 0; i < 3; ++i) {
+      if (node_data) {
+         out[i] = nir_vec4(b,
+            nvk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 0),
+            nvk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 4),
+            nvk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 8),
+            nvk_load_node_data(b, instance_addr, node_data, offset + i * 16 + 12)
+         );
+      } else {
+         out[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, offset + i * 16));
+      }
+   }
+}
+
+static nir_def *
+nvk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index)
+{
+   return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, index * 3 * sizeof(float)));
+}
+
+static nir_def *
+nvk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
+                            nir_def *origin, nir_def *dir, nir_def *inv_dir)
+{
+   const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
+   const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
+
+   nir_variable *distances =
+      nir_variable_create(b->shader, nir_var_shader_temp, vec2_type, "rq_box_dist");
+   nir_store_var(b, distances, nir_imm_vec2(b, INFINITY, INFINITY), 0x3);
+
+   nir_variable *child_indices =
+      nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "rq_box_child");
+   nir_store_var(b, child_indices, nir_imm_ivec2(b, NVK_BVH_INVALID_NODE, NVK_BVH_INVALID_NODE), 0x3);
+
+   inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0.0f), nir_imm_float(b, FLT_MAX), inv_dir);
+
+   for (int i = 0; i < 2; i++) {
+      const uint32_t child_offset = offsetof(struct nvk_bvh_box_node, children[i]);
+      const uint32_t coord_offsets[2] = {
+         offsetof(struct nvk_bvh_box_node, bounds[i].min.x),
+         offsetof(struct nvk_bvh_box_node, bounds[i].max.x),
+      };
+
+      nir_def *child_index = nvk_load_node_data(b, NULL, node_data, child_offset);
+
+      nir_def *node_coords[2] = {
+         nir_vec3(b,
+            nvk_load_node_data(b, NULL, node_data, coord_offsets[0] + 0),
+            nvk_load_node_data(b, NULL, node_data, coord_offsets[0] + 4),
+            nvk_load_node_data(b, NULL, node_data, coord_offsets[0] + 8)
+         ),
+         nir_vec3(b,
+            nvk_load_node_data(b, NULL, node_data, coord_offsets[1] + 0),
+            nvk_load_node_data(b, NULL, node_data, coord_offsets[1] + 4),
+            nvk_load_node_data(b, NULL, node_data, coord_offsets[1] + 8)
+         ),
+      };
+
+      nir_def *min_x = nir_channel(b, node_coords[0], 0);
+      nir_def *min_x_is_not_nan = nir_inot(b, nir_fneu(b, min_x, min_x));
+
+      nir_def *bound0 = nir_fmul(b, nir_fsub(b, node_coords[0], origin), inv_dir);
+      nir_def *bound1 = nir_fmul(b, nir_fsub(b, node_coords[1], origin), inv_dir);
+
+      nir_def *tmin =
+         nir_fmax(b,
+                  nir_fmax(b, nir_fmin(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
+                           nir_fmin(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
+                  nir_fmin(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+
+      nir_def *tmax =
+         nir_fmin(b,
+                  nir_fmin(b, nir_fmax(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
+                           nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
+                  nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+
+      nir_push_if(b,
+                  nir_iand(b, min_x_is_not_nan,
+                           nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
+                                    nir_flt(b, tmin, ray_tmax))));
+      {
+         nir_def *new_child_indices[2] = {child_index, child_index};
+         nir_store_var(b, child_indices, nir_vec(b, new_child_indices, 2), 1u << i);
+
+         nir_def *new_distances[2] = {tmin, tmin};
+         nir_store_var(b, distances, nir_vec(b, new_distances, 2), 1u << i);
+      }
+      nir_pop_if(b, NULL);
+   }
+
+   nir_def *ssa_distances = nir_load_var(b, distances);
+   nir_def *ssa_indices = nir_load_var(b, child_indices);
+   nir_push_if(b, nir_flt(b, nir_channel(b, ssa_distances, 1), nir_channel(b, ssa_distances, 0)));
+   {
+      nir_store_var(b, child_indices,
+                    nir_vec2(b, nir_channel(b, ssa_indices, 1), nir_channel(b, ssa_indices, 0)),
+                    0x3);
+   }
+   nir_pop_if(b, NULL);
+
+   return nir_load_var(b, child_indices);
+}
+
+static nir_def *
+nvk_build_intersect_edge(nir_builder *b, nir_def *v0_x, nir_def *v0_y, nir_def *v1_x, nir_def *v1_y)
+{
+   nir_def *t_x = nir_fsub(b, v1_x, v0_x);
+   nir_def *test_y = nir_feq_imm(b, t_x, 0.0f);
+   nir_def *t_y = nir_fsub(b, v1_y, v0_y);
+   return nir_bcsel(b, test_y, nir_flt_imm(b, t_y, 0.0f), nir_flt_imm(b, t_x, 0.0f));
+}
+
+static nir_def *
+nvk_build_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_def *v2_x)
+{
+   nir_def *edge0 = nir_fsub(b, v1_x, v0_x);
+   nir_def *edge1 = nir_fsub(b, v2_x, v0_x);
+   return nir_iand(b, nir_fle_imm(b, edge0, 0.0f), nir_fgt_imm(b, edge1, 0.0f));
+}
+
+static nir_def *
+nvk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
+                            nir_def *origin, nir_def *dir)
+{
+   const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
+
+   const uint32_t coord_offsets[3] = {
+      offsetof(struct nvk_bvh_triangle_node, coords[0]),
+      offsetof(struct nvk_bvh_triangle_node, coords[1]),
+      offsetof(struct nvk_bvh_triangle_node, coords[2]),
+   };
+
+   nir_def *node_coords[3] = {
+      nir_vec3(b,
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[0] + 0),
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[0] + 4),
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[0] + 8)
+      ),
+      nir_vec3(b,
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[1] + 0),
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[1] + 4),
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[1] + 8)
+      ),
+      nir_vec3(b,
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[2] + 0),
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[2] + 4),
+         nvk_load_node_data(b, NULL, node_data, coord_offsets[2] + 8)
+      ),
+   };
+
+   nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "rq_tri_res");
+   nir_store_var(b, result, nir_imm_vec4(b, INFINITY, 1.0f, 0.0f, 0.0f), 0xf);
+
+   /* Watertight Ray/Triangle intersection (Woop, Benthin, Wald 2013) */
+   nir_def *abs_dir = nir_fabs(b, dir);
+   nir_def *abs_dirs[3] = {
+      nir_channel(b, abs_dir, 0),
+      nir_channel(b, abs_dir, 1),
+      nir_channel(b, abs_dir, 2),
+   };
+   nir_def *kz = nir_bcsel(
+      b, nir_fge(b, abs_dirs[0], abs_dirs[1]),
+      nir_bcsel(b, nir_fge(b, abs_dirs[0], abs_dirs[2]), nir_imm_int(b, 0), nir_imm_int(b, 2)),
+      nir_bcsel(b, nir_fge(b, abs_dirs[1], abs_dirs[2]), nir_imm_int(b, 1), nir_imm_int(b, 2)));
+   nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
+   nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
+   nir_def *k_indices[3] = {kx, ky, kz};
+   nir_def *k = nir_vec(b, k_indices, 3);
+
+   unsigned swap_xy_swizzle[4] = {1, 0, 2, 3};
+   k = nir_bcsel(b, nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f),
+                 nir_swizzle(b, k, swap_xy_swizzle, 3), k);
+
+   kx = nir_channel(b, k, 0);
+   ky = nir_channel(b, k, 1);
+   kz = nir_channel(b, k, 2);
+
+   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
+   nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
+   nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
+
+   nir_def *v_a = nir_fsub(b, node_coords[0], origin);
+   nir_def *v_b = nir_fsub(b, node_coords[1], origin);
+   nir_def *v_c = nir_fsub(b, node_coords[2], origin);
+
+   nir_def *ax = nir_fsub(b, nir_vector_extract(b, v_a, kx), nir_fmul(b, sx, nir_vector_extract(b, v_a, kz)));
+   nir_def *ay = nir_fsub(b, nir_vector_extract(b, v_a, ky), nir_fmul(b, sy, nir_vector_extract(b, v_a, kz)));
+   nir_def *bx = nir_fsub(b, nir_vector_extract(b, v_b, kx), nir_fmul(b, sx, nir_vector_extract(b, v_b, kz)));
+   nir_def *by = nir_fsub(b, nir_vector_extract(b, v_b, ky), nir_fmul(b, sy, nir_vector_extract(b, v_b, kz)));
+   nir_def *cx = nir_fsub(b, nir_vector_extract(b, v_c, kx), nir_fmul(b, sx, nir_vector_extract(b, v_c, kz)));
+   nir_def *cy = nir_fsub(b, nir_vector_extract(b, v_c, ky), nir_fmul(b, sy, nir_vector_extract(b, v_c, kz)));
+
+   nir_def *u = nir_fsub(b, nir_fmul(b, cx, by), nir_fmul(b, cy, bx));
+   nir_def *v = nir_fsub(b, nir_fmul(b, ax, cy), nir_fmul(b, ay, cx));
+   nir_def *w = nir_fsub(b, nir_fmul(b, bx, ay), nir_fmul(b, by, ax));
+
+   nir_def *cond_back = nir_ior(b, nir_ior(b, nir_flt_imm(b, u, 0.0f), nir_flt_imm(b, v, 0.0f)),
+                                    nir_flt_imm(b, w, 0.0f));
+   nir_def *cond_front = nir_ior(b, nir_ior(b, nir_fgt_imm(b, u, 0.0f), nir_fgt_imm(b, v, 0.0f)),
+                                     nir_fgt_imm(b, w, 0.0f));
+   nir_def *cond = nir_inot(b, nir_iand(b, cond_back, cond_front));
+
+   nir_def *is_edge_a = nir_feq_imm(b, u, 0.0f);
+   nir_def *is_edge_b = nir_feq_imm(b, v, 0.0f);
+   nir_def *is_edge_c = nir_feq_imm(b, w, 0.0f);
+   nir_def *cond_edge = nir_ior(b, is_edge_a, nir_ior(b, is_edge_b, is_edge_c));
+   nir_def *intersect_edge = cond;
+   nir_push_if(b, cond_edge);
+   {
+      nir_def *ie_a = nir_iand(b, is_edge_a, nvk_build_intersect_edge(b, bx, by, cx, cy));
+      nir_def *ie_b = nir_iand(b, is_edge_b, nvk_build_intersect_edge(b, cx, cy, ax, ay));
+      nir_def *ie_c = nir_iand(b, is_edge_c, nvk_build_intersect_edge(b, ax, ay, bx, by));
+      intersect_edge = nir_iand(b, intersect_edge, nir_ior(b, nir_ior(b, ie_a, ie_b), ie_c));
+
+      nir_def *is_va = nir_iand(b, is_edge_b, is_edge_c);
+      nir_def *is_vb = nir_iand(b, is_edge_a, is_edge_c);
+      nir_def *is_vc = nir_iand(b, is_edge_a, is_edge_b);
+      nir_def *iv_a = nir_iand(b, is_va, nvk_build_intersect_vertex(b, ax, bx, cx));
+      nir_def *iv_b = nir_iand(b, is_vb, nvk_build_intersect_vertex(b, bx, cx, ax));
+      nir_def *iv_c = nir_iand(b, is_vc, nvk_build_intersect_vertex(b, cx, ax, bx));
+      nir_def *is_v = nir_ior(b, nir_ior(b, is_va, is_vb), is_vc);
+      nir_def *iv = nir_ior(b, nir_ior(b, iv_a, iv_b), iv_c);
+      iv = nir_ior(b, nir_inot(b, is_v), iv);
+      intersect_edge = nir_iand(b, intersect_edge, iv);
+   }
+   nir_pop_if(b, NULL);
+   cond = nir_if_phi(b, intersect_edge, cond);
+
+   nir_push_if(b, cond);
+   {
+      nir_def *det = nir_fadd(b, u, nir_fadd(b, v, w));
+
+      nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, v_a, kz));
+      nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, v_b, kz));
+      nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, v_c, kz));
+
+      nir_def *t =
+         nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
+      nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
+      nir_def *det_cond_front = nir_inot(b, nir_flt_imm(b, t_signed, 0.0f));
+
+      nir_push_if(b, det_cond_front);
+      {
+         t = nir_fdiv(b, t, det);
+         v = nir_fdiv(b, v, det);
+         w = nir_fdiv(b, w, det);
+
+         nir_def *indices[4] = {t, det, v, w};
+         nir_store_var(b, result, nir_vec(b, indices, 4), 0xf);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   return nir_load_var(b, result);
+}
+
+static nir_def *
+nvk_build_hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags,
+                        const struct nvk_ray_flags *ray_flags, nir_def *geometry_id_and_flags)
+{
+   nir_def *opaque = nir_uge_imm(b, nir_ior(b, geometry_id_and_flags, sbt_offset_and_flags),
+                                 NVK_INSTANCE_FORCE_OPAQUE | NVK_INSTANCE_NO_FORCE_NOT_OPAQUE);
+   opaque = nir_bcsel(b, ray_flags->force_opaque, nir_imm_true(b), opaque);
+   opaque = nir_bcsel(b, ray_flags->force_not_opaque, nir_imm_false(b), opaque);
+   return opaque;
+}
+
+static void
+nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *args,
+                        const struct nvk_ray_flags *ray_flags, nir_def *result,
+                        nir_def *node_addr, nir_def **node_data)
+{
+   if (!args->triangle_cb)
+      return;
+
+   struct nvk_triangle_intersection intersection;
+   intersection.t = nir_channel(b, result, 0);
+   intersection.barycentrics = nir_channels(b, result, 0xc);
+
+   nir_push_if(b, nir_flt(b, intersection.t, nir_load_deref(b, args->vars.tmax)));
+   {
+      intersection.frontface = nir_fgt_imm(b, nir_channel(b, result, 1), 0.0f);
+      nir_def *switch_ccw = nir_test_mask(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
+                                          NVK_INSTANCE_TRIANGLE_FLIP_FACING);
+      intersection.frontface = nir_ixor(b, intersection.frontface, switch_ccw);
+
+      nir_def *not_cull = ray_flags->no_skip_triangles;
+      nir_def *not_facing_cull =
+         nir_bcsel(b, intersection.frontface, ray_flags->no_cull_front, ray_flags->no_cull_back);
+
+      not_cull =
+         nir_iand(b, not_cull,
+                  nir_ior(b, not_facing_cull,
+                          nir_test_mask(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
+                                        NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE)));
+
+      nir_push_if(b, nir_iand(b, nir_flt(b, args->tmin, intersection.t), not_cull));
+      {
+         intersection.base.node_addr = node_addr;
+         intersection.base.primitive_id =
+            nvk_load_node_data(b, node_addr, node_data, offsetof(struct nvk_bvh_triangle_node, primitive_id));
+         intersection.base.geometry_id_and_flags =
+            nvk_load_node_data(b, node_addr, node_data, offsetof(struct nvk_bvh_triangle_node, geometry_id_and_flags));
+         intersection.base.opaque =
+            nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
+                                    intersection.base.geometry_id_and_flags);
+
+         not_cull = nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque,
+                              ray_flags->no_cull_no_opaque);
+         nir_push_if(b, not_cull);
+         {
+            args->triangle_cb(b, &intersection, args, ray_flags);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+nvk_build_aabb_case(nir_builder *b, const struct nvk_ray_traversal_args *args,
+                    const struct nvk_ray_flags *ray_flags, nir_def *node_addr,
+                    nir_def **node_data)
+{
+   if (!args->aabb_cb)
+      return;
+
+   struct nvk_leaf_intersection intersection;
+   intersection.node_addr = node_addr;
+   intersection.primitive_id =
+      nvk_load_node_data(b, node_addr, node_data, offsetof(struct nvk_bvh_aabb_node, primitive_id));
+   intersection.geometry_id_and_flags =
+      nvk_load_node_data(b, node_addr, node_data, offsetof(struct nvk_bvh_aabb_node, geometry_id_and_flags));
+   intersection.opaque = nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
+                                                 ray_flags, intersection.geometry_id_and_flags);
+
+   nir_def *not_cull =
+      nir_bcsel(b, intersection.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque);
+   not_cull = nir_iand(b, not_cull, ray_flags->no_skip_aabbs);
+   nir_push_if(b, not_cull);
+   {
+      args->aabb_cb(b, &intersection, args, ray_flags);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+nvk_build_push_stack(nir_builder *b, const struct nvk_ray_traversal_args *args, nir_def *node)
+{
+   nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
+   nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), node, 0x1);
+   nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, stack_ptr, 1), 0x1);
+}
+
+static nir_def *
+nvk_build_pop_stack(nir_builder *b, const struct nvk_ray_traversal_args *args)
+{
+   nir_def *stack_ptr = nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), -1);
+   nir_store_deref(b, args->vars.stack_ptr, stack_ptr, 0x1);
+   return nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr));
+}
+
+static nir_def *
+nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args)
+{
+   nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "rq_incomplete");
+   nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
+
+   nir_def *vec3ones = nir_imm_vec3(b, 1.0f, 1.0f, 1.0f);
+
+   struct nvk_ray_flags ray_flags = {
+      .force_opaque = nir_test_mask(b, args->flags, SpvRayFlagsOpaqueKHRMask),
+      .force_not_opaque = nir_test_mask(b, args->flags, SpvRayFlagsNoOpaqueKHRMask),
+      .terminate_on_first_hit =
+         nir_test_mask(b, args->flags, SpvRayFlagsTerminateOnFirstHitKHRMask),
+      .no_cull_front = nir_ieq_imm(
+         b, nir_iand_imm(b, args->flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask), 0),
+      .no_cull_back =
+         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullBackFacingTrianglesKHRMask), 0),
+      .no_cull_opaque =
+         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullOpaqueKHRMask), 0),
+      .no_cull_no_opaque =
+         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullNoOpaqueKHRMask), 0),
+      .no_skip_triangles =
+         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipTrianglesKHRMask), 0),
+      .no_skip_aabbs = nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
+   };
+
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_loop_add_continue_construct(loop);
+
+      nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), NVK_BVH_INVALID_NODE));
+      {
+         nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));
+         {
+            nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
+            nir_jump(b, nir_jump_break);
+         }
+         nir_pop_if(b, NULL);
+
+         nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base),
+                                nir_load_deref(b, args->vars.stack_ptr)));
+         {
+            nir_store_deref(b, args->vars.stack_base, nir_imm_int(b, -1), 1);
+
+            nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
+            nir_store_deref(b, args->vars.origin, args->origin, 7);
+            nir_store_deref(b, args->vars.dir, args->dir, 7);
+            nir_store_deref(b, args->vars.inv_dir, nir_fdiv(b, vec3ones, args->dir), 7);
+         }
+         nir_pop_if(b, NULL);
+
+         nir_store_deref(b, args->vars.current_node, nvk_build_pop_stack(b, args), 0x1);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
+      nir_store_deref(b, args->vars.current_node, nir_imm_int(b, NVK_BVH_INVALID_NODE), 0x1);
+
+      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base),
+                                    nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
+
+      nir_def *node_data[NVK_BVH_NODE_PREFETCH_SIZE / 4];
+      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
+         node_data[i] = nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4));
+
+      nir_def *tmax = nir_load_deref(b, args->vars.tmax);
+
+      nir_def *node_type = nir_iand_imm(b, bvh_node, 3);
+      nir_push_if(b, nir_uge_imm(b, node_type, nvk_bvh_node_internal));
+      {
+         nir_push_if(b, nir_uge_imm(b, node_type, nvk_bvh_node_instance));
+         {
+            nir_push_if(b, nir_ieq_imm(b, node_type, nvk_bvh_node_aabb));
+            {
+               nvk_build_aabb_case(b, args, &ray_flags, node_addr, node_data);
+            }
+            nir_push_else(b, NULL);
+            {
+               /* TLAS Instance node: transform ray into BLAS object space */
+               nir_store_deref(b, args->vars.instance_addr, node_addr, 1);
+
+               nir_def *wto_matrix[3];
+               nvk_load_wto_matrix(b, node_addr, node_data, wto_matrix);
+
+               nir_store_deref(b, args->vars.sbt_offset_and_flags, node_data[3], 1);
+
+               nir_def *instance_and_mask = node_data[2];
+               nir_push_if(b, nir_ult(b, nir_iand(b, instance_and_mask, args->cull_mask),
+                                      nir_imm_int(b, 1 << 24)));
+               {
+                  nir_jump(b, nir_jump_continue);
+               }
+               nir_pop_if(b, NULL);
+
+               nir_def *blas_addr = nir_pack_64_2x32_split(b, node_data[0], node_data[1]);
+               nir_push_if(b, nir_ieq_imm(b, blas_addr, 0));
+               {
+                  nir_jump(b, nir_jump_continue);
+               }
+               nir_pop_if(b, NULL);
+
+               nir_store_deref(b, args->vars.bvh_base, blas_addr, 1);
+               nir_store_deref(b, args->vars.stack_base, nir_load_deref(b, args->vars.stack_ptr), 0x1);
+               nir_store_deref(b, args->vars.current_node, nir_imm_int(b, NVK_BVH_ROOT_NODE), 0x1);
+
+               nir_store_deref(b, args->vars.origin,
+                               nvk_mul_vec3_mat(b, args->origin, wto_matrix, true), 7);
+               nir_store_deref(b, args->vars.dir,
+                               nvk_mul_vec3_mat(b, args->dir, wto_matrix, false), 7);
+               nir_store_deref(b, args->vars.inv_dir,
+                               nir_fdiv(b, vec3ones, nir_load_deref(b, args->vars.dir)), 7);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_push_else(b, NULL);
+         {
+            nir_def *result = nvk_build_intersect_ray_box(
+               b, node_data, tmax,
+               nir_load_deref(b, args->vars.origin),
+               nir_load_deref(b, args->vars.dir),
+               nir_load_deref(b, args->vars.inv_dir));
+
+            nir_store_deref(b, args->vars.current_node, nir_channel(b, result, 0), 0x1);
+
+            nir_push_if(b, nir_ine_imm(b, nir_channel(b, result, 1), NVK_BVH_INVALID_NODE));
+            {
+               nvk_build_push_stack(b, args, nir_channel(b, result, 1));
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_def *result = nvk_build_intersect_ray_tri(
+            b, node_data,
+            nir_load_deref(b, args->vars.origin),
+            nir_load_deref(b, args->vars.dir));
+
+         nvk_build_triangle_case(b, args, &ray_flags, result, node_addr, node_data);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, loop);
+
+   return nir_load_var(b, incomplete);
+}
+
+/* =========================================================================
+ * Ray Query State & Intrinsic Lowering
+ * ========================================================================= */
+
+static rq_variable *
+rq_variable_create(void *ctx, nir_shader *shader, unsigned array_length,
+                   const struct glsl_type *type, const char *name)
+{
+   rq_variable *result = ralloc(ctx, rq_variable);
+   result->array_length = array_length;
+
+   const struct glsl_type *variable_type = type;
+   if (array_length != 1)
+      variable_type = glsl_array_type(type, array_length, glsl_get_explicit_stride(type));
+
+   result->variable = nir_variable_create(shader, nir_var_shader_temp, variable_type, name);
+   return result;
+}
+
+static nir_deref_instr *
+rq_deref_var(nir_builder *b, nir_def *index, rq_variable *var)
+{
+   if (var->array_length == 1)
+      return nir_build_deref_var(b, var->variable);
+   return nir_build_deref_array(b, nir_build_deref_var(b, var->variable), index);
+}
+
+static nir_def *
+rq_load_var(nir_builder *b, nir_def *index, rq_variable *var)
+{
+   if (var->array_length == 1)
+      return nir_load_var(b, var->variable);
+   return nir_load_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, var->variable), index));
+}
+
+static void
+rq_store_var(nir_builder *b, nir_def *index, rq_variable *var, nir_def *value, unsigned writemask)
+{
+   if (var->array_length == 1)
+      nir_store_var(b, var->variable, value, writemask);
+   else
+      nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, var->variable), index),
+                      value, writemask);
+}
+
+static void
+rq_copy_var(nir_builder *b, nir_def *index, rq_variable *dst, rq_variable *src, unsigned mask)
+{
+   rq_store_var(b, index, dst, rq_load_var(b, index, src), mask);
+}
+
+struct ray_query_traversal_vars {
+   rq_variable *origin;
+   rq_variable *direction;
+   rq_variable *bvh_base;
+   rq_variable *current_node;
+   rq_variable *stack_base;
+   rq_variable *stack_ptr;
+   rq_variable *stack;
+};
+
+struct ray_query_intersection_vars {
+   rq_variable *primitive_addr;
+   rq_variable *primitive_id;
+   rq_variable *geometry_id_and_flags;
+   rq_variable *instance_addr;
+   rq_variable *intersection_type;
+   rq_variable *opaque;
+   rq_variable *frontface;
+   rq_variable *sbt_offset_and_flags;
+   rq_variable *barycentrics;
+   rq_variable *t;
+};
+
+struct ray_query_vars {
+   rq_variable *root_bvh_base;
+   rq_variable *flags;
+   rq_variable *cull_mask;
+   rq_variable *origin;
+   rq_variable *tmin;
+   rq_variable *direction;
+   rq_variable *incomplete;
+
+   struct ray_query_intersection_vars closest;
+   struct ray_query_intersection_vars candidate;
+   struct ray_query_traversal_vars trav;
+};
+
+#define VAR_NAME(name) \
+   strcat(strcpy(ralloc_size(ctx, strlen(base_name) + strlen(name) + 1), base_name), name)
+
+static struct ray_query_traversal_vars
+init_ray_query_traversal_vars(void *ctx, nir_shader *shader, unsigned array_length,
+                              const char *base_name)
+{
+   struct ray_query_traversal_vars result;
+   const struct glsl_type *vec3_type = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
+
+   result.origin = rq_variable_create(ctx, shader, array_length, vec3_type, VAR_NAME("_origin"));
+   result.direction = rq_variable_create(ctx, shader, array_length, vec3_type, VAR_NAME("_direction"));
+   result.bvh_base = rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_bvh_base"));
+   result.current_node = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_current_node"));
+   result.stack_base = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_base"));
+   result.stack_ptr = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_stack_ptr"));
+   result.stack = rq_variable_create(ctx, shader, array_length,
+                                     glsl_array_type(glsl_uint_type(), NVK_MAX_TLAS_DEPTH + NVK_MAX_BLAS_DEPTH, 0),
+                                     VAR_NAME("_stack"));
+   return result;
+}
+
+static struct ray_query_intersection_vars
+init_ray_query_intersection_vars(void *ctx, nir_shader *shader, unsigned array_length,
+                                 const char *base_name)
+{
+   struct ray_query_intersection_vars result;
+   const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
+
+   result.primitive_addr = rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_primitive_addr"));
+   result.primitive_id = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_primitive_id"));
+   result.geometry_id_and_flags = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_geometry_id_and_flags"));
+   result.instance_addr = rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_instance_addr"));
+   result.intersection_type = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_intersection_type"));
+   result.opaque = rq_variable_create(ctx, shader, array_length, glsl_bool_type(), VAR_NAME("_opaque"));
+   result.frontface = rq_variable_create(ctx, shader, array_length, glsl_bool_type(), VAR_NAME("_frontface"));
+   result.sbt_offset_and_flags = rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_sbt_offset_and_flags"));
+   result.barycentrics = rq_variable_create(ctx, shader, array_length, vec2_type, VAR_NAME("_barycentrics"));
+   result.t = rq_variable_create(ctx, shader, array_length, glsl_float_type(), VAR_NAME("_t"));
+   return result;
+}
+
+static void
+init_ray_query_vars(nir_shader *shader, unsigned array_length, struct ray_query_vars *dst,
+                    const char *base_name)
+{
+   void *ctx = dst;
+   const struct glsl_type *vec3_type = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
+
+   dst->root_bvh_base = rq_variable_create(dst, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_root_bvh_base"));
+   dst->flags = rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_flags"));
+   dst->cull_mask = rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_cull_mask"));
+   dst->origin = rq_variable_create(dst, shader, array_length, vec3_type, VAR_NAME("_origin"));
+   dst->tmin = rq_variable_create(dst, shader, array_length, glsl_float_type(), VAR_NAME("_tmin"));
+   dst->direction = rq_variable_create(dst, shader, array_length, vec3_type, VAR_NAME("_direction"));
+   dst->incomplete = rq_variable_create(dst, shader, array_length, glsl_bool_type(), VAR_NAME("_incomplete"));
+
+   dst->closest = init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_closest"));
+   dst->candidate = init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_candidate"));
+   dst->trav = init_ray_query_traversal_vars(dst, shader, array_length, VAR_NAME("_top"));
+}
+
+#undef VAR_NAME
+
+static void
+lower_ray_query_var(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht)
+{
+   struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
+   unsigned array_length = 1;
+   if (glsl_type_is_array(ray_query->type))
+      array_length = glsl_get_length(ray_query->type);
+
+   init_ray_query_vars(shader, array_length, vars, ray_query->name == NULL ? "" : ray_query->name);
+   _mesa_hash_table_insert(ht, ray_query, vars);
+}
+
+static void
+copy_candidate_to_closest(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+{
+   rq_copy_var(b, index, vars->closest.primitive_addr, vars->candidate.primitive_addr, 0x1);
+   rq_copy_var(b, index, vars->closest.barycentrics, vars->candidate.barycentrics, 0x3);
+   rq_copy_var(b, index, vars->closest.geometry_id_and_flags, vars->candidate.geometry_id_and_flags, 0x1);
+   rq_copy_var(b, index, vars->closest.instance_addr, vars->candidate.instance_addr, 0x1);
+   rq_copy_var(b, index, vars->closest.intersection_type, vars->candidate.intersection_type, 0x1);
+   rq_copy_var(b, index, vars->closest.opaque, vars->candidate.opaque, 0x1);
+   rq_copy_var(b, index, vars->closest.frontface, vars->candidate.frontface, 0x1);
+   rq_copy_var(b, index, vars->closest.sbt_offset_and_flags, vars->candidate.sbt_offset_and_flags, 0x1);
+   rq_copy_var(b, index, vars->closest.primitive_id, vars->candidate.primitive_id, 0x1);
+   rq_copy_var(b, index, vars->closest.t, vars->candidate.t, 0x1);
+}
+
+static void
+insert_terminate_on_first_hit(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+                              bool break_on_terminate)
+{
+   nir_def *terminate_on_first_hit =
+      nir_test_mask(b, rq_load_var(b, index, vars->flags), SpvRayFlagsTerminateOnFirstHitKHRMask);
+   nir_push_if(b, terminate_on_first_hit);
+   {
+      rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
+      if (break_on_terminate)
+         nir_jump(b, nir_jump_break);
+   }
+   nir_pop_if(b, NULL);
+}
+
+enum rq_intersection_type {
+   intersection_type_none,
+   intersection_type_triangle,
+   intersection_type_aabb
+};
+
+static void
+lower_rq_confirm_intersection(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+{
+   copy_candidate_to_closest(b, index, vars);
+   insert_terminate_on_first_hit(b, index, vars, false);
+}
+
+static void
+lower_rq_generate_intersection(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
+                               struct ray_query_vars *vars)
+{
+   nir_push_if(b, nir_iand(b, nir_fge(b, rq_load_var(b, index, vars->closest.t), instr->src[1].ssa),
+                           nir_fge(b, instr->src[1].ssa, rq_load_var(b, index, vars->tmin))));
+   {
+      copy_candidate_to_closest(b, index, vars);
+      insert_terminate_on_first_hit(b, index, vars, false);
+      rq_store_var(b, index, vars->closest.t, instr->src[1].ssa, 0x1);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
+                    struct ray_query_vars *vars)
+{
+   rq_store_var(b, index, vars->flags, instr->src[2].ssa, 0x1);
+   rq_store_var(b, index, vars->cull_mask, nir_ishl_imm(b, instr->src[3].ssa, 24), 0x1);
+
+   rq_store_var(b, index, vars->origin, instr->src[4].ssa, 0x7);
+   rq_store_var(b, index, vars->trav.origin, instr->src[4].ssa, 0x7);
+
+   rq_store_var(b, index, vars->tmin, instr->src[5].ssa, 0x1);
+
+   rq_store_var(b, index, vars->direction, instr->src[6].ssa, 0x7);
+   rq_store_var(b, index, vars->trav.direction, instr->src[6].ssa, 0x7);
+
+   rq_store_var(b, index, vars->closest.t, instr->src[7].ssa, 0x1);
+   rq_store_var(b, index, vars->closest.intersection_type, nir_imm_int(b, intersection_type_none), 0x1);
+
+   nir_def *accel_struct = instr->src[1].ssa;
+
+   rq_store_var(b, index, vars->root_bvh_base, accel_struct, 0x1);
+   rq_store_var(b, index, vars->trav.bvh_base, accel_struct, 0x1);
+
+   rq_store_var(b, index, vars->trav.current_node, nir_imm_int(b, NVK_BVH_ROOT_NODE), 0x1);
+   rq_store_var(b, index, vars->trav.stack_ptr, nir_imm_int(b, 0), 0x1);
+   rq_store_var(b, index, vars->trav.stack_base, nir_imm_int(b, -1), 0x1);
+
+   rq_store_var(b, index, vars->incomplete, nir_ine_imm(b, accel_struct, 0), 0x1);
+}
+
+static nir_def *
+lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
+              struct ray_query_vars *vars)
+{
+   bool committed = nir_intrinsic_committed(instr);
+   struct ray_query_intersection_vars *intersection = committed ? &vars->closest : &vars->candidate;
+   uint32_t column = nir_intrinsic_column(instr);
+
+   nir_ray_query_value value = nir_intrinsic_ray_query_value(instr);
+   switch (value) {
+   case nir_ray_query_value_flags:
+      return rq_load_var(b, index, vars->flags);
+   case nir_ray_query_value_intersection_barycentrics:
+      return rq_load_var(b, index, intersection->barycentrics);
+   case nir_ray_query_value_intersection_candidate_aabb_opaque:
+      return nir_iand(b, rq_load_var(b, index, vars->candidate.opaque),
+                      nir_ieq_imm(b, rq_load_var(b, index, vars->candidate.intersection_type),
+                                  intersection_type_aabb));
+   case nir_ray_query_value_intersection_front_face:
+      return rq_load_var(b, index, intersection->frontface);
+   case nir_ray_query_value_intersection_geometry_index:
+      return nir_iand_imm(b, rq_load_var(b, index, intersection->geometry_id_and_flags), 0xFFFFFF);
+   case nir_ray_query_value_intersection_instance_custom_index: {
+      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
+      return nir_iand_imm(b,
+                          nir_load_global(b, 1, 32,
+                                          nir_iadd_imm(b, instance_node_addr,
+                                                       offsetof(struct nvk_bvh_instance_node,
+                                                                custom_instance_and_mask))),
+                          0xFFFFFF);
+   }
+   case nir_ray_query_value_intersection_instance_id: {
+      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
+      return nir_load_global(
+         b, 1, 32,
+         nir_iadd_imm(b, instance_node_addr, offsetof(struct nvk_bvh_instance_node, instance_id)));
+   }
+   case nir_ray_query_value_intersection_instance_sbt_index:
+      return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), 0xFFFFFF);
+   case nir_ray_query_value_intersection_object_ray_direction: {
+      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
+      nir_def *wto_matrix[3];
+      nvk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
+      return nvk_mul_vec3_mat(b, rq_load_var(b, index, vars->direction), wto_matrix, false);
+   }
+   case nir_ray_query_value_intersection_object_ray_origin: {
+      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
+      nir_def *wto_matrix[3];
+      nvk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
+      return nvk_mul_vec3_mat(b, rq_load_var(b, index, vars->origin), wto_matrix, true);
+   }
+   case nir_ray_query_value_intersection_object_to_world: {
+      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
+      nir_def *rows[3];
+      for (unsigned r = 0; r < 3; ++r)
+         rows[r] = nir_load_global(
+            b, 4, 32,
+            nir_iadd_imm(b, instance_node_addr,
+                         offsetof(struct nvk_bvh_instance_node, otw_matrix) + r * 16));
+      return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
+                      nir_channel(b, rows[2], column));
+   }
+   case nir_ray_query_value_intersection_primitive_index:
+      return rq_load_var(b, index, intersection->primitive_id);
+   case nir_ray_query_value_intersection_t:
+      return rq_load_var(b, index, intersection->t);
+   case nir_ray_query_value_intersection_type: {
+      nir_def *intersection_type = rq_load_var(b, index, intersection->intersection_type);
+      if (!committed)
+         intersection_type = nir_iadd_imm(b, intersection_type, -1);
+      return intersection_type;
+   }
+   case nir_ray_query_value_intersection_world_to_object: {
+      nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
+      nir_def *wto_matrix[3];
+      nvk_load_wto_matrix(b, instance_node_addr, NULL, wto_matrix);
+      nir_def *vals[3];
+      for (unsigned i = 0; i < 3; ++i)
+         vals[i] = nir_channel(b, wto_matrix[i], column);
+      return nir_vec(b, vals, 3);
+   }
+   case nir_ray_query_value_tmin:
+      return rq_load_var(b, index, vars->tmin);
+   case nir_ray_query_value_world_ray_direction:
+      return rq_load_var(b, index, vars->direction);
+   case nir_ray_query_value_world_ray_origin:
+      return rq_load_var(b, index, vars->origin);
+   case nir_ray_query_value_intersection_triangle_vertex_positions:
+      return nvk_load_vertex_position(b, rq_load_var(b, index, intersection->primitive_addr), column);
+   default:
+      UNREACHABLE("Invalid nir_ray_query_value!");
+   }
+}
+
+struct traversal_data {
+   struct ray_query_vars *vars;
+   nir_def *index;
+};
+
+static void
+handle_candidate_aabb(nir_builder *b, struct nvk_leaf_intersection *intersection,
+                      const struct nvk_ray_traversal_args *args,
+                      UNUSED const struct nvk_ray_flags *ray_flags)
+{
+   struct traversal_data *data = args->data;
+   struct ray_query_vars *vars = data->vars;
+   nir_def *index = data->index;
+
+   rq_store_var(b, index, vars->candidate.primitive_id, intersection->primitive_id, 1);
+   rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
+                intersection->geometry_id_and_flags, 1);
+   rq_store_var(b, index, vars->candidate.opaque, intersection->opaque, 0x1);
+   rq_store_var(b, index, vars->candidate.intersection_type,
+                nir_imm_int(b, intersection_type_aabb), 0x1);
+
+   nir_jump(b, nir_jump_break);
+}
+
+static void
+handle_candidate_triangle(nir_builder *b, struct nvk_triangle_intersection *intersection,
+                          const struct nvk_ray_traversal_args *args,
+                          UNUSED const struct nvk_ray_flags *ray_flags)
+{
+   struct traversal_data *data = args->data;
+   struct ray_query_vars *vars = data->vars;
+   nir_def *index = data->index;
+
+   rq_store_var(b, index, vars->candidate.barycentrics, intersection->barycentrics, 3);
+   rq_store_var(b, index, vars->candidate.primitive_addr, intersection->base.node_addr, 1);
+   rq_store_var(b, index, vars->candidate.primitive_id, intersection->base.primitive_id, 1);
+   rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
+                intersection->base.geometry_id_and_flags, 1);
+   rq_store_var(b, index, vars->candidate.t, intersection->t, 0x1);
+   rq_store_var(b, index, vars->candidate.opaque, intersection->base.opaque, 0x1);
+   rq_store_var(b, index, vars->candidate.frontface, intersection->frontface, 0x1);
+   rq_store_var(b, index, vars->candidate.intersection_type,
+                nir_imm_int(b, intersection_type_triangle), 0x1);
+
+   nir_push_if(b, intersection->base.opaque);
+   {
+      copy_candidate_to_closest(b, index, vars);
+      insert_terminate_on_first_hit(b, index, vars, true);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_jump(b, nir_jump_break);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static nir_def *
+lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+{
+   nir_variable *inv_dir =
+      nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "rq_inv_dir");
+   nir_store_var(b, inv_dir, nir_frcp(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
+
+   struct nvk_ray_traversal_vars trav_vars = {
+      .tmax = rq_deref_var(b, index, vars->closest.t),
+      .origin = rq_deref_var(b, index, vars->trav.origin),
+      .dir = rq_deref_var(b, index, vars->trav.direction),
+      .inv_dir = nir_build_deref_var(b, inv_dir),
+      .bvh_base = rq_deref_var(b, index, vars->trav.bvh_base),
+      .current_node = rq_deref_var(b, index, vars->trav.current_node),
+      .stack_ptr = rq_deref_var(b, index, vars->trav.stack_ptr),
+      .stack_base = rq_deref_var(b, index, vars->trav.stack_base),
+      .stack = rq_deref_var(b, index, vars->trav.stack),
+      .instance_addr = rq_deref_var(b, index, vars->candidate.instance_addr),
+      .sbt_offset_and_flags = rq_deref_var(b, index, vars->candidate.sbt_offset_and_flags),
+   };
+
+   struct traversal_data data = {
+      .vars = vars,
+      .index = index,
+   };
+
+   struct nvk_ray_traversal_args args = {
+      .root_bvh_base = rq_load_var(b, index, vars->root_bvh_base),
+      .flags = rq_load_var(b, index, vars->flags),
+      .cull_mask = rq_load_var(b, index, vars->cull_mask),
+      .origin = rq_load_var(b, index, vars->origin),
+      .tmin = rq_load_var(b, index, vars->tmin),
+      .dir = rq_load_var(b, index, vars->direction),
+      .vars = trav_vars,
+      .aabb_cb = handle_candidate_aabb,
+      .triangle_cb = handle_candidate_triangle,
+      .data = &data,
+   };
+
+   nir_push_if(b, rq_load_var(b, index, vars->incomplete));
+   {
+      nir_def *incomplete = nvk_build_ray_traversal(b, &args);
+      rq_store_var(b, index, vars->incomplete,
+                   nir_iand(b, rq_load_var(b, index, vars->incomplete), incomplete), 1);
+   }
+   nir_pop_if(b, NULL);
+
+   return rq_load_var(b, index, vars->incomplete);
+}
+
+bool
+nvk_nir_lower_ray_queries(nir_shader *shader)
+{
+   bool progress = false;
+   struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
+
+   nir_foreach_variable_in_list (var, &shader->variables) {
+      if (!var->data.ray_query)
+         continue;
+      lower_ray_query_var(shader, var, query_ht);
+      progress = true;
+   }
+
+   nir_foreach_function (function, shader) {
+      if (!function->impl)
+         continue;
+
+      nir_builder builder = nir_builder_create(function->impl);
+
+      nir_foreach_variable_in_list (var, &function->impl->locals) {
+         if (!var->data.ray_query)
+            continue;
+         lower_ray_query_var(shader, var, query_ht);
+         progress = true;
+      }
+
+      nir_foreach_block (block, function->impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_is_ray_query(intrinsic->intrinsic))
+               continue;
+
+            nir_deref_instr *ray_query_deref = nir_def_as_deref(intrinsic->src[0].ssa);
+            nir_def *index = NULL;
+
+            if (ray_query_deref->deref_type == nir_deref_type_array) {
+               index = ray_query_deref->arr.index.ssa;
+               ray_query_deref = nir_def_as_deref(ray_query_deref->parent.ssa);
+            }
+
+            assert(ray_query_deref->deref_type == nir_deref_type_var);
+
+            struct ray_query_vars *vars =
+               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_deref->var)->data;
+
+            builder.cursor = nir_before_instr(instr);
+
+            nir_def *new_dest = NULL;
+            switch (intrinsic->intrinsic) {
+            case nir_intrinsic_rq_confirm_intersection:
+               lower_rq_confirm_intersection(&builder, index, vars);
+               break;
+            case nir_intrinsic_rq_generate_intersection:
+               lower_rq_generate_intersection(&builder, index, intrinsic, vars);
+               break;
+            case nir_intrinsic_rq_initialize:
+               lower_rq_initialize(&builder, index, intrinsic, vars);
+               break;
+            case nir_intrinsic_rq_load:
+               new_dest = lower_rq_load(&builder, index, intrinsic, vars);
+               break;
+            case nir_intrinsic_rq_proceed:
+               new_dest = lower_rq_proceed(&builder, index, vars);
+               break;
+            case nir_intrinsic_rq_terminate:
+               rq_store_var(&builder, index, vars->incomplete, nir_imm_false(&builder), 0x1);
+               break;
+            default:
+               UNREACHABLE("Unsupported ray query intrinsic!");
+            }
+
+            if (new_dest)
+               nir_def_rewrite_uses(&intrinsic->def, new_dest);
+
+            nir_instr_remove(instr);
+            nir_instr_free(instr);
+            progress = true;
+         }
+      }
+
+      nir_progress(true, function->impl, nir_metadata_none);
+   }
+
+   ralloc_free(query_ht);
+
+   if (progress) {
+      NIR_PASS(_, shader, nir_lower_continue_constructs);
+      NIR_PASS(_, shader, nir_lower_global_vars_to_local);
+      NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+
+      NIR_PASS(_, shader, nir_opt_constant_folding);
+      NIR_PASS(_, shader, nir_opt_cse);
+      NIR_PASS(_, shader, nir_opt_dce);
+   }
+
+   return progress;
+}

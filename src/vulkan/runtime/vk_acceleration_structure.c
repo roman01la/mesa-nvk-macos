@@ -286,35 +286,35 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
       encode_scratch_size = device->as_build_ops->get_encode_scratch_size(vk_device_to_handle(device), state);
 
    state->scratch.header_offset = offset;
-   offset += sizeof(struct vk_ir_header);
+   offset = align(offset + sizeof(struct vk_ir_header), 16);
 
    /* The encode passes should not need node sorting state. Reuse the space reserved for node sorting. */
-   uint32_t encode_scratch_end = offset + encode_scratch_size;
+   uint32_t encode_scratch_end = align(offset + encode_scratch_size, 16);
 
    state->scratch.sort_buffer_offset[0] = offset;
-   offset += leaf_count * keyval_size;
+   offset = align(offset + leaf_count * keyval_size, 16);
 
    state->scratch.sort_buffer_offset[1] = offset;
-   offset += leaf_count * keyval_size;
+   offset = align(offset + leaf_count * keyval_size, 16);
 
    state->scratch.sort_internal_offset = offset;
    /* Internal sorting data is not needed when PLOC/LBVH are invoked,
     * save space by aliasing them */
    state->scratch.prefix_sum_partition_offset = offset;
    state->scratch.lbvh_node_offset = offset;
-   offset += MAX4(morton_sort_internal_size, ploc_scratch_space, lbvh_node_space, late_pair_compression_scratch_space);
+   offset = align(offset + MAX4(morton_sort_internal_size, ploc_scratch_space, lbvh_node_space, late_pair_compression_scratch_space), 16);
 
    state->scratch.hploc_ranges_offset = offset;
-   offset += hploc_scratch_space;
+   offset = align(offset + hploc_scratch_space, 16);
 
    /* Make sure encode scratch space does not overlap the BVH. */
-   offset = MAX2(offset, encode_scratch_end);
+   offset = align(MAX2(offset, encode_scratch_end), 16);
 
    state->scratch.ir_offset = offset;
    offset += ir_leaf_size * leaf_count;
 
    state->scratch.internal_node_offset = offset;
-   offset += sizeof(struct vk_ir_box_node) * state->internal_node_count;
+   offset = align(offset + sizeof(struct vk_ir_box_node) * state->internal_node_count, 16);
 
    state->scratch.size = offset;
 

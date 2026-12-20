@@ -17,8 +17,11 @@ dep_paste = dependency(
   required: true,
 )
 
+subdir('bvh')
+
 nvk_files = files(
   'nvk_acceleration_structure.c',
+  'nvk_nir_lower_ray_queries.c',
   'nvk_buffer.c',
   'nvk_buffer.h',
   'nvk_buffer_view.c',
@@ -80,6 +83,8 @@ nvk_files = files(
   'nvk_query_pool.h',
   'nvk_queue.c',
   'nvk_queue.h',
+  'nvk_rt_pipeline.c',
+  'nvk_rt_pipeline.h',
   'nvk_sampler.c',
   'nvk_sampler.h',
   'nvk_shader.c',
@@ -90,15 +95,30 @@ nvk_files = files(
   'nvk_video_session.h',
   'nvk_wsi.c',
   'nvk_wsi.h',
-  'nvkmd/nouveau/nvkmd_nouveau.h',
-  'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
-  'nvkmd/nouveau/nvkmd_nouveau_dev.c',
-  'nvkmd/nouveau/nvkmd_nouveau_mem.c',
-  'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
-  'nvkmd/nouveau/nvkmd_nouveau_va.c',
   'nvkmd/nvkmd.c',
   'nvkmd/nvkmd.h',
 )
+
+if host_machine.system() == 'darwin'
+  nvk_files += files(
+    'nvkmd/nvgpu/nvkmd_nvgpu.h',
+    'nvkmd/nvgpu/nvkmd_nvgpu_ctx.c',
+    'nvkmd/nvgpu/nvkmd_nvgpu_dev.c',
+    'nvkmd/nvgpu/nvkmd_nvgpu_mem.c',
+    'nvkmd/nvgpu/nvkmd_nvgpu_pdev.c',
+    'nvkmd/nvgpu/nvkmd_nvgpu_sync.c',
+    'nvkmd/nvgpu/nvkmd_nvgpu_va.c',
+  )
+else
+  nvk_files += files(
+    'nvkmd/nouveau/nvkmd_nouveau.h',
+    'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
+    'nvkmd/nouveau/nvkmd_nouveau_dev.c',
+    'nvkmd/nouveau/nvkmd_nouveau_mem.c',
+    'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
+    'nvkmd/nouveau/nvkmd_nouveau_va.c',
+  )
+endif
 
 nvkcl_files = files(
   'cl/nvk_clear_r32g32b32.cl',
@@ -153,9 +173,9 @@ nvk_drirc = custom_target(
   ],
 )
 
+nvk_files += [nvk_bvh_encode_spv]
+
 nvk_deps = [
-  dep_libdrm,
-  dep_elf,
   idep_nak,
   idep_nil,
   idep_nir,
@@ -163,7 +183,6 @@ nvk_deps = [
   idep_mesautil,
   idep_nouveau_cubin,
   idep_nouveau_mme,
-  idep_nouveau_ws,
   idep_nvidia_headers,
   idep_vulkan_runtime,
   idep_vulkan_runtime_headers,
@@ -172,6 +191,40 @@ nvk_deps = [
   idep_vulkan_wsi,
   idep_vulkan_wsi_headers,
 ]
+
+nvk_link_deps = []
+nvk_c_only_deps = []
+if host_machine.system() == 'darwin'
+  nvgpu_kext_root = get_option('nvgpu-kext-dir')
+  if nvgpu_kext_root == ''
+    nvgpu_kext_root = join_paths(meson.project_source_root(), '..', 'nvgpu-apple-kext')
+  endif
+  dep_nvgpu_compute_inc = declare_dependency(
+    compile_args : [
+      '-I' + nvgpu_kext_root + '/compute/include',
+      '-I' + nvgpu_kext_root + '/include',
+      '-I' + nvgpu_kext_root + '/userspace',
+    ],
+  )
+  dep_nvgpu_compute_link = declare_dependency(
+    link_args : [
+      '-L' + nvgpu_kext_root + '/compute/build',
+      '-lnvgpu_compute',
+      '-Wl,-rpath,' + nvgpu_kext_root + '/compute/build',
+      '-Wl,-rpath,' + nvgpu_kext_root + '/build',
+      '-framework', 'CoreGraphics',
+      '-framework', 'Foundation',
+      '-framework', 'Metal',
+      '-framework', 'QuartzCore',
+      '-Wl,-undefined,dynamic_lookup',
+    ],
+  )
+  nvk_c_only_deps += [dep_nvgpu_compute_inc]
+  nvk_link_deps += [dep_nvgpu_compute_link]
+  nvk_files += files('nvk_wsi_display.c')
+else
+  nvk_deps += [dep_libdrm, dep_elf, idep_nouveau_ws]
+endif
 
 nvk_include_directories = [
   fs.relative_to(meson.project_build_root(), meson.current_source_dir()),
@@ -289,7 +342,7 @@ libnvk = static_library(
     sha1_h,
   ],
   include_directories : nvk_include_directories,
-  dependencies : nvk_deps,
+  dependencies : [nvk_deps, nvk_c_only_deps],
   link_with : [libnvk_rs],
   c_args : [no_override_init_args, nvk_flags],
   gnu_symbol_visibility : 'hidden',
@@ -298,6 +351,7 @@ libnvk = static_library(
 libvulkan_nouveau = shared_library(
   'vulkan_nouveau',
   link_whole : [libnvk],
+  dependencies : nvk_link_deps,
   link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
   gnu_symbol_visibility : 'hidden',
   install : true,

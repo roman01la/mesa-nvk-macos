@@ -54,6 +54,13 @@ static const struct vk_instance_extension_table instance_extensions = {
    .EXT_display_surface_counter = true,
    .EXT_acquire_drm_display = true,
 #endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+   .EXT_metal_surface = true,
+#endif
+#ifdef __APPLE__
+   .KHR_display = true,
+   .KHR_get_display_properties2 = true,
+#endif
 #ifndef VK_USE_PLATFORM_WIN32_KHR
    .EXT_headless_surface = true,
 #endif
@@ -161,8 +168,13 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    nvk_init_experimental_flags(instance);
    nvk_init_dri_options(instance);
 
+#ifdef __APPLE__
+   instance->vk.physical_devices.enumerate =
+      nvk_enumerate_nvgpu_physical_devices;
+#else
    instance->vk.physical_devices.try_create_for_drm =
       nvk_create_drm_physical_device;
+#endif
    instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
 
    const struct build_id_note *note =
@@ -174,6 +186,16 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    }
 
    unsigned build_id_len = build_id_length(note);
+#ifdef __APPLE__
+   if (build_id_len < VK_UUID_SIZE) {
+      result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                        "build-id too short. It needs to be at least a UUID");
+      goto fail_init;
+   }
+   STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
+   _mesa_blake3_compute(build_id_data(note), build_id_len,
+                        instance->driver_build_sha);
+#else
    if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
       result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
                         "build-id too short.  It needs to be a SHA");
@@ -182,6 +204,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 
    STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
    copy_build_id_to_sha1(instance->driver_build_sha, note);
+#endif
 
    *pInstance = nvk_instance_to_handle(instance);
    return VK_SUCCESS;

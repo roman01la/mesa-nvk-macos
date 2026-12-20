@@ -62,6 +62,8 @@ struct nvk_device {
    struct nvk_shader *copy_queries;
    struct nvk_shader *copy_indirect;
    struct nvk_shader *clear_r32g32b32;
+   struct nvk_shader *rt_indirect_prep;
+   uint32_t rt_stage_id_alloc;
 };
 
 VK_DEFINE_HANDLE_CASTS(nvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)

@@ -75,20 +75,32 @@ pub extern "C" fn nvk_push_video_decode_state_init(
     _queue: &mut ffi::nvk_queue,
     p: *mut ffi::nv_push,
 ) -> ffi::VkResult {
-    let mut push = nv_push_rs::Push::new();
+    /* On macOS Blackwell (GB205), libnvgpu_compute pre-binds 6th-Gen NVDEC0 (0xCFB0)
+     * with its RM classEngineID on subchannel 4 at channel creation; skip emitting the
+     * older Turing NVC5B0_VIDEO_DECODER SetObject which would fault on GB205. */
+    #[cfg(target_os = "macos")]
+    {
+        let _ = p;
+        return ffi::VK_SUCCESS;
+    }
 
-    let set_object = cl906f::SetObject {
-        nvclass: NVC5B0_VIDEO_DECODER.into(),
-        engine: cl906f::SetObjectEngine::Sw,
-    };
-    push.push_mthd_bits(
-        nv_push_rs::class_to_subc(NVC5B0_VIDEO_DECODER),
-        cl906f::SetObject::ADDR,
-        set_object.to_bits(),
-    );
-    unsafe { crate::nv_push_append_push(p, push) };
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut push = nv_push_rs::Push::new();
 
-    ffi::VK_SUCCESS
+        let set_object = cl906f::SetObject {
+            nvclass: NVC5B0_VIDEO_DECODER.into(),
+            engine: cl906f::SetObjectEngine::Sw,
+        };
+        push.push_mthd_bits(
+            nv_push_rs::class_to_subc(NVC5B0_VIDEO_DECODER),
+            cl906f::SetObject::ADDR,
+            set_object.to_bits(),
+        );
+        unsafe { crate::nv_push_append_push(p, push) };
+
+        ffi::VK_SUCCESS
+    }
 }
 
 #[unsafe(no_mangle)]

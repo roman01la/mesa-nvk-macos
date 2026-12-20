@@ -27,6 +27,7 @@ struct nvk_cmd_buffer;
 struct nvk_cmd_pool;
 struct nvk_image_view;
 struct nvk_push_descriptor_set;
+struct nvk_rt_pipeline;
 struct nvk_shader;
 struct vk_shader;
 
@@ -50,6 +51,7 @@ struct nvk_root_descriptor_table {
       struct {
          uint32_t base_group[3];
          uint32_t group_count[3];
+         uint32_t unaligned_size[3];
       } cs;
    };
 
@@ -63,8 +65,22 @@ struct nvk_root_descriptor_table {
 
    uint64_t printf_buffer_addr;
 
+   /* Ray tracing pipeline launch & SBT parameters (64 bytes) */
+   struct {
+      uint64_t raygen_addr;
+      uint64_t miss_addr;
+      uint64_t hit_addr;
+      uint64_t callable_addr;
+      uint32_t miss_stride;
+      uint32_t hit_stride;
+      uint32_t callable_stride;
+      uint32_t _pad0;
+      uint32_t launch_size[3];
+      uint32_t _pad1;
+   } rt;
+
    /* enfore total structure alignment to 0x100 as needed pre pascal */
-   uint8_t __padding[0xa0];
+   uint8_t __padding[0x60];
 
    /*
     * Arrays with dynamic (shader-provided) indices need to fit in a single
@@ -224,6 +240,12 @@ struct nvk_compute_state {
    bool active_compute_invocations_query;
 };
 
+struct nvk_rt_state {
+   struct nvk_descriptor_state descriptors;
+   struct nvk_rt_pipeline *pipeline;
+   uint32_t stack_size;
+};
+
 struct nvk_video_state {
    struct nvk_video_session *vid;
    struct vk_video_session_parameters *params;
@@ -292,6 +314,7 @@ struct nvk_cmd_buffer {
       uint64_t descriptor_buffers[NVK_MAX_SETS];
       struct nvk_graphics_state gfx;
       struct nvk_compute_state cs;
+      struct nvk_rt_state rt;
       VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
       struct nvk_video_state video;
    } state;
@@ -407,6 +430,8 @@ nvk_get_descriptors_state(struct nvk_cmd_buffer *cmd,
       return &cmd->state.gfx.descriptors;
    case VK_PIPELINE_BIND_POINT_COMPUTE:
       return &cmd->state.cs.descriptors;
+   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
+      return &cmd->state.rt.descriptors;
    default:
       UNREACHABLE("Unhandled bind point");
    }
@@ -419,6 +444,9 @@ nvk_get_descriptor_state_for_stages(struct nvk_cmd_buffer *cmd,
    if (stages & VK_SHADER_STAGE_COMPUTE_BIT) {
       assert(stages == VK_SHADER_STAGE_COMPUTE_BIT);
       return &cmd->state.cs.descriptors;
+   } else if (stages & NVK_SHADER_STAGE_RT_BITS) {
+      assert(!(stages & ~NVK_SHADER_STAGE_RT_BITS));
+      return &cmd->state.rt.descriptors;
    } else if (stages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
       assert(!(stages & ~NVK_SHADER_STAGE_GRAPHICS_BITS));
       return &cmd->state.gfx.descriptors;
@@ -520,9 +548,26 @@ void nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
                                 uint32_t groupCountY,
                                 uint32_t groupCountZ);
 
+void nvk_cmd_dispatch_rt(struct nvk_cmd_buffer *cmd,
+                         struct nvk_shader *shader,
+                         uint32_t groupCountX,
+                         uint32_t groupCountY,
+                         uint32_t groupCountZ);
+
+void nvk_cmd_dispatch_rt_indirect(struct nvk_cmd_buffer *cmd,
+                                  struct nvk_shader *shader,
+                                  uint64_t indirect_addr);
+
 void nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
                             uint64_t dst_addr, uint64_t size,
                             uint32_t data);
+void nvk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
+                              VkDeviceAddress addr,
+                              VkDeviceSize size,
+                              uint32_t data);
+void nvk_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                            uint32_t x, uint32_t y, uint32_t z);
+extern const struct vk_acceleration_structure_build_ops nvk_as_build_ops;
 
 void nvk_cmd_copy_memory_ce(struct nvk_cmd_buffer *cmd,
                             const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo);

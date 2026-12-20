@@ -1,0 +1,170 @@
+/*
+ * Copyright © 2026 Antigravity / NVGPU-macOS Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU Compute Encoder: converts Mesa vk_ir_* binary BVH into compact nvk_bvh_*
+ * format directly on the RTX 5070 (sm_120) with zero CPU stalls.
+ */
+#version 460
+
+#include "nvk_bvh_defines.h"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform CONSTS {
+   nvk_bvh_encode_args args;
+};
+
+uint32_t pack_sbt_offset_and_flags(uint32_t raw)
+{
+   uint32_t sbt_offset = raw & 0x00FFFFFFu;
+   uint32_t flags = raw >> 24u;
+   uint32_t ret = sbt_offset;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) != 0u)
+      ret |= NVK_INSTANCE_FORCE_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) == 0u)
+      ret |= NVK_INSTANCE_NO_FORCE_NOT_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) != 0u)
+      ret |= NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0u)
+      ret |= NVK_INSTANCE_TRIANGLE_FLIP_FACING;
+   return ret;
+}
+
+uint32_t ir_leaf_size(uint32_t geom_type)
+{
+   if (geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return SIZEOF(vk_ir_triangle_node);
+   else if (geom_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return SIZEOF(vk_ir_aabb_node);
+   else
+      return SIZEOF(vk_ir_instance_node);
+}
+
+uint32_t dst_leaf_size(uint32_t geom_type)
+{
+   if (geom_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return SIZEOF(nvk_bvh_triangle_node);
+   else if (geom_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return SIZEOF(nvk_bvh_aabb_node);
+   else
+      return SIZEOF(nvk_bvh_instance_node);
+}
+
+void main(void)
+{
+   uint32_t gid = gl_GlobalInvocationID.x;
+
+   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
+   uint32_t leaf_count = args.leaf_node_count;
+   uint32_t ir_lsize = ir_leaf_size(args.geometry_type);
+   uint32_t dst_lsize = dst_leaf_size(args.geometry_type);
+   uint32_t ir_root_offset = leaf_count * ir_lsize;
+
+   uint32_t effective_internal = max(internal_count, 1u);
+   uint32_t dst_leaves_offset = NVK_BVH_ROOT_NODE_OFFSET + effective_internal * SIZEOF(nvk_bvh_box_node);
+
+   /* 1. Thread 0 writes the nvk_bvh_header (and empty root box if empty BVH). */
+   if (gid == 0u) {
+      REF(nvk_bvh_header) hdr = REF(nvk_bvh_header)(args.output_bvh);
+      if (internal_count > 0u) {
+         uint32_t root_ir_off = ir_root_offset + (internal_count - 1u) * SIZEOF(vk_ir_box_node);
+         REF(vk_ir_box_node) root_ir = REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, root_ir_off));
+         DEREF(hdr).bounds = DEREF(root_ir).base.aabb;
+      } else {
+         vk_aabb empty_aabb;
+         empty_aabb.min = vec3(NAN, NAN, NAN);
+         empty_aabb.max = vec3(NAN, NAN, NAN);
+         DEREF(hdr).bounds = empty_aabb;
+
+         REF(nvk_bvh_box_node) root_dst = REF(nvk_bvh_box_node)(OFFSET(args.output_bvh, NVK_BVH_ROOT_NODE_OFFSET));
+         DEREF(root_dst).bounds[0] = empty_aabb;
+         DEREF(root_dst).bounds[1] = empty_aabb;
+         DEREF(root_dst).children[0] = NVK_BVH_INVALID_NODE;
+         DEREF(root_dst).children[1] = NVK_BVH_INVALID_NODE;
+      }
+
+      uint32_t inst_cnt = (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+                          ? DEREF(args.header).active_leaf_count : 0u;
+      DEREF(hdr).compacted_size = args.output_bvh_size;
+      DEREF(hdr).serialization_size = 56u + inst_cnt * 8u + args.output_bvh_size;
+      DEREF(hdr).instance_count = inst_cnt;
+      DEREF(hdr).leaf_nodes_offset = dst_leaves_offset;
+   }
+
+   /* 2. Encode internal box nodes in reverse order so root is always index 0. */
+   if (gid < internal_count) {
+      uint32_t src_idx = internal_count - 1u - gid;
+      REF(vk_ir_box_node) src_box =
+         REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, ir_root_offset + src_idx * SIZEOF(vk_ir_box_node)));
+      REF(nvk_bvh_box_node) dst_box =
+         REF(nvk_bvh_box_node)(OFFSET(args.output_bvh, NVK_BVH_ROOT_NODE_OFFSET + gid * SIZEOF(nvk_bvh_box_node)));
+
+      for (uint32_t c = 0u; c < 2u; c++) {
+         uint32_t child = DEREF(src_box).children[c];
+         if (child == VK_BVH_INVALID_NODE) {
+            vk_aabb empty_aabb;
+            empty_aabb.min = vec3(NAN, NAN, NAN);
+            empty_aabb.max = vec3(NAN, NAN, NAN);
+            DEREF(dst_box).bounds[c] = empty_aabb;
+            DEREF(dst_box).children[c] = NVK_BVH_INVALID_NODE;
+         } else {
+            uint32_t child_off = child & (~3u);
+            uint32_t child_type = child & 3u;
+            REF(vk_ir_node) child_node = REF(vk_ir_node)(OFFSET(args.intermediate_bvh, child_off));
+            DEREF(dst_box).bounds[c] = DEREF(child_node).aabb;
+
+            if (child_type == vk_ir_node_internal) {
+               uint32_t child_src_idx = (child_off - ir_root_offset) / SIZEOF(vk_ir_box_node);
+               uint32_t child_dst_idx = internal_count - 1u - child_src_idx;
+               uint32_t dst_off = NVK_BVH_ROOT_NODE_OFFSET + child_dst_idx * SIZEOF(nvk_bvh_box_node);
+               DEREF(dst_box).children[c] = dst_off | nvk_bvh_node_internal;
+            } else {
+               uint32_t leaf_idx = child_off / ir_lsize;
+               uint32_t dst_off = dst_leaves_offset + leaf_idx * dst_lsize;
+               DEREF(dst_box).children[c] = dst_off | child_type;
+            }
+         }
+      }
+   }
+
+   /* 3. Encode leaf nodes (triangles, AABBs, or TLAS instances with GPU 3x4 inversion). */
+   if (gid < leaf_count) {
+      VOID_REF src_ptr = OFFSET(args.intermediate_bvh, gid * ir_lsize);
+      VOID_REF dst_ptr = OFFSET(args.output_bvh, dst_leaves_offset + gid * dst_lsize);
+
+      if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         REF(vk_ir_triangle_node) s = REF(vk_ir_triangle_node)(src_ptr);
+         REF(nvk_bvh_triangle_node) d = REF(nvk_bvh_triangle_node)(dst_ptr);
+         for (uint32_t v = 0u; v < 3u; v++) {
+            for (uint32_t k = 0u; k < 3u; k++) {
+               DEREF(d).coords[v][k] = DEREF(s).coords[v][k];
+            }
+         }
+         DEREF(d).padding = 0u;
+         DEREF(d).primitive_id = DEREF(s).triangle_id;
+         DEREF(d).geometry_id_and_flags = DEREF(s).geometry_id_and_flags;
+      } else if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+         REF(vk_ir_aabb_node) s = REF(vk_ir_aabb_node)(src_ptr);
+         REF(nvk_bvh_aabb_node) d = REF(nvk_bvh_aabb_node)(dst_ptr);
+         DEREF(d).bounds = DEREF(s).base.aabb;
+         DEREF(d).primitive_id = DEREF(s).primitive_id;
+         DEREF(d).geometry_id_and_flags = DEREF(s).geometry_id_and_flags;
+      } else {
+         REF(vk_ir_instance_node) s = REF(vk_ir_instance_node)(src_ptr);
+         REF(nvk_bvh_instance_node) d = REF(nvk_bvh_instance_node)(dst_ptr);
+         DEREF(d).bvh_ptr = DEREF(s).base_ptr;
+         DEREF(d).custom_instance_and_mask = DEREF(s).custom_instance_and_mask;
+         DEREF(d).sbt_offset_and_flags = pack_sbt_offset_and_flags(DEREF(s).sbt_offset_and_flags);
+         DEREF(d).padding = 0u;
+         DEREF(d).instance_id = DEREF(s).instance_id;
+
+         mat3x4 otw = DEREF(s).otw_matrix;
+         DEREF(d).otw_matrix = otw;
+
+         mat4 m = mat4(otw[0], otw[1], otw[2], vec4(0.0, 0.0, 0.0, 1.0));
+         mat4 inv_m = inverse(m);
+         DEREF(d).wto_matrix = mat3x4(inv_m[0], inv_m[1], inv_m[2]);
+      }
+   }
+}

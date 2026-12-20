@@ -1,0 +1,166 @@
+/*
+ * Copyright © 2026 Antigravity / NVGPU-macOS Contributors
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef NVKMD_NVGPU_H
+#define NVKMD_NVGPU_H 1
+
+#include "../nvkmd.h"
+#include "util/u_dynarray.h"
+#include "util/u_memory.h"
+#include "util/vma.h"
+#include "vk_sync.h"
+#include "vk_sync_binary.h"
+
+#include "nvgpu_vk.h"
+
+/* Keep NVK GPU VAs in [4 GB .. 960 GB):
+ *  - Completely disjoint from libnvgpu_compute internal VAs (256 MB .. 512 MB)
+ *  - Strictly < 1 TB (40-bit), fitting natively in NVCA6F GPFIFO GET_HI[7:0] */
+#define NVKMD_NVGPU_HEAP_START        (4ULL << 30)   /*   4 GB */
+#define NVKMD_NVGPU_HEAP_END          (512ULL << 30) /* 512 GB */
+#define NVKMD_NVGPU_REPLAY_HEAP_START (512ULL << 30) /* 512 GB */
+#define NVKMD_NVGPU_REPLAY_HEAP_END   (960ULL << 30) /* 960 GB */
+
+struct nvkmd_nvgpu_pdev {
+   struct nvkmd_pdev base;
+
+   struct vk_sync_type timeline_sync_type;
+   struct vk_sync_binary_type binary_sync_type;
+   const struct vk_sync_type *sync_types[3];
+};
+
+NVKMD_DECL_SUBCLASS(pdev, nvgpu);
+
+struct nvkmd_nvgpu_dev {
+   struct nvkmd_dev base;
+
+   NVGPUContext *nvgpu;
+
+   simple_mtx_t heap_mutex;
+   struct util_vma_heap heap;
+   struct util_vma_heap replay_heap;
+   uint64_t replay_start;
+   uint64_t replay_end;
+};
+
+NVKMD_DECL_SUBCLASS(dev, nvgpu);
+
+struct nvkmd_nvgpu_mem {
+   struct nvkmd_mem base;
+
+   bool is_gart;
+   bool is_bar1;
+   uint64_t imported_export_id; /* Non-zero if imported via VK_KHR_external_memory_fd */
+   uint64_t phys_or_iova;
+   void *gart_cpu_ptr;
+   uint8_t pte_kind;
+   uint16_t tile_mode;
+};
+
+NVKMD_DECL_SUBCLASS(mem, nvgpu);
+
+struct nvkmd_nvgpu_va {
+   struct nvkmd_va base;
+};
+
+NVKMD_DECL_SUBCLASS(va, nvgpu);
+
+struct nvkmd_nvgpu_sync {
+   struct vk_sync base;
+   NVGPUVkSem sem;
+};
+
+struct nvkmd_nvgpu_exec_ctx {
+   struct nvkmd_ctx base;
+
+   NVGPUVkChannel *chan;
+   struct util_dynarray req_waits;   /* NVGPUVkSemOp */
+   struct util_dynarray req_execs;   /* NVGPUGpfifoEntry */
+   struct util_dynarray req_signals; /* NVGPUVkSemOp */
+};
+
+NVKMD_DECL_SUBCLASS(ctx, nvgpu_exec);
+
+#include <pthread.h>
+
+struct nvkmd_nvgpu_bind_job {
+   struct nvkmd_nvgpu_bind_job *next;
+   NVGPUVkSemOp *waits;
+   uint32_t wait_count;
+   struct nvkmd_ctx_bind *binds;
+   uint32_t bind_count;
+   NVGPUVkSemOp *signals;
+   uint32_t signal_count;
+};
+
+struct nvkmd_nvgpu_bind_ctx {
+   struct nvkmd_ctx base;
+
+   struct util_dynarray req_waits;   /* NVGPUVkSemOp */
+   struct util_dynarray req_binds;   /* struct nvkmd_ctx_bind */
+   struct util_dynarray req_signals; /* NVGPUVkSemOp */
+
+   /* Dedicated async VM_BIND worker thread (avoids stalling render thread on GPU waits) */
+   pthread_mutex_t queue_lock;
+   pthread_cond_t queue_cond;
+   pthread_cond_t idle_cond;
+   pthread_t worker_thread;
+   bool worker_started;
+   bool worker_stop;
+   bool worker_busy;
+   VkResult async_error;
+   struct nvkmd_nvgpu_bind_job *job_head;
+   struct nvkmd_nvgpu_bind_job *job_tail;
+};
+
+NVKMD_DECL_SUBCLASS(ctx, nvgpu_bind);
+
+extern const struct nvkmd_pdev_ops nvkmd_nvgpu_pdev_ops;
+extern const struct nvkmd_dev_ops nvkmd_nvgpu_dev_ops;
+extern const struct nvkmd_mem_ops nvkmd_nvgpu_mem_ops;
+extern const struct nvkmd_va_ops nvkmd_nvgpu_va_ops;
+extern const struct nvkmd_ctx_ops nvkmd_nvgpu_exec_ctx_ops;
+extern const struct nvkmd_ctx_ops nvkmd_nvgpu_bind_ctx_ops;
+
+VkResult nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
+                                     enum nvk_debug debug_flags,
+                                     struct nvkmd_pdev **pdev_out);
+
+VkResult nvkmd_nvgpu_create_dev(struct nvkmd_pdev *pdev,
+                                struct vk_object_base *log_obj,
+                                struct nvkmd_dev **dev_out);
+
+VkResult nvkmd_nvgpu_alloc_mem(struct nvkmd_dev *dev,
+                               struct vk_object_base *log_obj,
+                               uint64_t size_B, uint64_t align_B,
+                               enum nvkmd_mem_flags flags,
+                               struct nvkmd_mem **mem_out);
+
+VkResult nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *dev,
+                                     struct vk_object_base *log_obj,
+                                     uint64_t size_B, uint64_t align_B,
+                                     uint8_t pte_kind, uint16_t tile_mode,
+                                     enum nvkmd_mem_flags flags,
+                                     struct nvkmd_mem **mem_out);
+
+VkResult nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *dev,
+                                    struct vk_object_base *log_obj,
+                                    int fd, uint64_t va_align_B,
+                                    struct nvkmd_mem **mem_out);
+
+VkResult nvkmd_nvgpu_alloc_va(struct nvkmd_dev *dev,
+                              struct vk_object_base *log_obj,
+                              enum nvkmd_va_flags flags, uint8_t pte_kind,
+                              uint64_t size_B, uint64_t align_B,
+                              uint64_t fixed_addr, struct nvkmd_va **va_out);
+
+VkResult nvkmd_nvgpu_create_ctx(struct nvkmd_dev *dev,
+                                struct vk_object_base *log_obj,
+                                enum nvkmd_engines engines,
+                                struct nvkmd_ctx **ctx_out);
+
+struct vk_sync_type nvkmd_nvgpu_sync_get_type(void);
+struct nvkmd_nvgpu_sync *nvkmd_nvgpu_sync_from_vk(struct vk_sync *sync);
+
+#endif /* NVKMD_NVGPU_H */

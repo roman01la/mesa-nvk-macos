@@ -29,6 +29,13 @@ option(
 )
 
 option(
+  'nvgpu-kext-dir',
+  type : 'string',
+  value : '',
+  description : 'Path to nvgpu-apple-kext checkout on macOS (defaults to ../nvgpu-apple-kext)',
+)
+
+option(
   'android-stub',
   type : 'boolean',
   value : false,

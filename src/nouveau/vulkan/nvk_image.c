@@ -936,7 +936,9 @@ nvk_image_init(struct nvk_device *dev,
       if (result != VK_SUCCESS)
          return result;
 
+#ifdef HAVE_LIBDRM
       image->vk.drm_format_mod = eci.drmFormatModifier;
+#endif
       for (uint8_t plane = 0; plane < eci.drmFormatModifierPlaneCount; plane++) {
          explicit_row_stride_B[plane] = eci.pPlaneLayouts[plane].rowPitch;
          explicit_offsets_B[plane] = eci.pPlaneLayouts[plane].offset;
@@ -954,6 +956,7 @@ nvk_image_init(struct nvk_device *dev,
 
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(image->vk.format);
+#ifdef HAVE_LIBDRM
    if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_explicit_info =
          vk_find_struct_const(pCreateInfo->pNext,
@@ -1041,6 +1044,7 @@ nvk_image_init(struct nvk_device *dev,
          }
       }
    }
+#endif
 
    simple_mtx_init(&image->tiled_shadow_mutex, mtx_plain);
 
@@ -1068,7 +1072,11 @@ nvk_image_init(struct nvk_device *dev,
       nil_info[plane] = (struct nil_image_init_info) {
          .dim = vk_image_type_to_nil_dim(image->vk.image_type),
          .format = nil_format(nvk_format_to_pipe_format(format)),
+#ifdef HAVE_LIBDRM
          .modifier = image->vk.drm_format_mod,
+#else
+         .modifier = DRM_FORMAT_MOD_INVALID,
+#endif
          .extent_px = {
             .width = image->vk.extent.width / width_scale,
             .height = image->vk.extent.height / height_scale,
@@ -1403,11 +1411,14 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = ext;
+#ifdef HAVE_LIBDRM
          if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
              image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
             dedicated->prefersDedicatedAllocation = true;
             dedicated->requiresDedicatedAllocation = true;
-         } else if (image->can_compress) {
+         } else
+#endif
+         if (image->can_compress) {
             /* We need dedicated allocations as compressed images have to be
              * pinned to VRAM due to nouveau, and we can't have a separate
              * memory type that's pinned and non evictable due to the Vulkan API

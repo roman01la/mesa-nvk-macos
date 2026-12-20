@@ -14,7 +14,9 @@
 
 #include "vk_app_workarounds.h"
 #include "vk_common_entrypoints.h"
+#ifdef HAVE_LIBDRM
 #include "vk_drm_syncobj.h"
+#endif
 #include "vk_pipeline_cache.h"
 #include "vk_debug_utils.h"
 #include "util/u_printf.h"
@@ -247,7 +249,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
 
       dev->vk.get_timestamp = nvk_device_get_timestamp;
+#ifdef HAVE_LIBDRM
       dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+#endif
 
       result = nvk_upload_queue_init(dev, &dev->upload);
       if (result != VK_SUCCESS)
@@ -383,6 +387,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
          goto fail_mem_cache;
    }
 
+   dev->vk.as_build_ops = &nvk_as_build_ops;
+   dev->vk.cmd_dispatch_unaligned = nvk_dispatch_unaligned;
+   dev->vk.cmd_fill_buffer_addr = nvk_cmd_fill_buffer_addr;
+
    *pDevice = nvk_device_to_handle(dev);
 
    return VK_SUCCESS;
@@ -444,6 +452,9 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (dev->clear_r32g32b32)
       vk_shader_destroy(&dev->vk, &dev->clear_r32g32b32->vk, &dev->vk.alloc);
+
+   if (dev->rt_indirect_prep)
+      vk_shader_destroy(&dev->vk, &dev->rt_indirect_prep->vk, &dev->vk.alloc);
 
    if (dev->nvkmd)
       nvk_device_finish_meta(dev);

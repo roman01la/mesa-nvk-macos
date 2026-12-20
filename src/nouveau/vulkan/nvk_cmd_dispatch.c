@@ -9,6 +9,7 @@
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
 #include "nvk_shader.h"
+#include "nir_builder.h"
 
 #include "cl906f.h"
 #include "cla0b5.h"
@@ -299,6 +300,26 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
    mme_free_reg64(b, accum);
 }
 
+void
+nvk_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                       uint32_t invocations_x,
+                       uint32_t invocations_y,
+                       uint32_t invocations_z)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   const struct nvk_shader *shader = cmd->state.cs.shader;
+   assert(shader != NULL);
+
+   uint32_t unaligned_size[3] = { invocations_x, invocations_y, invocations_z };
+   nvk_descriptor_state_set_root_array(cmd, &cmd->state.cs.descriptors,
+                                       cs.unaligned_size, 0, 3, unaligned_size);
+
+   uint32_t gx = DIV_ROUND_UP(invocations_x, MAX2(shader->info.cs.local_size[0], 1u));
+   uint32_t gy = DIV_ROUND_UP(invocations_y, MAX2(shader->info.cs.local_size[1], 1u));
+   uint32_t gz = DIV_ROUND_UP(invocations_z, MAX2(shader->info.cs.local_size[2], 1u));
+   nvk_CmdDispatchBase(commandBuffer, 0, 0, 0, gx, gy, gz);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
                     uint32_t baseGroupX,
@@ -549,6 +570,215 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
 
    /* Finally we schedule the QMD */
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+   P_MTHD(p, NVA0C0, SEND_PCAS_A);
+   P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
+   if (nvk_cmd_buffer_compute_cls(cmd) <= TURING_COMPUTE_A) {
+      P_IMMD(p, NVA0C0, SEND_SIGNALING_PCAS_B, {
+            .invalidate = INVALIDATE_TRUE,
+            .schedule = SCHEDULE_TRUE
+      });
+   } else {
+      P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
+             PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
+   }
+}
+
+void
+nvk_cmd_dispatch_rt(struct nvk_cmd_buffer *cmd,
+                    struct nvk_shader *shader,
+                    uint32_t groupCountX,
+                    uint32_t groupCountY,
+                    uint32_t groupCountZ)
+{
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   struct nvk_descriptor_state *desc = &cmd->state.rt.descriptors;
+
+   nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   nvk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+   uint32_t base_workgroup[3] = { 0, 0, 0 };
+   uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
+   nvk_descriptor_state_set_root_array(cmd, desc, cs.base_group,
+                                       0, 3, base_workgroup);
+   nvk_descriptor_state_set_root_array(cmd, desc, cs.group_count,
+                                       0, 3, global_size);
+
+   if (NAK_CAN_PRINTF)
+      nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+
+   STATIC_ASSERT((sizeof(desc->root) & 0xff) == 0);
+
+   uint64_t qmd_addr = 0;
+   VkResult result = nvk_cmd_upload_qmd(cmd, shader, desc,
+                                        desc->root, sizeof(desc->root),
+                                        global_size, &qmd_addr, NULL);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   nvk_device_ensure_slm(dev, shader->info.slm_size, shader->info.crs_size);
+
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+   P_MTHD(p, NVA0C0, SEND_PCAS_A);
+   P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
+   if (nvk_cmd_buffer_compute_cls(cmd) <= TURING_COMPUTE_A) {
+      P_IMMD(p, NVA0C0, SEND_SIGNALING_PCAS_B, {
+            .invalidate = INVALIDATE_TRUE,
+            .schedule = SCHEDULE_TRUE
+      });
+   } else {
+      P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
+             PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
+   }
+}
+
+struct nvk_rt_indirect_prep_push {
+   uint64_t indirect_addr;
+   uint64_t root_launch_size_addr;
+   uint64_t qmd_x_addr;
+   uint64_t qmd_y_addr;
+   uint64_t qmd_z_addr;
+   uint32_t local_x;
+   uint32_t local_y;
+   uint32_t yz_is_16bit;
+};
+
+static struct nvk_shader *
+nvk_get_rt_indirect_prep_shader(struct nvk_device *dev)
+{
+   if (dev->rt_indirect_prep != NULL)
+      return dev->rt_indirect_prep;
+
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, nak_nir_options(pdev->nak), "nvk_rt_indirect_prep");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *indirect_addr = nir_load_push_constant(
+      &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, indirect_addr)));
+   nir_def *root_launch_addr = nir_load_push_constant(
+      &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, root_launch_size_addr)));
+   nir_def *qmd_x_addr = nir_load_push_constant(
+      &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, qmd_x_addr)));
+   nir_def *qmd_y_addr = nir_load_push_constant(
+      &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, qmd_y_addr)));
+   nir_def *qmd_z_addr = nir_load_push_constant(
+      &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, qmd_z_addr)));
+   nir_def *local_x = nir_load_push_constant(
+      &b, 1, 32, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, local_x)));
+   nir_def *local_y = nir_load_push_constant(
+      &b, 1, 32, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, local_y)));
+   nir_def *yz_16 = nir_load_push_constant(
+      &b, 1, 32, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, yz_is_16bit)));
+
+   nir_def *dims = nir_load_global(&b, 3, 32, indirect_addr, .align_mul = 4);
+   nir_store_global(&b, dims, root_launch_addr, .align_mul = 4);
+
+   nir_def *w = nir_channel(&b, dims, 0);
+   nir_def *h = nir_channel(&b, dims, 1);
+   nir_def *d = nir_channel(&b, dims, 2);
+
+   nir_def *non_empty = nir_iand(&b, nir_ine_imm(&b, w, 0),
+                        nir_iand(&b, nir_ine_imm(&b, h, 0),
+                                     nir_ine_imm(&b, d, 0)));
+   nir_def *gx = nir_bcsel(&b, non_empty,
+                           nir_udiv(&b, nir_iadd(&b, w, nir_iadd_imm(&b, local_x, -1)), local_x),
+                           nir_imm_int(&b, 0));
+   nir_def *gy = nir_bcsel(&b, non_empty,
+                           nir_udiv(&b, nir_iadd(&b, h, nir_iadd_imm(&b, local_y, -1)), local_y),
+                           nir_imm_int(&b, 0));
+   nir_def *gz = nir_bcsel(&b, non_empty, d, nir_imm_int(&b, 0));
+
+   nir_store_global(&b, gx, qmd_x_addr, .align_mul = 4);
+   nir_push_if(&b, nir_ine_imm(&b, yz_16, 0));
+   {
+      nir_store_global(&b, nir_u2u16(&b, gy), qmd_y_addr, .align_mul = 2);
+      nir_store_global(&b, nir_u2u16(&b, gz), qmd_z_addr, .align_mul = 2);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_store_global(&b, gy, qmd_y_addr, .align_mul = 4);
+      nir_store_global(&b, gz, qmd_z_addr, .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   VkResult result = nvk_compile_nir_shader(dev, b.shader, &dev->vk.alloc,
+                                            &dev->rt_indirect_prep);
+   if (result != VK_SUCCESS)
+      return NULL;
+
+   return dev->rt_indirect_prep;
+}
+
+void
+nvk_cmd_dispatch_rt_indirect(struct nvk_cmd_buffer *cmd,
+                             struct nvk_shader *shader,
+                             uint64_t indirect_addr)
+{
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   struct nvk_descriptor_state *desc = &cmd->state.rt.descriptors;
+
+   struct nvk_shader *prep = nvk_get_rt_indirect_prep_shader(dev);
+   if (prep == NULL) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   nvk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+   uint32_t zeros[3] = { 0, 0, 0 };
+   nvk_descriptor_state_set_root_array(cmd, desc, cs.base_group, 0, 3, zeros);
+   nvk_descriptor_state_set_root_array(cmd, desc, cs.group_count, 0, 3, zeros);
+   if (NAK_CAN_PRINTF)
+      nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+
+   uint64_t qmd_addr = 0, root_desc_addr = 0;
+   VkResult result = nvk_cmd_upload_qmd(cmd, shader, desc,
+                                        desc->root, sizeof(desc->root),
+                                        zeros, &qmd_addr, &root_desc_addr);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct nak_qmd_dispatch_size_layout qmd_layout =
+      nak_get_qmd_dispatch_size_layout(&pdev->nvkmd->dev_info);
+   bool yz_is_16bit = (qmd_layout.z_start != qmd_layout.y_start + 32);
+
+   struct nvk_rt_indirect_prep_push push = {
+      .indirect_addr = indirect_addr,
+      .root_launch_size_addr = root_desc_addr +
+         offsetof(struct nvk_root_descriptor_table, rt.launch_size),
+      .qmd_x_addr = qmd_addr + qmd_layout.x_start / 8,
+      .qmd_y_addr = qmd_addr + qmd_layout.y_start / 8,
+      .qmd_z_addr = qmd_addr + qmd_layout.z_start / 8,
+      .local_x = MAX2(shader->info.cs.local_size[0], 1u),
+      .local_y = MAX2(shader->info.cs.local_size[1], 1u),
+      .yz_is_16bit = yz_is_16bit ? 1u : 0u,
+   };
+   nvk_cmd_dispatch_shader(cmd, prep, &push, sizeof(push), 1, 1, 1);
+
+   nvk_device_ensure_slm(dev, shader->info.slm_size, shader->info.crs_size);
+
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 12);
+   P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES, {
+      .data = DATA_TRUE,
+      .flush_data = FLUSH_DATA_TRUE,
+   });
+   P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
+      .global_data = GLOBAL_DATA_TRUE,
+      .constant = CONSTANT_TRUE,
+   });
+   if (nvk_cmd_buffer_compute_cls(cmd) >= MAXWELL_COMPUTE_B)
+      P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
+
    P_MTHD(p, NVA0C0, SEND_PCAS_A);
    P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
    if (nvk_cmd_buffer_compute_cls(cmd) <= TURING_COMPUTE_A) {

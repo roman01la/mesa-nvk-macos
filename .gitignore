@@ -5,5 +5,7 @@
 *.pyo
 *.out
 /build
+/build-macos*
 .venv/
+.DS_Store
 *.mda.tar

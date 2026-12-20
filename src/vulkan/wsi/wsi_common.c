@@ -446,10 +446,17 @@ get_blit_type(const struct wsi_device *wsi,
       return WSI_SWAPCHAIN_IMAGE_BLIT;
    }
 #endif
+   case WSI_IMAGE_TYPE_HEADLESS:
+      return WSI_SWAPCHAIN_NO_BLIT;
    default:
       UNREACHABLE("Invalid image type");
    }
 }
+
+static VkResult
+wsi_create_headless_image_mem(const struct wsi_swapchain *chain,
+                              const struct wsi_image_info *info,
+                              struct wsi_image *image);
 
 static VkResult
 configure_image(const struct wsi_swapchain *chain,
@@ -487,6 +494,15 @@ configure_image(const struct wsi_swapchain *chain,
       return wsi_metal_configure_image(chain, pCreateInfo, metal_params, info);
    }
 #endif
+   case WSI_IMAGE_TYPE_HEADLESS: {
+      VkResult result = wsi_configure_image(chain, pCreateInfo, 0, info);
+      if (result != VK_SUCCESS)
+         return result;
+      info->create.tiling = VK_IMAGE_TILING_OPTIMAL;
+      info->select_image_memory_type = wsi_select_device_memory_type;
+      info->create_mem = wsi_create_headless_image_mem;
+      return VK_SUCCESS;
+   }
    default:
       UNREACHABLE("Invalid image type");
    }
@@ -2911,7 +2927,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw) {
+      if (wsi->sw && swapchain->image_info.image_type != WSI_IMAGE_TYPE_HEADLESS) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }
@@ -3534,6 +3550,41 @@ wsi_configure_image_blit_image(UNUSED const struct wsi_swapchain *chain,
    info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
    info->wsi.blit_src = true;
    info->finish_create = wsi_finish_create_blit_context;
+}
+
+static VkResult
+wsi_create_headless_image_mem(const struct wsi_swapchain *chain,
+                              const struct wsi_image_info *info,
+                              struct wsi_image *image)
+{
+   const struct wsi_device *wsi = chain->wsi;
+
+   VkMemoryRequirements reqs;
+   wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
+
+   const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .image = image->image,
+      .buffer = VK_NULL_HANDLE,
+   };
+   const VkMemoryAllocateInfo memory_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &memory_dedicated_info,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex =
+         wsi_select_device_memory_type(wsi, reqs.memoryTypeBits),
+   };
+
+   VkResult result = wsi->AllocateMemory(chain->device, &memory_info,
+                                         &chain->alloc, &image->memory);
+   if (result != VK_SUCCESS)
+      return result;
+
+   image->num_planes = 1;
+   image->sizes[0] = reqs.size;
+   image->row_pitches[0] = 0;
+   image->offsets[0] = 0;
+   return VK_SUCCESS;
 }
 
 static VkResult

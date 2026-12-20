@@ -335,9 +335,12 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
       id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
       id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
 
-      NSUInteger image_size = height * row_pitch;
+      NSUInteger image_size = (NSUInteger)height * (NSUInteger)row_pitch;
+      /* Apple Silicon MTLDevice newBufferWithBytesNoCopy requires 16 KB page-aligned length */
+      NSUInteger page_size = (NSUInteger)getpagesize();
+      NSUInteger aligned_size = (image_size + page_size - 1UL) & ~(page_size - 1UL);
       id<MTLBuffer> image_buffer = [[context->device newBufferWithBytesNoCopy:buffer
-         length:image_size
+         length:aligned_size
          options:MTLResourceStorageModeShared
          deallocator:nil] autorelease];
 

@@ -520,13 +520,24 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    }
 
    struct wsi_base_image_params *image_params = NULL;
+   struct wsi_base_image_params headless_params;
    struct wsi_cpu_image_params cpu_params;
    struct wsi_drm_image_params drm_params;
    if (wsi_device->sw) {
+#ifdef __APPLE__
+      /* Discrete macOS GPUs (e.g. NVK RTX 5070) set sw_device=true only so
+       * CAMetalLayer WSI can blit to DART staging. Headless surfaces never
+       * scan out to CPU/Metal, so keep them in tiled device-local VRAM. */
+      headless_params = (struct wsi_base_image_params) {
+         .image_type = WSI_IMAGE_TYPE_HEADLESS,
+      };
+      image_params = &headless_params;
+#else
       cpu_params = (struct wsi_cpu_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_CPU,
       };
       image_params = &cpu_params.base;
+#endif
    } else {
       drm_params = (struct wsi_drm_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_DRM,

@@ -23,7 +23,14 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
    if (pdev->vk.instance->enabled_extensions.KHR_display)
       display_fd = nvkmd_pdev_get_drm_primary_fd(pdev->nvkmd);
    struct wsi_device_options wsi_options = {
-      .sw_device = false
+#ifdef __APPLE__
+      /* Use WSI_IMAGE_TYPE_CPU + WSI_SWAPCHAIN_BUFFER_BLIT on macOS Metal:
+       * RTX 5070 renders to tiled GDDR7 VRAM, blits to DART linear staging,
+       * and wsi_common_metal blits directly onto CAMetalLayer. */
+      .sw_device = true,
+#else
+      .sw_device = false,
+#endif
    };
    result = wsi_device_init(&pdev->wsi_device,
                             nvk_physical_device_to_handle(pdev),
@@ -40,12 +47,19 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
 
    pdev->vk.wsi_device = &pdev->wsi_device;
 
+#ifdef __APPLE__
+   nvk_wsi_display_init(pdev);
+#endif
+
    return result;
 }
 
 void
 nvk_finish_wsi(struct nvk_physical_device *pdev)
 {
+#ifdef __APPLE__
+   nvk_wsi_display_finish(pdev);
+#endif
    pdev->vk.wsi_device = NULL;
    wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);
 }

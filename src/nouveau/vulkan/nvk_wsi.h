@@ -10,4 +10,9 @@
 VkResult nvk_init_wsi(struct nvk_physical_device *pdev);
 void nvk_finish_wsi(struct nvk_physical_device *pdev);
 
+#ifdef __APPLE__
+VkResult nvk_wsi_display_init(struct nvk_physical_device *pdev);
+void nvk_wsi_display_finish(struct nvk_physical_device *pdev);
+#endif
+
 #endif

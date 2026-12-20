@@ -16,7 +16,9 @@
 #include "nvk_shader.h"
 #include "nvk_wsi.h"
 #include "nvkmd/nvkmd.h"
+#ifdef HAVE_LIBDRM
 #include "nvkmd/nouveau/nvkmd_nouveau.h"
+#endif
 #include "git_sha1.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
@@ -25,12 +27,16 @@
 
 #include "vk_android.h"
 #include "vk_device.h"
+#ifdef HAVE_LIBDRM
 #include "vk_drm_syncobj.h"
+#endif
 #include "vk_physical_device.h"
 #include "vk_shader_module.h"
 #include "vulkan/wsi/wsi_common.h"
 
+#ifdef HAVE_LIBDRM
 #include <sys/sysmacros.h>
+#endif
 
 #include "nv_push.h"
 #include "cl90c0.h"
@@ -110,7 +116,7 @@ nvk_has_astc(const struct nv_device_info *info)
 static void
 nvk_get_device_extensions(const struct nvk_instance *instance,
                           const struct nv_device_info *info,
-                          bool has_tiled_bos,
+                          const struct nvkmd_info *kmd_info,
                           struct vk_device_extension_table *ext)
 {
    const bool h264dec = nvk_video_enabled(instance, info);
@@ -118,6 +124,8 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
     * they follow whether any decode codec is built.
     */
    const bool video = h264dec;
+   const bool has_dma_buf = kmd_info->has_dma_buf;
+   const bool has_tiled_bos = kmd_info->has_alloc_tiled;
 
    *ext = (struct vk_device_extension_table) {
       .KHR_8bit_storage = true,
@@ -129,8 +137,10 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_cooperative_matrix = info->cls_eng3d >= TURING_A,
       .KHR_copy_commands2 = true,
       .KHR_copy_memory_indirect = true,
+      .KHR_acceleration_structure = info->cls_eng3d >= TURING_A,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
+      .KHR_deferred_host_operations = info->cls_eng3d >= TURING_A,
       .KHR_depth_clamp_zero_one = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
@@ -140,12 +150,32 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = true,
-      .KHR_external_fence = true,
-      .KHR_external_fence_fd = true,
-      .KHR_external_memory = true,
-      .KHR_external_memory_fd = true,
-      .KHR_external_semaphore = true,
-      .KHR_external_semaphore_fd = true,
+      .KHR_external_fence =
+#ifdef HAVE_LIBDRM
+         has_dma_buf,
+#else
+         false,
+#endif
+      .KHR_external_fence_fd =
+#ifdef HAVE_LIBDRM
+         has_dma_buf,
+#else
+         false,
+#endif
+      .KHR_external_memory = has_dma_buf,
+      .KHR_external_memory_fd = has_dma_buf,
+      .KHR_external_semaphore =
+#ifdef HAVE_LIBDRM
+         has_dma_buf,
+#else
+         false,
+#endif
+      .KHR_external_semaphore_fd =
+#ifdef HAVE_LIBDRM
+         has_dma_buf,
+#else
+         false,
+#endif
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric = info->cls_eng3d >= TURING_A,
       .KHR_fragment_shading_rate = info->cls_eng3d >= TURING_A,
@@ -184,6 +214,8 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_present_wait2 = true,
 #endif
       .KHR_push_descriptor = true,
+      .KHR_ray_query = info->cls_eng3d >= TURING_A,
+      .KHR_ray_tracing_pipeline = info->cls_eng3d >= TURING_A,
       .KHR_relaxed_block_layout = true,
       .KHR_robustness2 = true,
       .KHR_sampler_mirror_clamp_to_edge = true,
@@ -252,13 +284,28 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
 #endif
-      .EXT_image_drm_format_modifier = has_tiled_bos,
+      .EXT_image_drm_format_modifier =
+#ifdef HAVE_LIBDRM
+         has_dma_buf && has_tiled_bos,
+#else
+         false,
+#endif
       .EXT_dynamic_rendering_unused_attachments = true,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
-      .EXT_external_memory_dma_buf = true,
-      .EXT_external_semaphore_drm_syncobj = true,
+      .EXT_external_memory_dma_buf =
+#ifdef HAVE_LIBDRM
+         has_dma_buf,
+#else
+         false,
+#endif
+      .EXT_external_semaphore_drm_syncobj =
+#ifdef HAVE_LIBDRM
+         has_dma_buf,
+#else
+         false,
+#endif
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -275,7 +322,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_mesh_shader = info->cls_eng3d >= TURING_A,
-      .EXT_map_memory_placed = true,
+      .EXT_map_memory_placed = kmd_info->has_map_fixed,
       .EXT_memory_budget = true,
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
@@ -285,7 +332,12 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_robustness = true,
-      .EXT_physical_device_drm = true,
+      .EXT_physical_device_drm =
+#ifdef HAVE_LIBDRM
+         has_dma_buf,
+#else
+         false,
+#endif
       .EXT_post_depth_coverage = info->cls_eng3d >= MAXWELL_B,
 #ifdef NVK_USE_WSI_PLATFORM
       .EXT_present_timing = true,
@@ -736,6 +788,14 @@ nvk_get_device_features(const struct nv_device_info *info,
       .memoryMapRangePlaced = false,
       .memoryUnmapReserve = true,
 
+      /* VK_KHR_acceleration_structure / VK_KHR_ray_query / VK_KHR_ray_tracing_pipeline */
+      .accelerationStructure = info->cls_eng3d >= TURING_A,
+      .descriptorBindingAccelerationStructureUpdateAfterBind = info->cls_eng3d >= TURING_A,
+      .rayQuery = info->cls_eng3d >= TURING_A,
+      .rayTracingPipeline = info->cls_eng3d >= TURING_A,
+      .rayTracingPipelineTraceRaysIndirect = info->cls_eng3d >= TURING_A,
+      .rayTraversalPrimitiveCulling = info->cls_eng3d >= TURING_A,
+
       /* VK_EXT_mesh_shader */
       .taskShader = info->cls_eng3d >= TURING_A,
       .meshShader = info->cls_eng3d >= TURING_A,
@@ -863,7 +923,7 @@ nvk_get_device_features(const struct nv_device_info *info,
       .bufferDeviceAddressAllocationAlignment = true,
 
       /* VK_EXT_external_semaphore_drm_syncobj */
-      .externalSemaphoreDrmSyncobj = true,
+      .externalSemaphoreDrmSyncobj = supported_extensions->EXT_external_semaphore_drm_syncobj,
    };
 }
 
@@ -1213,7 +1273,27 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       .storageBufferDescriptorSize = sizeof(union nvk_buffer_descriptor),
       .robustStorageBufferDescriptorSize = sizeof(union nvk_buffer_descriptor),
       .inputAttachmentDescriptorSize = sizeof(struct nvk_sampled_image_descriptor),
-      .accelerationStructureDescriptorSize = 0,
+      .accelerationStructureDescriptorSize = sizeof(uint64_t),
+
+      /* VK_KHR_acceleration_structure */
+      .maxGeometryCount = (1u << 24) - 1,
+      .maxInstanceCount = (1u << 24) - 1,
+      .maxPrimitiveCount = (1u << 29) - 1,
+      .maxPerStageDescriptorAccelerationStructures = 1048576,
+      .maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 1048576,
+      .maxDescriptorSetAccelerationStructures = 1048576,
+      .maxDescriptorSetUpdateAfterBindAccelerationStructures = 1048576,
+      .minAccelerationStructureScratchOffsetAlignment = 128,
+
+      /* VK_KHR_ray_tracing_pipeline */
+      .shaderGroupHandleSize = 32,
+      .maxRayRecursionDepth = 8,
+      .maxShaderGroupStride = 4096,
+      .shaderGroupBaseAlignment = 64,
+      .shaderGroupHandleCaptureReplaySize = 32,
+      .maxRayDispatchInvocationCount = 1u << 30,
+      .shaderGroupHandleAlignment = 32,
+      .maxRayHitAttributeSize = 32,
       .maxSamplerDescriptorBufferRange = UINT32_MAX,
       .maxResourceDescriptorBufferRange = UINT32_MAX,
       .samplerDescriptorBufferAddressSpaceSize = UINT32_MAX,
@@ -1551,19 +1631,12 @@ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
    return pdev->info.vram_size_B - used;
 }
 
-VkResult
-nvk_create_drm_physical_device(struct vk_instance *_instance,
-                               struct _drmDevice *drm_device,
-                               struct vk_physical_device **pdev_out)
+static VkResult
+nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
+                                      struct nvkmd_pdev *nvkmd,
+                                      struct vk_physical_device **pdev_out)
 {
-   struct nvk_instance *instance = (struct nvk_instance *)_instance;
    VkResult result;
-
-   struct nvkmd_pdev *nvkmd;
-   result = nvkmd_try_create_pdev_for_drm(drm_device, &instance->vk.base,
-                                          instance->debug_flags, &nvkmd);
-   if (result != VK_SUCCESS)
-      return result;
 
    /* We don't support anything pre-Kepler */
    if (nvkmd->dev_info.cls_eng3d < KEPLER_A) {
@@ -1605,7 +1678,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
 
    struct vk_device_extension_table supported_extensions;
    nvk_get_device_extensions(instance, &nvkmd->dev_info,
-                             nvkmd->kmd_info.has_alloc_tiled,
+                             &nvkmd->kmd_info,
                              &supported_extensions);
 
    struct vk_features supported_features;
@@ -1615,6 +1688,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
    struct vk_properties properties;
    nvk_get_device_properties(instance, &nvkmd->dev_info, &properties);
 
+#ifdef HAVE_LIBDRM
    if (nvkmd->drm.render_dev) {
       properties.drmHasRender = true;
       properties.drmRenderMajor = major(nvkmd->drm.render_dev);
@@ -1626,6 +1700,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
       properties.drmPrimaryMajor = major(nvkmd->drm.primary_dev);
       properties.drmPrimaryMinor = minor(nvkmd->drm.primary_dev);
    }
+#endif
 
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                     &supported_extensions,
@@ -1683,6 +1758,7 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
          .heapIndex = vram_heap_idx,
       };
 
+#ifndef __APPLE__
       if (pdev->info.cls_eng3d >= MAXWELL_A) {
          pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
             .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
@@ -1691,9 +1767,14 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
             .heapIndex = bar_heap_idx,
          };
       }
+#endif
    }
 
    uint32_t sysmem_heap_idx = pdev->mem_heap_count++;
+#ifdef __APPLE__
+   /* Cap host-visible heap advertisement to our 1 GB persistent Apple Silicon DART GART pool */
+   heap_size = MIN2(heap_size, 1024ULL << 20);
+#endif
    pdev->mem_heaps[sysmem_heap_idx] = (struct nvk_memory_heap) {
       .size = heap_size,
       .flags = 0,
@@ -1731,6 +1812,23 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
          .heapIndex = sysmem_heap_idx,
       };
+#ifdef __APPLE__
+      /* Place 256 MB WC BAR1 (DEVICE_LOCAL|HOST_VISIBLE) AFTER cached GART
+       * sysmem so generic HOST_VISIBLE|HOST_COHERENT staging/readback/placed-map
+       * requests use cached Normal RAM (1 GB DART GART), while apps explicitly
+       * requesting DEVICE_LOCAL|HOST_VISIBLE get direct WC BAR1 VRAM. */
+      if (pdev->info.vram_size_B > 0 && pdev->info.cls_eng3d >= MAXWELL_A) {
+         uint32_t bar_heap_idx = (pdev->info.bar_size_B > 0 &&
+                                  pdev->info.bar_size_B < pdev->info.vram_size_B)
+                                    ? 1 : 0;
+         pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            .heapIndex = bar_heap_idx,
+         };
+      }
+#endif
    }
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
@@ -1782,6 +1880,46 @@ fail_nvkmd:
    nvkmd_pdev_destroy(nvkmd);
    return result;
 }
+
+VkResult
+nvk_create_drm_physical_device(struct vk_instance *_instance,
+                               struct _drmDevice *drm_device,
+                               struct vk_physical_device **pdev_out)
+{
+   struct nvk_instance *instance = (struct nvk_instance *)_instance;
+   struct nvkmd_pdev *nvkmd;
+   VkResult result = nvkmd_try_create_pdev_for_drm(drm_device, &instance->vk.base,
+                                                   instance->debug_flags, &nvkmd);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return nvk_create_physical_device_from_nvkmd(instance, nvkmd, pdev_out);
+}
+
+#ifdef __APPLE__
+VkResult
+nvk_enumerate_nvgpu_physical_devices(struct vk_instance *_instance)
+{
+   struct nvk_instance *instance = (struct nvk_instance *)_instance;
+   struct nvkmd_pdev *nvkmd = NULL;
+   VkResult result = nvkmd_try_create_pdev_nvgpu(&instance->vk.base,
+                                                 instance->debug_flags, &nvkmd);
+   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+      return VK_SUCCESS;
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct vk_physical_device *pdev = NULL;
+   result = nvk_create_physical_device_from_nvkmd(instance, nvkmd, &pdev);
+   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+      return VK_SUCCESS;
+   if (result != VK_SUCCESS)
+      return result;
+
+   list_addtail(&pdev->link, &instance->vk.physical_devices.list);
+   return VK_SUCCESS;
+}
+#endif
 
 void
 nvk_physical_device_destroy(struct vk_physical_device *vk_pdev)

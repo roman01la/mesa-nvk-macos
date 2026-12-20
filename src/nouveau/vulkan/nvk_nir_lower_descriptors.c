@@ -10,6 +10,7 @@
 #include "vk_pipeline.h"
 
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "nir_deref.h"
 
 #include "clb097.h"
@@ -1522,6 +1523,56 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
 }
 
 static bool
+lower_as_descriptor_instr(nir_builder *b, nir_instr *instr, void *_data)
+{
+   const struct lower_descriptors_ctx *ctx = _data;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+   if (intrin->intrinsic != nir_intrinsic_vulkan_resource_index &&
+       intrin->intrinsic != nir_intrinsic_vulkan_resource_reindex &&
+       intrin->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+      return false;
+
+   if (nir_intrinsic_desc_type(intrin) != nir_descriptor_type_acceleration_structure)
+      return false;
+
+   b->cursor = nir_instr_remove(&intrin->instr);
+
+   nir_def *res = NULL;
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_vulkan_resource_index: {
+      uint32_t set = nir_intrinsic_desc_set(intrin);
+      uint32_t binding = nir_intrinsic_binding(intrin);
+      nir_def *index = intrin->src[0].ssa;
+      const struct nvk_descriptor_set_binding_layout *bl =
+         get_binding_layout(set, binding, ctx);
+      nir_def *set_addr = load_descriptor_set_addr(b, set, ctx);
+      nir_def *off = nir_iadd_imm(b, nir_imul_imm(b, index, bl->stride), bl->offset);
+      res = nir_iadd(b, set_addr, nir_u2u64(b, off));
+      break;
+   }
+   case nir_intrinsic_vulkan_resource_reindex: {
+      nir_def *addr = intrin->src[0].ssa;
+      nir_def *index = intrin->src[1].ssa;
+      res = nir_iadd(b, addr, nir_u2u64(b, nir_imul_imm(b, index, sizeof(uint64_t))));
+      break;
+   }
+   case nir_intrinsic_load_vulkan_descriptor: {
+      nir_def *as_u32 = nir_load_global_constant(b, 2, 32, intrin->src[0].ssa, .align_mul = 8);
+      res = nir_pack_64_2x32(b, as_u32);
+      break;
+   }
+   default:
+      return false;
+   }
+
+   nir_def_rewrite_uses(&intrin->def, res);
+   return true;
+}
+
+static bool
 lower_ssbo_descriptor_instr(nir_builder *b, nir_instr *instr,
                             void *_data)
 {
@@ -1543,10 +1594,41 @@ lower_ssbo_descriptor_instr(nir_builder *b, nir_instr *instr,
    }
 }
 
+static bool
+nvk_nir_lower_unaligned_dispatch(nir_shader *nir,
+                                 const struct lower_descriptors_ctx *ctx)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *wg_id = nir_load_workgroup_id(&b);
+   nir_def *local_id = nir_load_local_invocation_id(&b);
+   nir_def *local_sz = nir_imm_ivec3(&b,
+                                     MAX2(nir->info.workgroup_size[0], 1u),
+                                     MAX2(nir->info.workgroup_size[1], 1u),
+                                     MAX2(nir->info.workgroup_size[2], 1u));
+   nir_def *gid = nir_iadd(&b, nir_imul(&b, wg_id, local_sz), local_id);
+   nir_def *max_inv = load_root_table(&b, 3, 32, cs.unaligned_size, ctx);
+   nir_def *in_bounds = nir_ball(&b, nir_ult(&b, gid, max_inv));
+
+   nir_if *nif = nir_push_if(&b, in_bounds);
+   nir_cf_reinsert(&body, nir_after_cf_list(&nif->then_list));
+   nir_pop_if(&b, nif);
+
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
 bool
 nvk_nir_lower_descriptors(nir_shader *nir,
                           const struct nvk_physical_device *pdev,
                           VkShaderCreateFlagsEXT shader_flags,
+                          VkShaderCreateFlagsMESA internal_flags,
                           const struct vk_pipeline_robustness_state *rs,
                           uint32_t set_layout_count,
                           struct vk_descriptor_set_layout * const *set_layouts,
@@ -1601,6 +1683,10 @@ nvk_nir_lower_descriptors(nir_shader *nir,
                                     (void *)&ctx);
    }
 
+   bool pass_lower_as =
+      nir_shader_instructions_pass(nir, lower_as_descriptor_instr,
+                                   nir_metadata_control_flow,
+                                   (void *)&ctx);
    bool pass_lower_descriptors =
       nir_shader_instructions_pass(nir, try_lower_descriptors_instr,
                                    nir_metadata_control_flow,
@@ -1609,5 +1695,8 @@ nvk_nir_lower_descriptors(nir_shader *nir,
       nir_shader_instructions_pass(nir, lower_ssbo_descriptor_instr,
                                    nir_metadata_none,
                                    (void *)&ctx);
-   return pass_lower_ubo || pass_lower_descriptors || pass_lower_ssbo;
+   bool pass_unaligned = false;
+   if (internal_flags & VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA)
+      pass_unaligned = nvk_nir_lower_unaligned_dispatch(nir, &ctx);
+   return pass_lower_ubo || pass_lower_as || pass_lower_descriptors || pass_lower_ssbo || pass_unaligned;
 }

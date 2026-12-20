@@ -46,7 +46,11 @@ nvk_memory_type_flags(const VkMemoryType *type,
 {
    enum nvkmd_mem_flags flags = 0;
    if (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+#ifdef __APPLE__
+      if (pinned_to_vram || (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+#else
       if (pinned_to_vram)
+#endif
          flags = NVKMD_MEM_VRAM;
       else
          flags = NVKMD_MEM_LOCAL;
@@ -172,6 +176,7 @@ nvk_AllocateMemory(VkDevice device,
 
       mem->dedicated_image = image;
 
+#ifdef HAVE_LIBDRM
       if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
           image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
          /* This image might be shared with GL so we need to set the BO flags
@@ -181,7 +186,9 @@ nvk_AllocateMemory(VkDevice device,
          alignment = MAX2(alignment, image->planes[0].nil.align_B);
          pte_kind = image->planes[0].nil.pte_kind;
          tile_mode = image->planes[0].nil.tile_mode;
-      } else if (image->can_compress && not_shared) {
+      } else
+#endif
+      if (image->can_compress && not_shared) {
          /* If it's a dedicated alloc and it's not modifiers or shared, then
           * it's marked for compression and larger pages, so we set the pinned
           * bit and up the alignment.

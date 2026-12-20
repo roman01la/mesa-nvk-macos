@@ -10,6 +10,8 @@
 #include "nvk_device.h"
 #include "nvk_format.h"
 #include "nvk_physical_device.h"
+#include "vk_acceleration_structure.h"
+#include "clc597.h"
 
 #include "vk_format.h"
 
@@ -23,6 +25,10 @@ nvk_get_buffer_format_features(const struct nvk_physical_device *pdev,
 
    if (nvk_get_va_format(pdev, vk_format))
       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+
+   if (pdev->info.cls_eng3d >= TURING_A &&
+       vk_acceleration_struct_vtx_format_supported(vk_format))
+      features |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
 
    enum pipe_format p_format = nvk_format_to_pipe_format(vk_format);
    if (nil_format_supports_buffer(&pdev->info, p_format)) {

@@ -41,6 +41,14 @@ struct vk_shader_module;
 #define NVK_SHADER_STAGE_GRAPHICS_BITS \
    (NVK_SHADER_STAGE_VTGM_BITS | VK_SHADER_STAGE_FRAGMENT_BIT)
 
+#define NVK_SHADER_STAGE_RT_BITS \
+   (VK_SHADER_STAGE_RAYGEN_BIT_KHR | \
+    VK_SHADER_STAGE_ANY_HIT_BIT_KHR | \
+    VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | \
+    VK_SHADER_STAGE_MISS_BIT_KHR | \
+    VK_SHADER_STAGE_INTERSECTION_BIT_KHR | \
+    VK_SHADER_STAGE_CALLABLE_BIT_KHR)
+
 static inline mesa_shader_stage
 nvk_last_vtgm_shader_stage(VkShaderStageFlags stages)
 {
@@ -154,10 +162,13 @@ bool
 nvk_nir_lower_descriptors(nir_shader *nir,
                           const struct nvk_physical_device *pdev,
                           VkShaderCreateFlagsEXT shader_flags,
+                          VkShaderCreateFlagsMESA internal_flags,
                           const struct vk_pipeline_robustness_state *rs,
                           uint32_t set_layout_count,
                           struct vk_descriptor_set_layout * const *set_layouts,
                           struct nvk_cbuf_map *cbuf_map_out);
+
+bool nvk_nir_lower_ray_queries(nir_shader *shader);
 
 bool nvk_nir_lower_mesh_shader(nir_shader *nir, VkShaderCreateFlagsEXT shader_flags);
 bool nvk_nir_lower_task_shader(nir_shader *nir);
@@ -166,6 +177,19 @@ VkResult
 nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
                        const VkAllocationCallbacks *alloc,
                        struct nvk_shader **shader_out);
+
+VkResult
+nvk_compile_rt_compute_nir(struct nvk_device *dev, nir_shader *nir,
+                           VkShaderCreateFlagsEXT shader_flags,
+                           const struct vk_pipeline_robustness_state *rs,
+                           uint32_t set_layout_count,
+                           struct vk_descriptor_set_layout * const *set_layouts,
+                           const VkAllocationCallbacks *alloc,
+                           struct nvk_shader **shader_out);
+
+struct spirv_to_nir_options
+nvk_rt_get_spirv_options(struct nvk_physical_device *pdev,
+                         const struct vk_pipeline_robustness_state *rs);
 
 uint32_t mesa_to_nv9097_shader_type(mesa_shader_stage stage, bool has_task_shader);
 uint32_t nvk_pipeline_bind_group(mesa_shader_stage stage, bool has_task_shader);

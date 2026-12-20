@@ -158,6 +158,13 @@ nvk_get_spirv_options(struct vk_physical_device *vk_pdev,
    };
 }
 
+struct spirv_to_nir_options
+nvk_rt_get_spirv_options(struct nvk_physical_device *pdev,
+                         const struct vk_pipeline_robustness_state *rs)
+{
+   return nvk_get_spirv_options(&pdev->vk, MESA_SHADER_COMPUTE, rs);
+}
+
 static void
 nvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                    nir_shader *nir,
@@ -376,6 +383,7 @@ lookup_ycbcr_conversion(const void *_state, uint32_t set,
 static void
 nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
               VkShaderCreateFlagsEXT shader_flags,
+              VkShaderCreateFlagsMESA internal_flags,
               const struct vk_pipeline_robustness_state *rs,
               uint32_t set_layout_count,
               struct vk_descriptor_set_layout * const *set_layouts,
@@ -434,8 +442,12 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
    if (pdev->info.cls_eng3d < MAXWELL_A)
       NIR_PASS(_, nir, nak_nir_lower_image_addrs, pdev->nak);
 
-   NIR_PASS(_, nir, nvk_nir_lower_descriptors, pdev, shader_flags, rs,
+   NIR_PASS(_, nir, nvk_nir_lower_descriptors, pdev, shader_flags, internal_flags, rs,
             set_layout_count, set_layouts, cbuf_map);
+
+   NIR_PASS(_, nir, nir_opt_ray_queries);
+   NIR_PASS(_, nir, nir_opt_ray_query_ranges);
+   NIR_PASS(_, nir, nvk_nir_lower_ray_queries);
 
    if (nvk_use_bindless_cbuf(&pdev->info)) {
       /* On Turing+ where we have bindless cbufs, we use ACCESS_NON_UNIFORM to
@@ -1147,7 +1159,7 @@ nvk_compile_shader(struct nvk_device *dev,
    }
 
    if (!nir->info.io_lowered) {
-      nvk_lower_nir(dev, nir, info->flags, info->robustness,
+      nvk_lower_nir(dev, nir, info->flags, info->internal_flags, info->robustness,
                   info->set_layout_count, info->set_layouts,
                   cbuf_map);
    }
@@ -1234,6 +1246,42 @@ nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
    return VK_SUCCESS;
 }
 
+VkResult
+nvk_compile_rt_compute_nir(struct nvk_device *dev, nir_shader *nir,
+                           VkShaderCreateFlagsEXT shader_flags,
+                           const struct vk_pipeline_robustness_state *rs,
+                           uint32_t set_layout_count,
+                           struct vk_descriptor_set_layout * const *set_layouts,
+                           const VkAllocationCallbacks *alloc,
+                           struct nvk_shader **shader_out)
+{
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
+   assert(nir->info.stage == MESA_SHADER_COMPUTE);
+   if (nir->options == NULL)
+      nir->options = nvk_get_nir_options((struct vk_physical_device *)&pdev->vk,
+                                         nir->info.stage, rs);
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_COMPUTE,
+      .flags = shader_flags,
+      .nir = nir,
+      .robustness = rs,
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+
+   struct vk_shader *shader = NULL;
+   struct nvk_cbuf_map cbuf_map = {0};
+   VkResult result = nvk_compile_shader(dev, &info, NULL, alloc, &shader, &cbuf_map);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *shader_out = container_of(shader, struct nvk_shader, vk);
+
+   return VK_SUCCESS;
+}
+
 static void
 nir_opts(nir_shader *nir, void *data)
 {
@@ -1307,7 +1355,7 @@ nvk_compile_shaders(struct vk_device *vk_dev,
          }
       }
 
-      nvk_lower_nir(dev, nir, info->flags, info->robustness,
+      nvk_lower_nir(dev, nir, info->flags, info->internal_flags, info->robustness,
                     info->set_layout_count, info->set_layouts,
                     &cbuf_maps[i]);
 

@@ -59,6 +59,7 @@ nvk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    nvk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+   nvk_descriptor_state_fini(cmd, &cmd->state.rt.descriptors);
 
    nvk_cmd_pool_free_mem_list(pool, &cmd->owned_mem);
    nvk_cmd_pool_free_gart_mem_list(pool, &cmd->owned_gart_mem);
@@ -120,6 +121,7 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
 
    nvk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+   nvk_descriptor_state_fini(cmd, &cmd->state.rt.descriptors);
 
    nvk_cmd_pool_free_mem_list(pool, &cmd->owned_mem);
    nvk_cmd_pool_free_gart_mem_list(pool, &cmd->owned_gart_mem);
@@ -459,6 +461,7 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     */
    nvk_cmd_invalidate_graphics_state(cmd);
    nvk_cmd_invalidate_compute_state(cmd);
+   memset(&cmd->state.rt, 0, sizeof(cmd->state.rt));
 }
 
 enum nvk_barrier {
@@ -487,7 +490,8 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
        vk_expand_pipeline_stage_flags2(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
       barriers |= NVK_BARRIER_WFI;
 
-   if (access & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+   if (access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                 VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR))
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
@@ -531,7 +535,8 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT))
       barriers |= NVK_BARRIER_INVALIDATE_TEX_DATA;
 
-   if (access & VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+   if (access & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR))
       barriers |= NVK_BARRIER_INVALIDATE_SHADER_DATA;
 
    if ((access & VK_ACCESS_2_TRANSFER_READ_BIT) &&
@@ -1216,6 +1221,11 @@ nvk_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
       nvk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors,
                                pBindDescriptorSetsInfo);
    }
+
+   if (pBindDescriptorSetsInfo->stageFlags & NVK_SHADER_STAGE_RT_BITS) {
+      nvk_bind_descriptor_sets(cmd, &cmd->state.rt.descriptors,
+                               pBindDescriptorSetsInfo);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1286,6 +1296,11 @@ nvk_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
       nvk_set_descriptor_buffer_offsets(cmd, &cmd->state.cs.descriptors,
                                         pInfo);
    }
+
+   if (pInfo->stageFlags & NVK_SHADER_STAGE_RT_BITS) {
+      nvk_set_descriptor_buffer_offsets(cmd, &cmd->state.rt.descriptors,
+                                        pInfo);
+   }
 }
 
 static void
@@ -1320,6 +1335,10 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       nvk_bind_embedded_samplers(cmd, &cmd->state.cs.descriptors, pInfo);
    }
+
+   if (pInfo->stageFlags & NVK_SHADER_STAGE_RT_BITS) {
+      nvk_bind_embedded_samplers(cmd, &cmd->state.rt.descriptors, pInfo);
+   }
 }
 
 static void
@@ -1346,6 +1365,9 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       nvk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
+
+   if (pPushConstantsInfo->stageFlags & NVK_SHADER_STAGE_RT_BITS)
+      nvk_push_constants(cmd, &cmd->state.rt.descriptors, pPushConstantsInfo);
 }
 
 static struct nvk_push_descriptor_set *
@@ -1411,6 +1433,11 @@ nvk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
 
    if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       nvk_push_descriptor_set(cmd, &cmd->state.cs.descriptors,
+                              pPushDescriptorSetInfo);
+   }
+
+   if (pPushDescriptorSetInfo->stageFlags & NVK_SHADER_STAGE_RT_BITS) {
+      nvk_push_descriptor_set(cmd, &cmd->state.rt.descriptors,
                               pPushDescriptorSetInfo);
    }
 }

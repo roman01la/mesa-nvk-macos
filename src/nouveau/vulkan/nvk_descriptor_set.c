@@ -4,6 +4,8 @@
  */
 #include "nvk_descriptor_set.h"
 
+#include "vk_acceleration_structure.h"
+
 #include "nvk_buffer.h"
 #include "nvk_buffer_view.h"
 #include "nvk_descriptor_set_layout.h"
@@ -260,6 +262,16 @@ write_storage_image_view_desc(struct nvk_descriptor_writer *w,
 }
 
 static void
+write_as_desc(struct nvk_descriptor_writer *w,
+              VkAccelerationStructureKHR accel_struct,
+              uint32_t binding, uint32_t elem)
+{
+   VK_FROM_HANDLE(vk_acceleration_structure, as, accel_struct);
+   uint64_t va = as ? vk_acceleration_structure_get_va(as) : 0;
+   write_desc(w, binding, elem, &va, sizeof(va));
+}
+
+static void
 write_ubo_desc(struct nvk_descriptor_writer *w,
                const VkDescriptorBufferInfo *const info,
                uint32_t binding, uint32_t elem)
@@ -462,6 +474,17 @@ nvk_UpdateDescriptorSets(VkDevice device,
          break;
       }
 
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+         const VkWriteDescriptorSetAccelerationStructureKHR *as_write =
+            vk_find_struct_const(write->pNext,
+                                 WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+         for (uint32_t j = 0; j < write->descriptorCount; j++) {
+            write_as_desc(&w, as_write->pAccelerationStructures[j],
+                          write->dstBinding, write->dstArrayElement + j);
+         }
+         break;
+      }
+
       default:
          break;
       }
@@ -574,6 +597,17 @@ nvk_push_descriptor_set_update(struct nvk_device *dev,
                             write->dstArrayElement + j);
          }
          break;
+
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+         const VkWriteDescriptorSetAccelerationStructureKHR *as_write =
+            vk_find_struct_const(write->pNext,
+                                 WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+         for (uint32_t j = 0; j < write->descriptorCount; j++) {
+            write_as_desc(&w, as_write->pAccelerationStructures[j],
+                          write->dstBinding, write->dstArrayElement + j);
+         }
+         break;
+      }
 
       default:
          break;
@@ -996,6 +1030,14 @@ write_from_template(struct nvk_descriptor_writer *w,
          }
          break;
 
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         for (uint32_t j = 0; j < entry->array_count; j++) {
+            const VkAccelerationStructureKHR *as =
+               data + entry->offset + j * entry->stride;
+            write_as_desc(w, *as, entry->binding, entry->array_element + j);
+         }
+         break;
+
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
          for (uint32_t j = 0; j < entry->array_count; j++) {
             const VkDescriptorBufferInfo *info =
@@ -1182,6 +1224,13 @@ nvk_GetDescriptorEXT(VkDevice _device,
       assert(plane_count == 1);
       assert(sizeof(desc) <= dataSize);
       memcpy(pDescriptor, &desc, sizeof(desc));
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+      uint64_t va = pDescriptorInfo->data.accelerationStructure;
+      assert(sizeof(va) <= dataSize);
+      memcpy(pDescriptor, &va, sizeof(va));
       break;
    }
 
