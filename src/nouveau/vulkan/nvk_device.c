@@ -230,6 +230,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_alloc;
 
+   simple_mtx_init(&dev->wsi_blit_queue_mtx, mtx_plain);
+   dev->wsi_blit_queue = NULL;
+
    init_dispatch_tables(dev);
 
    result = vk_device_init_app_workarounds(&dev->vk, instance->drirc.debug.vk_app_layer);
@@ -412,6 +415,7 @@ fail_queues:
       struct nvk_queue *queue = container_of(iter, struct nvk_queue, vk);
       nvk_queue_destroy(dev, queue);
    }
+   dev->wsi_blit_queue = NULL;
    if (dev->vab_memory)
       nvkmd_mem_unref(dev->vab_memory);
 fail_slm:
@@ -435,6 +439,7 @@ fail_upload:
 fail_nvkmd:
    nvkmd_dev_destroy(dev->nvkmd);
 fail_init:
+   simple_mtx_destroy(&dev->wsi_blit_queue_mtx);
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
@@ -477,6 +482,8 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       struct nvk_queue *queue = container_of(iter, struct nvk_queue, vk);
       nvk_queue_destroy(dev, queue);
    }
+   dev->wsi_blit_queue = NULL;
+   simple_mtx_destroy(&dev->wsi_blit_queue_mtx);
 
    if (dev->vab_memory)
       nvkmd_mem_unref(dev->vab_memory);

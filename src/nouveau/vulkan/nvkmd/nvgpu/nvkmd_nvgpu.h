@@ -57,6 +57,7 @@ struct nvkmd_nvgpu_mem {
 
    bool is_gart;
    bool is_bar1;
+   bool gart_cached;
    uint64_t imported_export_id; /* Non-zero if imported via VK_KHR_external_memory_fd */
    uint64_t phys_or_iova;
    void *gart_cpu_ptr;
@@ -168,5 +169,9 @@ VkResult nvkmd_nvgpu_create_ctx(struct nvkmd_dev *dev,
 
 struct vk_sync_type nvkmd_nvgpu_sync_get_type(void);
 struct nvkmd_nvgpu_sync *nvkmd_nvgpu_sync_from_vk(struct vk_sync *sync);
+
+/* Opt-in NVK_DIAG_DEPTH=1 residency & allocation diagnostics */
+const char *nvkmd_nvgpu_classify_va(struct nvkmd_dev *dev, uint64_t va);
+void nvkmd_nvgpu_diag_dump_mem(const char *tag);
 
 #endif /* NVKMD_NVGPU_H */

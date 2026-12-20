@@ -16,11 +16,26 @@
 #include "nvk_instance.h"
 #include "nvk_physical_device.h"
 #include "nvk_sampler.h"
+#include "nvk_upload_queue.h"
 #include "nvkmd/nvkmd.h"
+
+#include <stdlib.h>
 
 #include "util/format/u_format.h"
 
 #include "clb097.h"
+
+#ifdef __APPLE__
+static bool
+nvk_vram_desc_pools_enabled(const struct nvk_physical_device *pdev)
+{
+   if (pdev->info.vram_size_B == 0 ||
+       pdev->info.bar_size_B >= pdev->info.vram_size_B)
+      return false;
+   const char *env = getenv("NVK_VRAM_DESC_POOLS");
+   return !(env && env[0] == '0' && env[1] == '\0');
+}
+#endif
 
 static inline uint32_t
 align_u32(uint32_t v, uint32_t a)
@@ -30,6 +45,7 @@ align_u32(uint32_t v, uint32_t a)
 }
 
 struct nvk_descriptor_writer {
+   struct nvk_device *dev;
    const struct nvk_physical_device *pdev;
    struct nvk_descriptor_set_layout *layout;
    struct nvk_descriptor_set *set;
@@ -40,23 +56,24 @@ struct nvk_descriptor_writer {
 };
 
 static void
-nvk_descriptor_writer_init(const struct nvk_physical_device *pdev,
+nvk_descriptor_writer_init(struct nvk_device *dev,
                            struct nvk_descriptor_writer *w)
 {
    *w = (struct nvk_descriptor_writer) {
-      .pdev = pdev,
+      .dev = dev,
+      .pdev = nvk_device_physical(dev),
       .dirty_start = UINT32_MAX,
       .dirty_end = 0,
    };
 }
 
 static void
-nvk_descriptor_writer_init_push(const struct nvk_physical_device *pdev,
+nvk_descriptor_writer_init_push(struct nvk_device *dev,
                                 struct nvk_descriptor_writer *w,
                                 struct nvk_descriptor_set_layout *layout,
                                 struct nvk_push_descriptor_set *push_set)
 {
-   nvk_descriptor_writer_init(pdev, w);
+   nvk_descriptor_writer_init(dev, w);
    w->layout = layout;
    w->set_map = push_set->data;
    w->set_size_B = sizeof(push_set->data);
@@ -65,11 +82,11 @@ nvk_descriptor_writer_init_push(const struct nvk_physical_device *pdev,
 }
 
 static void
-nvk_descriptor_writer_init_set(const struct nvk_physical_device *pdev,
+nvk_descriptor_writer_init_set(struct nvk_device *dev,
                                struct nvk_descriptor_writer *w,
                                struct nvk_descriptor_set *set)
 {
-   nvk_descriptor_writer_init(pdev, w);
+   nvk_descriptor_writer_init(dev, w);
    w->layout = set->layout;
    w->set = set;
    w->set_map = set->map;
@@ -77,19 +94,46 @@ nvk_descriptor_writer_init_set(const struct nvk_physical_device *pdev,
 }
 
 static void
+nvk_descriptor_writer_init_reader(struct nvk_device *dev,
+                                  struct nvk_descriptor_writer *r,
+                                  struct nvk_descriptor_set *set)
+{
+   nvk_descriptor_writer_init(dev, r);
+   r->layout = set->layout;
+   r->set = NULL; /* reader only: never flushes or uploads */
+   r->set_map = set->map;
+   r->set_size_B = set->size_B;
+}
+
+static void
 nvk_descriptor_writer_finish(struct nvk_descriptor_writer *w)
 {
    if (w->set != NULL && w->set->pool->mem != NULL &&
        w->dirty_start < w->dirty_end) {
+      if (w->set->pool->mem->map == NULL) {
+         /* VRAM-backed descriptor pool with host shadow: upload dirty range
+          * via Copy Engine so GPU shader reads stay on GDDR7 VRAM. */
+         uint32_t start = ROUND_DOWN_TO(w->dirty_start, 4);
+         uint32_t end = MIN2(align(w->dirty_end, 4), w->set->size_B);
+         if (end > start) {
+            nvk_upload_queue_upload(w->dev, &w->dev->upload,
+                                    w->set->pool->mem->va->addr +
+                                    w->set->mem_offset_B + start,
+                                    (const char *)w->set->map + start,
+                                    end - start);
+         }
+      } else {
+         /* Our flush needs to be aligned */
+         uint32_t align_B = w->pdev->info.nc_atom_size_B;
+         w->dirty_start = ROUND_DOWN_TO(w->dirty_start, align_B);
+         w->dirty_end = align(w->dirty_end, align_B);
 
-      /* Our flush needs to be aligned */
-      uint32_t align_B = w->pdev->info.nc_atom_size_B;
-      w->dirty_start = ROUND_DOWN_TO(w->dirty_start, align_B);
-      w->dirty_end = align(w->dirty_end, align_B);
-
-      nvkmd_mem_sync_map_to_gpu(w->set->pool->mem,
-                                w->set->mem_offset_B + w->dirty_start,
-                                w->dirty_end - w->dirty_start);
+         nvkmd_mem_sync_map_to_gpu(w->set->pool->mem,
+                                   w->set->mem_offset_B + w->dirty_start,
+                                   w->dirty_end - w->dirty_start);
+      }
+      w->dirty_start = UINT32_MAX;
+      w->dirty_end = 0;
    }
 }
 
@@ -97,7 +141,7 @@ static void
 nvk_descriptor_writer_next_set(struct nvk_descriptor_writer *w,
                                struct nvk_descriptor_set *set)
 {
-   const struct nvk_physical_device *pdev = w->pdev;
+   struct nvk_device *dev = w->dev;
 
    /* If we're writing to the same set, keep using the original writer as-is
     * so we don't do unnecessary extra flushing in the case where the client
@@ -109,7 +153,7 @@ nvk_descriptor_writer_next_set(struct nvk_descriptor_writer *w,
    if (w->set != NULL)
       nvk_descriptor_writer_finish(w);
 
-   nvk_descriptor_writer_init_set(pdev, w, set);
+   nvk_descriptor_writer_init_set(dev, w, set);
 }
 
 static inline void *
@@ -121,6 +165,16 @@ desc_ubo_data(struct nvk_descriptor_writer *w, uint32_t binding,
 
    uint32_t offset = binding_layout->offset + elem * binding_layout->stride;
    assert(offset + elem_size_B <= w->set_size_B);
+
+   /* For VRAM-backed pools (e.g. large bindless descriptor sets), split
+    * sparse non-contiguous updates so scattered writes don't coalesce into
+    * a multi-megabyte upload. */
+   if (w->set != NULL && w->set->pool->mem != NULL &&
+       w->set->pool->mem->map == NULL && w->dirty_start < w->dirty_end) {
+      const uint32_t end = offset + elem_size_B;
+      if (offset > w->dirty_end + 4096 || end + 4096 < w->dirty_start)
+         nvk_descriptor_writer_finish(w);
+   }
 
    w->dirty_start = MIN2(w->dirty_start, offset);
    w->dirty_end = MAX2(w->dirty_end, offset + elem_size_B);
@@ -391,10 +445,9 @@ nvk_UpdateDescriptorSets(VkDevice device,
                          const VkCopyDescriptorSet *pDescriptorCopies)
 {
    VK_FROM_HANDLE(nvk_device, dev, device);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
    struct nvk_descriptor_writer w;
-   nvk_descriptor_writer_init(pdev, &w);
+   nvk_descriptor_writer_init(dev, &w);
 
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[i];
@@ -488,8 +541,6 @@ nvk_UpdateDescriptorSets(VkDevice device,
       default:
          break;
       }
-
-      nvk_descriptor_writer_finish(&w);
    }
 
    for (uint32_t i = 0; i < descriptorCopyCount; i++) {
@@ -501,7 +552,7 @@ nvk_UpdateDescriptorSets(VkDevice device,
 
       /* This one is actually a reader */
       struct nvk_descriptor_writer r;
-      nvk_descriptor_writer_init_set(pdev, &r, src);
+      nvk_descriptor_writer_init_reader(dev, &r, src);
 
       const struct nvk_descriptor_set_binding_layout *src_binding_layout =
          &src->layout->binding[copy->srcBinding];
@@ -542,11 +593,9 @@ nvk_push_descriptor_set_update(struct nvk_device *dev,
                                uint32_t write_count,
                                const VkWriteDescriptorSet *writes)
 {
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-
    assert(layout->non_variable_descriptor_buffer_size < sizeof(push_set->data));
    struct nvk_descriptor_writer w;
-   nvk_descriptor_writer_init_push(pdev, &w, layout, push_set);
+   nvk_descriptor_writer_init_push(dev, &w, layout, push_set);
 
    for (uint32_t i = 0; i < write_count; i++) {
       const VkWriteDescriptorSet *write = &writes[i];
@@ -644,8 +693,11 @@ nvk_destroy_descriptor_pool(struct nvk_device *dev,
 
    util_vma_heap_finish(&pool->heap);
 
-   if (pool->mem != NULL)
+   if (pool->mem != NULL) {
+      if (pool->mem->map == NULL)
+         nvk_upload_queue_sync(dev, &dev->upload);
       nvkmd_mem_unref(pool->mem);
+   }
 
    if (pool->host_mem != NULL)
       vk_free2(&dev->vk.alloc, pAllocator, pool->host_mem);
@@ -732,19 +784,48 @@ nvk_CreateDescriptorPool(VkDevice _device,
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
       } else {
-         result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
-                                             mem_size, 0, NVKMD_MEM_LOCAL,
-                                             NVKMD_MEM_MAP_WR, &pool->mem);
-         if (result != VK_SUCCESS) {
-            nvk_destroy_descriptor_pool(dev, pAllocator, pool);
-            return result;
-         }
+#ifdef __APPLE__
+         if (nvk_vram_desc_pools_enabled(pdev)) {
+            result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
+                                         mem_size, 0, NVKMD_MEM_LOCAL,
+                                         &pool->mem);
+            if (result != VK_SUCCESS) {
+               nvk_destroy_descriptor_pool(dev, pAllocator, pool);
+               return result;
+            }
+            assert(pool->mem->size_B >= mem_size);
+            mem_size = pool->mem->size_B;
 
-         /* The BO may be larger thanks to GPU page alignment.  We may as well
-          * make that extra space available to the client.
-          */
-         assert(pool->mem->size_B >= mem_size);
-         mem_size = pool->mem->size_B;
+            pool->host_mem = vk_zalloc2(&dev->vk.alloc, pAllocator, mem_size,
+                                        16, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+            if (pool->host_mem == NULL) {
+               nvk_destroy_descriptor_pool(dev, pAllocator, pool);
+               return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+
+            result = nvk_upload_queue_fill(dev, &dev->upload,
+                                           pool->mem->va->addr, 0, mem_size);
+            if (result != VK_SUCCESS) {
+               nvk_destroy_descriptor_pool(dev, pAllocator, pool);
+               return result;
+            }
+         } else
+#endif
+         {
+            result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+                                                mem_size, 0, NVKMD_MEM_LOCAL,
+                                                NVKMD_MEM_MAP_WR, &pool->mem);
+            if (result != VK_SUCCESS) {
+               nvk_destroy_descriptor_pool(dev, pAllocator, pool);
+               return result;
+            }
+
+            /* The BO may be larger thanks to GPU page alignment.  We may as well
+             * make that extra space available to the client.
+             */
+            assert(pool->mem->size_B >= mem_size);
+            mem_size = pool->mem->size_B;
+         }
       }
 
       util_vma_heap_init(&pool->heap, HEAP_START, mem_size);
@@ -840,7 +921,7 @@ nvk_descriptor_set_create(struct nvk_device *dev,
    set->layout = layout;
 
    struct nvk_descriptor_writer w;
-   nvk_descriptor_writer_init_set(pdev, &w, set);
+   nvk_descriptor_writer_init_set(dev, &w, set);
    for (uint32_t b = 0; b < layout->binding_count; b++) {
       if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
           layout->binding[b].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
@@ -1084,10 +1165,9 @@ nvk_UpdateDescriptorSetWithTemplate(VkDevice device,
    VK_FROM_HANDLE(nvk_descriptor_set, set, descriptorSet);
    VK_FROM_HANDLE(vk_descriptor_update_template, template,
                   descriptorUpdateTemplate);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
    struct nvk_descriptor_writer w;
-   nvk_descriptor_writer_init_set(pdev, &w, set);
+   nvk_descriptor_writer_init_set(dev, &w, set);
    write_from_template(&w, template, pData);
    nvk_descriptor_writer_finish(&w);
 }
@@ -1100,10 +1180,8 @@ nvk_push_descriptor_set_update_template(
    const struct vk_descriptor_update_template *template,
    const void *data)
 {
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-
    struct nvk_descriptor_writer w;
-   nvk_descriptor_writer_init_push(pdev, &w, layout, push_set);
+   nvk_descriptor_writer_init_push(dev, &w, layout, push_set);
    write_from_template(&w, template, data);
    nvk_descriptor_writer_finish(&w);
 }

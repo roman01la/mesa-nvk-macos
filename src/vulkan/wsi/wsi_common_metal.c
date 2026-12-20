@@ -23,6 +23,10 @@
 #include "vulkan/vulkan_core.h"
 
 #include <assert.h>
+#include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 struct wsi_metal {
    struct wsi_interface base;
@@ -341,9 +345,27 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
    return vk_outarray_status(&out);
 }
 
+struct wsi_metal_swapchain;
+
+struct wsi_metal_blit_cb_ctx {
+   struct wsi_metal_swapchain *chain;
+   uint32_t image_index;
+};
+
+struct wsi_metal_present_item {
+   uint32_t image_index;
+   uint64_t present_id;
+   uint64_t timing_serial;
+   bool want_pid;
+   bool want_timing;
+};
+
 struct wsi_metal_image {
    struct wsi_image base;
    CAMetalDrawable *drawable;
+   void *mtl_buffer;
+   bool present_pending;
+   struct wsi_metal_blit_cb_ctx blit_cb_ctx;
 };
 
 struct wsi_metal_present_info {
@@ -374,6 +396,20 @@ struct wsi_metal_swapchain {
    bool opaque_composition;
 
    struct wsi_image_timing_request timing_request;
+
+   mtx_t present_mutex;
+   struct u_cnd_monotonic present_cond;
+   pthread_t present_thread;
+   bool present_sync_init;
+   bool present_thread_started;
+   bool present_stop;
+   bool cache_mtl_buffers;
+   uint32_t metal_blits_in_flight;
+   struct wsi_metal_present_item *present_queue;
+   uint32_t present_head;
+   uint32_t present_tail;
+   uint32_t present_count;
+   uint32_t present_capacity;
 
    struct wsi_metal_image images[0];
 };
@@ -603,6 +639,51 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
+
+   if (wsi_chain->async_present) {
+      struct timespec end_time;
+      if (info->timeout != 0 && info->timeout != UINT64_MAX) {
+         uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
+         timespec_from_nsec(&end_time, abs_timeout);
+      }
+
+      mtx_lock(&chain->present_mutex);
+      while (1) {
+         for (uint32_t k = 0; k < chain->base.image_count; k++) {
+            uint32_t i = (chain->current_image_index + k) % chain->base.image_count;
+            struct wsi_metal_image *image = &chain->images[i];
+            if (!image->base.acquired && !image->present_pending) {
+               chain->current_image_index = (i + 1) % chain->base.image_count;
+               *image_index = i;
+               mtx_unlock(&chain->present_mutex);
+               return VK_SUCCESS;
+            }
+         }
+
+         if (info->timeout == 0) {
+            mtx_unlock(&chain->present_mutex);
+            return VK_NOT_READY;
+         }
+
+         int ret;
+         if (info->timeout == UINT64_MAX) {
+            ret = u_cnd_monotonic_wait(&chain->present_cond, &chain->present_mutex);
+         } else {
+            ret = u_cnd_monotonic_timedwait(&chain->present_cond,
+                                            &chain->present_mutex,
+                                            &end_time);
+         }
+         if (ret == thrd_timedout) {
+            mtx_unlock(&chain->present_mutex);
+            return VK_TIMEOUT;
+         }
+         if (ret != thrd_success) {
+            mtx_unlock(&chain->present_mutex);
+            return VK_ERROR_DEVICE_LOST;
+         }
+      }
+   }
+
    struct timespec start_time, end_time;
    struct timespec rel_timeout;
 
@@ -665,6 +746,12 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
          wsi_metal_release_drawable(image->drawable);
          image->drawable = NULL;
       }
+   }
+
+   if (wsi_chain->async_present) {
+      mtx_lock(&chain->present_mutex);
+      u_cnd_monotonic_broadcast(&chain->present_cond);
+      mtx_unlock(&chain->present_mutex);
    }
 
    return VK_SUCCESS;
@@ -751,6 +838,228 @@ wsi_metal_poll_early_refresh(struct wsi_swapchain *wsi_chain, uint64_t *interval
    return dur;
 }
 
+static void
+wsi_metal_attach_presented_handler(struct wsi_metal_swapchain *chain,
+                                   struct wsi_metal_image *image,
+                                   CAMetalDrawable *drawable,
+                                   uint64_t present_id,
+                                   uint64_t timing_serial,
+                                   bool want_pid,
+                                   bool want_timing)
+{
+   if (!want_pid && !want_timing)
+      return;
+
+   struct wsi_metal_timing_cb_ctx *cb = malloc(sizeof(*cb));
+   if (cb) {
+      cb->chain = chain;
+      cb->image = &image->base;
+      cb->timing_serial = timing_serial;
+      cb->present_id = present_id;
+      cb->notify_present_id = want_pid;
+      cb->notify_timing = want_timing;
+      if (want_pid)
+         wsi_metal_retain_present_info(chain->present_info);
+      wsi_metal_layer_add_presented_handler(
+         drawable, wsi_metal_present_complete_ex, cb, present_id);
+   } else if (want_pid) {
+      wsi_metal_retain_present_info(chain->present_info);
+      wsi_metal_layer_add_presented_handler(
+         drawable, wsi_metal_present_complete, chain->present_info,
+         present_id);
+   }
+}
+
+static void
+wsi_metal_dump_frame_if_requested(struct wsi_metal_swapchain *chain,
+                                  struct wsi_metal_image *image)
+{
+   static uint32_t s_dump_tick = 0;
+   if ((++s_dump_tick & 31U) != 0U || access("/tmp/nvgpu_dump_frame", F_OK) != 0)
+      return;
+
+   unlink("/tmp/nvgpu_dump_frame");
+   FILE *fp = fopen("/tmp/nvgpu_frame.ppm", "wb");
+   if (fp && image->base.cpu_map) {
+      uint32_t w = chain->extent.width, h = chain->extent.height;
+      uint32_t pitch = image->base.row_pitches[0];
+      bool is_bgra = (chain->vk_format == VK_FORMAT_B8G8R8A8_UNORM ||
+                      chain->vk_format == VK_FORMAT_B8G8R8A8_SRGB);
+      bool is_abgr10 = (chain->vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+      bool is_argb10 = (chain->vk_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+      fprintf(fp, "P6\n%u %u\n255\n", w, h);
+      uint8_t *row_rgb = malloc((size_t)w * 3U);
+      if (row_rgb) {
+         const uint8_t *base = (const uint8_t *)image->base.cpu_map;
+         for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *src = base + (size_t)y * pitch;
+            if (is_abgr10 || is_argb10) {
+               const uint32_t *px = (const uint32_t *)src;
+               for (uint32_t x = 0; x < w; x++) {
+                  uint32_t v = px[x];
+                  uint8_t c0 = (uint8_t)((v & 0x3FFU) >> 2);
+                  uint8_t c1 = (uint8_t)(((v >> 10) & 0x3FFU) >> 2);
+                  uint8_t c2 = (uint8_t)(((v >> 20) & 0x3FFU) >> 2);
+                  row_rgb[x * 3 + 0] = is_abgr10 ? c0 : c2;
+                  row_rgb[x * 3 + 1] = c1;
+                  row_rgb[x * 3 + 2] = is_abgr10 ? c2 : c0;
+               }
+            } else {
+               for (uint32_t x = 0; x < w; x++) {
+                  row_rgb[x * 3 + 0] = is_bgra ? src[x * 4 + 2] : src[x * 4 + 0];
+                  row_rgb[x * 3 + 1] = src[x * 4 + 1];
+                  row_rgb[x * 3 + 2] = is_bgra ? src[x * 4 + 0] : src[x * 4 + 2];
+               }
+            }
+            fwrite(row_rgb, 1, (size_t)w * 3U, fp);
+         }
+         free(row_rgb);
+      }
+      fclose(fp);
+      fprintf(stderr, "[wsi-dump] Captured %ux%u (fmt=%d) -> /tmp/nvgpu_frame.ppm\n",
+              w, h, (int)chain->vk_format);
+   } else if (fp) {
+      fclose(fp);
+   }
+}
+
+static bool
+wsi_metal_fps_log_enabled(void)
+{
+   static int s_fps_log = -1;
+   if (s_fps_log < 0)
+      s_fps_log = (getenv("NVGPU_WSI_FPS_LOG") != NULL) ? 1 : 0;
+   return s_fps_log != 0;
+}
+
+static void
+wsi_metal_fps_log_record(struct wsi_metal_swapchain *chain, uint64_t t_blit0)
+{
+   if (!wsi_metal_fps_log_enabled())
+      return;
+
+   uint64_t t_now = os_time_get_nano();
+   uint64_t blit_ns = t_now - t_blit0;
+   static uint64_t s_win_start = 0, s_blit_sum = 0;
+   static uint32_t s_frames = 0;
+   if (s_win_start == 0) s_win_start = t_now;
+   s_frames++;
+   s_blit_sum += blit_ns;
+   uint64_t dt = t_now - s_win_start;
+   if (dt >= 2000000000ULL) {
+      double fps = (double)s_frames * 1e9 / (double)dt;
+      double avg_ms = (double)dt / (double)s_frames / 1e6;
+      double blit_ms = (double)s_blit_sum / (double)s_frames / 1e6;
+      fprintf(stderr, "[wsi-fps] %ux%u: %.1f FPS (%.2f ms/frame, metal_blit=%.2f ms, frames=%u)\n",
+              chain->extent.width, chain->extent.height, fps, avg_ms, blit_ms, s_frames);
+      s_win_start = t_now;
+      s_frames = 0;
+      s_blit_sum = 0;
+   }
+}
+
+static void
+wsi_metal_blit_completed(void *ctx_ptr)
+{
+   struct wsi_metal_blit_cb_ctx *cb = ctx_ptr;
+   struct wsi_metal_swapchain *chain = cb->chain;
+
+   mtx_lock(&chain->present_mutex);
+   chain->images[cb->image_index].present_pending = false;
+   if (chain->metal_blits_in_flight > 0)
+      chain->metal_blits_in_flight--;
+   u_cnd_monotonic_broadcast(&chain->present_cond);
+   mtx_unlock(&chain->present_mutex);
+}
+
+static void *
+wsi_metal_present_thread_main(void *arg)
+{
+   struct wsi_metal_swapchain *chain = arg;
+   const struct wsi_device *wsi = chain->base.wsi;
+
+#ifdef __APPLE__
+   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+
+   while (1) {
+      mtx_lock(&chain->present_mutex);
+      while (chain->present_count == 0 && !chain->present_stop)
+         u_cnd_monotonic_wait(&chain->present_cond, &chain->present_mutex);
+
+      if (chain->present_count == 0 && chain->present_stop) {
+         mtx_unlock(&chain->present_mutex);
+         break;
+      }
+
+      struct wsi_metal_present_item item = chain->present_queue[chain->present_head];
+      chain->present_head = (chain->present_head + 1) % chain->present_capacity;
+      chain->present_count--;
+      mtx_unlock(&chain->present_mutex);
+
+      struct wsi_metal_image *image = &chain->images[item.image_index];
+
+      /* Wait for RTX 5070 GR0 + COPY5 USB4 staging copy off the app thread. */
+      if (chain->base.fences[item.image_index] != VK_NULL_HANDLE) {
+         wsi->WaitForFences(chain->base.device, 1,
+                            &chain->base.fences[item.image_index],
+                            true, ~0ull);
+      }
+
+      wsi_metal_dump_frame_if_requested(chain, image);
+
+      /* Acquire CAMetalDrawable just-in-time so it is held only during the
+       * ~0.2-0.5 ms Metal blit rather than across the entire GPU frame. */
+      CAMetalDrawable *drawable =
+         wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
+      if (!drawable) {
+         if (item.want_pid) {
+            mtx_lock(&chain->present_info->mutex);
+            if (item.present_id > chain->present_info->present_id) {
+               chain->present_info->present_id = item.present_id;
+               u_cnd_monotonic_broadcast(&chain->present_info->present_id_cond);
+            }
+            mtx_unlock(&chain->present_info->mutex);
+         }
+         if (item.want_timing && chain->base.present_timing.active) {
+            wsi_swapchain_present_timing_notify_completion(
+               &chain->base, item.timing_serial, os_time_get_nano(), &image->base);
+         }
+         mtx_lock(&chain->present_mutex);
+         image->present_pending = false;
+         u_cnd_monotonic_broadcast(&chain->present_cond);
+         mtx_unlock(&chain->present_mutex);
+         continue;
+      }
+
+      wsi_metal_attach_presented_handler(chain, image, drawable,
+                                         item.present_id, item.timing_serial,
+                                         item.want_pid, item.want_timing);
+
+      if (chain->cache_mtl_buffers && !image->mtl_buffer && image->base.cpu_map) {
+         image->mtl_buffer = wsi_metal_layer_create_buffer(
+            chain->blit_context, image->base.cpu_map,
+            chain->extent.height, image->base.row_pitches[0]);
+      }
+
+      uint64_t t_blit0 = wsi_metal_fps_log_enabled() ? os_time_get_nano() : 0;
+      mtx_lock(&chain->present_mutex);
+      chain->metal_blits_in_flight++;
+      mtx_unlock(&chain->present_mutex);
+
+      wsi_metal_layer_blit_and_present_ex(
+         chain->blit_context, &drawable,
+         image->base.cpu_map, image->mtl_buffer,
+         chain->extent.width, chain->extent.height,
+         image->base.row_pitches[0],
+         wsi_metal_blit_completed, &image->blit_cb_ctx);
+
+      wsi_metal_fps_log_record(chain, t_blit0);
+   }
+
+   return NULL;
+}
+
 static VkResult
 wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                      uint32_t image_index,
@@ -768,109 +1077,57 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    uint64_t timing_serial = chain->timing_request.serial;
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
    bool want_timing = (wsi_chain->present_timing.active && timing_serial != 0);
-   if (want_pid || want_timing) {
-      struct wsi_metal_timing_cb_ctx *cb = malloc(sizeof(*cb));
-      if (cb) {
-         cb->chain = chain;
-         cb->image = &image->base;
-         cb->timing_serial = timing_serial;
-         cb->present_id = present_id;
-         cb->notify_present_id = want_pid;
-         cb->notify_timing = want_timing;
-         if (want_pid)
-            wsi_metal_retain_present_info(chain->present_info);
-         wsi_metal_layer_add_presented_handler(
-            image->drawable, wsi_metal_present_complete_ex, cb, present_id);
-      } else if (want_pid) {
-         wsi_metal_retain_present_info(chain->present_info);
-         wsi_metal_layer_add_presented_handler(
-            image->drawable, wsi_metal_present_complete, chain->present_info,
-            present_id);
-      }
+
+   if (wsi_chain->async_present) {
+      mtx_lock(&chain->present_mutex);
+      while (chain->present_count >= chain->present_capacity)
+         u_cnd_monotonic_wait(&chain->present_cond, &chain->present_mutex);
+
+      image->present_pending = true;
+      chain->present_queue[chain->present_tail] = (struct wsi_metal_present_item) {
+         .image_index = image_index,
+         .present_id = present_id,
+         .timing_serial = timing_serial,
+         .want_pid = want_pid,
+         .want_timing = want_timing,
+      };
+      chain->present_tail = (chain->present_tail + 1) % chain->present_capacity;
+      chain->present_count++;
+      u_cnd_monotonic_broadcast(&chain->present_cond);
+      mtx_unlock(&chain->present_mutex);
+
+      uint32_t width = 0u, height = 0u;
+      wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+      bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
+      return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
    }
 
-   static int s_fps_log = -1;
-   if (s_fps_log < 0)
-      s_fps_log = (getenv("NVGPU_WSI_FPS_LOG") != NULL) ? 1 : 0;
-   uint64_t t_blit0 = s_fps_log ? os_time_get_nano() : 0;
+   wsi_metal_attach_presented_handler(chain, image, image->drawable,
+                                      present_id, timing_serial,
+                                      want_pid, want_timing);
+
+   uint64_t t_blit0 = wsi_metal_fps_log_enabled() ? os_time_get_nano() : 0;
 
    if (wsi_chain->wsi->sw) {
-      static uint32_t s_dump_tick = 0;
-      if ((++s_dump_tick & 31U) == 0U && access("/tmp/nvgpu_dump_frame", F_OK) == 0) {
-         unlink("/tmp/nvgpu_dump_frame");
-         FILE *fp = fopen("/tmp/nvgpu_frame.ppm", "wb");
-         if (fp && image->base.cpu_map) {
-            uint32_t w = chain->extent.width, h = chain->extent.height;
-            uint32_t pitch = image->base.row_pitches[0];
-            bool is_bgra = (chain->vk_format == VK_FORMAT_B8G8R8A8_UNORM ||
-                            chain->vk_format == VK_FORMAT_B8G8R8A8_SRGB);
-            bool is_abgr10 = (chain->vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-            bool is_argb10 = (chain->vk_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
-            fprintf(fp, "P6\n%u %u\n255\n", w, h);
-            uint8_t *row_rgb = malloc((size_t)w * 3U);
-            if (row_rgb) {
-               const uint8_t *base = (const uint8_t *)image->base.cpu_map;
-               for (uint32_t y = 0; y < h; y++) {
-                  const uint8_t *src = base + (size_t)y * pitch;
-                  if (is_abgr10 || is_argb10) {
-                     const uint32_t *px = (const uint32_t *)src;
-                     for (uint32_t x = 0; x < w; x++) {
-                        uint32_t v = px[x];
-                        uint8_t c0 = (uint8_t)((v & 0x3FFU) >> 2);
-                        uint8_t c1 = (uint8_t)(((v >> 10) & 0x3FFU) >> 2);
-                        uint8_t c2 = (uint8_t)(((v >> 20) & 0x3FFU) >> 2);
-                        row_rgb[x * 3 + 0] = is_abgr10 ? c0 : c2;
-                        row_rgb[x * 3 + 1] = c1;
-                        row_rgb[x * 3 + 2] = is_abgr10 ? c2 : c0;
-                     }
-                  } else {
-                     for (uint32_t x = 0; x < w; x++) {
-                        row_rgb[x * 3 + 0] = is_bgra ? src[x * 4 + 2] : src[x * 4 + 0];
-                        row_rgb[x * 3 + 1] = src[x * 4 + 1];
-                        row_rgb[x * 3 + 2] = is_bgra ? src[x * 4 + 0] : src[x * 4 + 2];
-                     }
-                  }
-                  fwrite(row_rgb, 1, (size_t)w * 3U, fp);
-               }
-               free(row_rgb);
-            }
-            fclose(fp);
-            fprintf(stderr, "[wsi-dump] Captured %ux%u (fmt=%d) -> /tmp/nvgpu_frame.ppm\n",
-                    w, h, (int)chain->vk_format);
-         } else if (fp) {
-            fclose(fp);
-         }
+      wsi_metal_dump_frame_if_requested(chain, image);
+      if (chain->cache_mtl_buffers && !image->mtl_buffer && image->base.cpu_map) {
+         image->mtl_buffer = wsi_metal_layer_create_buffer(
+            chain->blit_context, image->base.cpu_map,
+            chain->extent.height, image->base.row_pitches[0]);
       }
-      wsi_metal_layer_blit_and_present(chain->blit_context,
+      wsi_metal_layer_blit_and_present_ex(chain->blit_context,
          &image->drawable,
          image->base.cpu_map,
+         image->mtl_buffer,
          chain->extent.width, chain->extent.height,
-         image->base.row_pitches[0]);
+         image->base.row_pitches[0],
+         NULL, NULL);
    } else {
       /* Blit is already recorded, just present now */
       wsi_metal_layer_present(&image->drawable);
    }
 
-   if (s_fps_log) {
-      uint64_t t_now = os_time_get_nano();
-      uint64_t blit_ns = t_now - t_blit0;
-      static uint64_t s_win_start = 0, s_blit_sum = 0;
-      static uint32_t s_frames = 0;
-      if (s_win_start == 0) s_win_start = t_now;
-      s_frames++;
-      s_blit_sum += blit_ns;
-      uint64_t dt = t_now - s_win_start;
-      if (dt >= 2000000000ULL) {
-         double fps = (double)s_frames * 1e9 / (double)dt;
-         double avg_ms = (double)dt / (double)s_frames / 1e6;
-         double blit_ms = (double)s_blit_sum / (double)s_frames / 1e6;
-         fprintf(stderr, "[wsi-fps] %ux%u: %.1f FPS (%.2f ms/frame, metal_blit=%.2f ms, frames=%u)\n",
-                 chain->extent.width, chain->extent.height, fps, avg_ms, blit_ms, s_frames);
-         s_win_start = t_now;
-         s_frames = 0;
-         s_blit_sum = 0;
-      }
-   }
+   wsi_metal_fps_log_record(chain, t_blit0);
 
    uint32_t width = 0u, height = 0u;
    wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
@@ -1001,8 +1258,37 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
 
+   if (chain->present_thread_started) {
+      mtx_lock(&chain->present_mutex);
+      chain->present_stop = true;
+      u_cnd_monotonic_broadcast(&chain->present_cond);
+      mtx_unlock(&chain->present_mutex);
+      pthread_join(chain->present_thread, NULL);
+      chain->present_thread_started = false;
+   }
+
+   if (chain->present_sync_init) {
+      mtx_lock(&chain->present_mutex);
+      while (chain->metal_blits_in_flight > 0)
+         u_cnd_monotonic_wait(&chain->present_cond, &chain->present_mutex);
+      mtx_unlock(&chain->present_mutex);
+
+      u_cnd_monotonic_destroy(&chain->present_cond);
+      mtx_destroy(&chain->present_mutex);
+      chain->present_sync_init = false;
+   }
+
+   if (chain->present_queue) {
+      free(chain->present_queue);
+      chain->present_queue = NULL;
+   }
+
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       struct wsi_metal_image *image = &chain->images[i];
+      if (image->mtl_buffer) {
+         wsi_metal_layer_destroy_buffer(image->mtl_buffer);
+         image->mtl_buffer = NULL;
+      }
       if (image->drawable) {
          wsi_metal_release_drawable(image->drawable);
          image->drawable = NULL;
@@ -1136,11 +1422,64 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          goto fail_init_images;
 
       chain->images[i].drawable = NULL;
+      chain->images[i].mtl_buffer = NULL;
+      chain->images[i].present_pending = false;
+      chain->images[i].blit_cb_ctx.chain = chain;
+      chain->images[i].blit_cb_ctx.image_index = i;
       created_image_count++;
    }
 
-   if (is_sw_driver)
+   if (is_sw_driver) {
       chain->blit_context = wsi_create_metal_layer_blit_context();
+
+      const char *no_cache = getenv("NVK_WSI_NO_CACHED_MTLBUF");
+      chain->cache_mtl_buffers = !(no_cache && atoi(no_cache) != 0);
+
+      if (chain->cache_mtl_buffers && chain->blit_context) {
+         for (uint32_t i = 0; i < chain->base.image_count; i++) {
+            struct wsi_metal_image *image = &chain->images[i];
+            if (image->base.cpu_map) {
+               image->mtl_buffer = wsi_metal_layer_create_buffer(
+                  chain->blit_context, image->base.cpu_map,
+                  chain->extent.height, image->base.row_pitches[0]);
+            }
+         }
+      }
+
+      const char *sync_env = getenv("NVK_WSI_SYNC_PRESENT");
+      bool want_async = !(sync_env && atoi(sync_env) != 0);
+      if (want_async && chain->base.image_count >= 2) {
+         uint32_t cap = chain->base.image_count * 2u;
+         if (cap < 16u)
+            cap = 16u;
+         chain->present_queue = calloc(cap, sizeof(*chain->present_queue));
+         if (chain->present_queue &&
+             mtx_init(&chain->present_mutex, mtx_plain) == thrd_success) {
+            if (u_cnd_monotonic_init(&chain->present_cond) == thrd_success) {
+               chain->present_sync_init = true;
+               chain->present_capacity = cap;
+               if (pthread_create(&chain->present_thread, NULL,
+                                  wsi_metal_present_thread_main, chain) == 0) {
+                  chain->present_thread_started = true;
+                  chain->base.async_present = true;
+               } else {
+                  u_cnd_monotonic_destroy(&chain->present_cond);
+                  mtx_destroy(&chain->present_mutex);
+                  chain->present_sync_init = false;
+                  free(chain->present_queue);
+                  chain->present_queue = NULL;
+               }
+            } else {
+               mtx_destroy(&chain->present_mutex);
+               free(chain->present_queue);
+               chain->present_queue = NULL;
+            }
+         } else {
+            free(chain->present_queue);
+            chain->present_queue = NULL;
+         }
+      }
+   }
 
    *swapchain_out = &chain->base;
 

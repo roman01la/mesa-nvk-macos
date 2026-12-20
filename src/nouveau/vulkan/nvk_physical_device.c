@@ -1761,6 +1761,16 @@ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
    return pdev->info.vram_size_B - used;
 }
 
+static uint64_t
+nvk_get_bar1_heap_available(struct nvk_physical_device *pdev)
+{
+   const uint64_t used = nvkmd_pdev_get_bar1_used(pdev->nvkmd);
+   if (used >= pdev->info.bar_size_B)
+      return 0;
+
+   return pdev->info.bar_size_B - used;
+}
+
 static VkResult
 nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
                                       struct nvkmd_pdev *nvkmd,
@@ -1882,6 +1892,7 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
          pdev->mem_heaps[bar_heap_idx] = (struct nvk_memory_heap) {
             .size = pdev->info.bar_size_B,
             .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+            .available = nvkmd->ops->get_bar1_used ? nvk_get_bar1_heap_available : NULL,
          };
       }
 

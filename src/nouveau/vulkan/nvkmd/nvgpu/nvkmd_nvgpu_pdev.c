@@ -131,6 +131,13 @@ nvkmd_nvgpu_pdev_get_vram_used(struct nvkmd_pdev *_pdev)
 }
 
 static uint64_t
+nvkmd_nvgpu_pdev_get_bar1_used(struct nvkmd_pdev *_pdev)
+{
+   (void)_pdev;
+   return nvgpu_vk_get_bar1_used_active();
+}
+
+static uint64_t
 nvkmd_nvgpu_pdev_get_gart_used(struct nvkmd_pdev *_pdev)
 {
    (void)_pdev;
@@ -160,6 +167,7 @@ nvkmd_nvgpu_pdev_get_drm_primary_fd(struct nvkmd_pdev *_pdev)
 const struct nvkmd_pdev_ops nvkmd_nvgpu_pdev_ops = {
    .destroy = nvkmd_nvgpu_pdev_destroy,
    .get_vram_used = nvkmd_nvgpu_pdev_get_vram_used,
+   .get_bar1_used = nvkmd_nvgpu_pdev_get_bar1_used,
    .get_gart_used = nvkmd_nvgpu_pdev_get_gart_used,
    .get_gart_budget = nvkmd_nvgpu_pdev_get_gart_budget,
    .get_gart_available = nvkmd_nvgpu_pdev_get_gart_available,

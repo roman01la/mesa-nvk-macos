@@ -212,8 +212,19 @@ nvk_AllocateMemory(VkDevice device,
 
    alignment = MAX2(alignment, mem->vk.alignment);
 
-   const enum nvkmd_mem_flags flags =
+   enum nvkmd_mem_flags flags =
       nvk_memory_type_flags(type, handle_types, pinned_to_vram);
+
+#ifdef __APPLE__
+   /* Enable GPU L2 caching (PCF=0x18) for non-shared, non-dedicated-image
+    * host-visible allocations (e.g. VKD3D-Proton UPLOAD dynamic VBs/CBs/
+    * descriptor heaps). Dedicated VkImages (including Metal WSI swapchains)
+    * and exported/imported shared buffers stay uncached coherent (PCF=0x19). */
+   if ((flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
+       !(dedicated_info && dedicated_info->image != VK_NULL_HANDLE)) {
+      flags |= NVKMD_MEM_GART_CACHED;
+   }
+#endif
 
    const uint64_t aligned_size =
       align64(pAllocateInfo->allocationSize, alignment);

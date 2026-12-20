@@ -6,8 +6,22 @@
 
 #include "nvk_device.h"
 #include "nvk_physical_device.h"
+#include "nvk_upload_queue.h"
 
+#include <stdlib.h>
 #include <sys/mman.h>
+
+#ifdef __APPLE__
+static bool
+nvk_vram_desc_tables_enabled(const struct nvk_physical_device *pdev)
+{
+   if (pdev->info.vram_size_B == 0 ||
+       pdev->info.bar_size_B >= pdev->info.vram_size_B)
+      return false;
+   const char *env = getenv("NVK_VRAM_DESC_TABLES");
+   return !(env && env[0] == '0' && env[1] == '\0');
+}
+#endif
 
 static VkResult
 nvk_descriptor_table_grow_locked(struct nvk_device *dev,
@@ -19,10 +33,17 @@ nvk_descriptor_table_grow_locked(struct nvk_device *dev,
 
    uint32_t new_arena_size_B = new_alloc * table->desc_size;
    while (nvk_mem_arena_size_B(&table->arena) < new_arena_size_B) {
+      uint64_t new_addr = 0, new_size_B = 0;
       VkResult result = nvk_mem_arena_grow_locked(dev, &table->arena,
-                                                  NULL, NULL);
+                                                  &new_addr, &new_size_B);
       if (result != VK_SUCCESS)
          return result;
+      if (!nvk_mem_arena_is_mapped(&table->arena) && new_size_B > 0) {
+         result = nvk_upload_queue_fill(dev, &dev->upload,
+                                        new_addr, 0, new_size_B);
+         if (result != VK_SUCCESS)
+            return result;
+      }
    }
 
    assert((table->alloc % BITSET_WORDBITS) == 0);
@@ -68,8 +89,14 @@ nvk_descriptor_table_init(struct nvk_device *dev,
    assert(util_is_power_of_two_nonzero(min_descriptor_count));
    assert(util_is_power_of_two_nonzero(max_descriptor_count));
 
+   enum nvkmd_mem_map_flags map_flags = NVKMD_MEM_MAP_WR;
+#ifdef __APPLE__
+   if (nvk_vram_desc_tables_enabled(nvk_device_physical(dev)))
+      map_flags = 0;
+#endif
+
    result = nvk_mem_arena_init(dev, &table->arena, NVKMD_MEM_LOCAL,
-                               NVKMD_MEM_MAP_WR, true /* contiguous */,
+                               map_flags, true /* contiguous */,
                                max_descriptor_count * descriptor_size);
    if (result != VK_SUCCESS)
       return result;
@@ -111,25 +138,43 @@ nvk_descriptor_table_map_locked(struct nvk_descriptor_table *table,
 }
 
 static void
-nvk_descriptor_table_write_locked(struct nvk_descriptor_table *table,
+nvk_descriptor_table_write_locked(struct nvk_device *dev,
+                                  struct nvk_descriptor_table *table,
                                   uint32_t index,
                                   const void *desc_data, size_t desc_size)
 {
-   void *map = nvk_descriptor_table_map_locked(table, index);
-
+   assert(index < table->alloc);
+   assert(BITSET_TEST(table->in_use, index));
    assert(desc_size == table->desc_size);
-   memcpy(map, desc_data, table->desc_size);
-   nvk_mem_arena_set_map_dirty(&table->arena);
+
+   if (nvk_mem_arena_is_mapped(&table->arena)) {
+      void *map = nvk_descriptor_table_map_locked(table, index);
+      memcpy(map, desc_data, table->desc_size);
+      nvk_mem_arena_set_map_dirty(&table->arena);
+   } else {
+      uint64_t addr = nvk_contiguous_mem_arena_base_address(&table->arena) +
+                      (uint64_t)index * table->desc_size;
+      nvk_upload_queue_upload(dev, &dev->upload, addr, desc_data, desc_size);
+   }
 }
 
 static void
-nvk_descriptor_table_clear_locked(struct nvk_descriptor_table *table,
+nvk_descriptor_table_clear_locked(struct nvk_device *dev,
+                                  struct nvk_descriptor_table *table,
                                   uint32_t index)
 {
-   void *map = nvk_descriptor_table_map_locked(table, index);
+   assert(index < table->alloc);
+   assert(BITSET_TEST(table->in_use, index));
 
-   memset(map, 0, table->desc_size);
-   nvk_mem_arena_set_map_dirty(&table->arena);
+   if (nvk_mem_arena_is_mapped(&table->arena)) {
+      void *map = nvk_descriptor_table_map_locked(table, index);
+      memset(map, 0, table->desc_size);
+      nvk_mem_arena_set_map_dirty(&table->arena);
+   } else {
+      uint64_t addr = nvk_contiguous_mem_arena_base_address(&table->arena) +
+                      (uint64_t)index * table->desc_size;
+      nvk_upload_queue_fill(dev, &dev->upload, addr, 0, table->desc_size);
+   }
 }
 
 static VkResult
@@ -200,7 +245,7 @@ nvk_descriptor_table_add_locked(struct nvk_device *dev,
    if (result != VK_SUCCESS)
       return result;
 
-   nvk_descriptor_table_write_locked(table, *index_out, desc_data, desc_size);
+   nvk_descriptor_table_write_locked(dev, table, *index_out, desc_data, desc_size);
 
    return VK_SUCCESS;
 }
@@ -230,7 +275,7 @@ nvk_descriptor_table_insert_locked(struct nvk_device *dev,
    if (result != VK_SUCCESS)
       return result;
 
-   nvk_descriptor_table_write_locked(table, index, desc_data, desc_size);
+   nvk_descriptor_table_write_locked(dev, table, index, desc_data, desc_size);
 
    return result;
 }
@@ -284,7 +329,7 @@ nvk_descriptor_table_remove_locked(struct nvk_device *dev,
 {
    assert(BITSET_TEST(table->in_use, index));
 
-   nvk_descriptor_table_clear_locked(table, index);
+   nvk_descriptor_table_clear_locked(dev, table, index);
 
    /* There may be duplicate entries in the free table.  For most operations,
     * this is fine as we always consult nvk_descriptor_table::in_use when

@@ -2927,7 +2927,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw && swapchain->image_info.image_type != WSI_IMAGE_TYPE_HEADLESS) {
+      if (wsi->sw && !swapchain->async_present &&
+          swapchain->image_info.image_type != WSI_IMAGE_TYPE_HEADLESS) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }

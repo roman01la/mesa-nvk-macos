@@ -55,6 +55,21 @@ wsi_create_metal_layer_blit_context();
 void
 wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context);
 
+typedef void (*wsi_metal_blit_complete_cb)(void *ctx);
+
+void *
+wsi_metal_layer_create_buffer(struct wsi_metal_layer_blit_context *context,
+   void *buffer, uint32_t height, uint32_t row_pitch);
+
+void
+wsi_metal_layer_destroy_buffer(void *mtl_buffer);
+
+void
+wsi_metal_layer_blit_and_present_ex(struct wsi_metal_layer_blit_context *context,
+   CAMetalDrawable **drawable_ptr, void *buffer, void *cached_mtl_buffer,
+   uint32_t width, uint32_t height, uint32_t row_pitch,
+   wsi_metal_blit_complete_cb completed_cb, void *completed_ctx);
+
 void
 wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
    CAMetalDrawable **drawable_ptr, void *buffer,

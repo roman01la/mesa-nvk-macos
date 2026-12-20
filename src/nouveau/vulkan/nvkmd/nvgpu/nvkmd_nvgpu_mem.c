@@ -7,12 +7,91 @@
 #include "vk_log.h"
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
+
+/* Opt-in NVK_DIAG_DEPTH=1 allocation & VA residency tracker */
+static int s_diag_depth_mem = -1;
+static inline bool diag_depth_mem_on(void) {
+   if (s_diag_depth_mem < 0) {
+      const char *v = getenv("NVK_DIAG_DEPTH");
+      s_diag_depth_mem = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_diag_depth_mem != 0;
+}
+
+struct diag_va_entry { uint64_t addr, size; uint8_t loc; /* 0=VRAM, 1=BAR1, 2=GART-U, 3=GART-C */ };
+static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct diag_va_entry *g_diag_vas;
+static size_t g_diag_va_cnt, g_diag_va_cap;
+static uint64_t g_cnt_vram, g_bytes_vram;
+static uint64_t g_cnt_bar1_ok, g_bytes_bar1_ok, g_cnt_bar1_fail;
+static uint64_t g_cnt_gart_local_map, g_bytes_gart_local_map;
+static uint64_t g_cnt_gart_explicit, g_bytes_gart_explicit;
+
+static void diag_va_add(uint64_t addr, uint64_t size, uint8_t loc) {
+   pthread_mutex_lock(&g_diag_lock);
+   if (g_diag_va_cnt == g_diag_va_cap) {
+      size_t ncap = g_diag_va_cap ? g_diag_va_cap * 2 : 1024;
+      struct diag_va_entry *np = realloc(g_diag_vas, ncap * sizeof(*np));
+      if (np) { g_diag_vas = np; g_diag_va_cap = ncap; }
+   }
+   if (g_diag_va_cnt < g_diag_va_cap) {
+      g_diag_vas[g_diag_va_cnt++] = (struct diag_va_entry){ addr, size, loc };
+   }
+   pthread_mutex_unlock(&g_diag_lock);
+}
+
+static void diag_va_del(uint64_t addr) {
+   pthread_mutex_lock(&g_diag_lock);
+   for (size_t i = 0; i < g_diag_va_cnt; i++) {
+      if (g_diag_vas[i].addr == addr) {
+         g_diag_vas[i] = g_diag_vas[--g_diag_va_cnt];
+         break;
+      }
+   }
+   pthread_mutex_unlock(&g_diag_lock);
+}
+
+const char *nvkmd_nvgpu_classify_va(struct nvkmd_dev *dev, uint64_t va) {
+   (void)dev;
+   if (!diag_depth_mem_on() || va == 0) return "-";
+   const char *res = "?";
+   pthread_mutex_lock(&g_diag_lock);
+   for (size_t i = 0; i < g_diag_va_cnt; i++) {
+      if (va >= g_diag_vas[i].addr && va < g_diag_vas[i].addr + g_diag_vas[i].size) {
+         res = g_diag_vas[i].loc == 0 ? "VRAM" :
+               g_diag_vas[i].loc == 1 ? "BAR1" :
+               g_diag_vas[i].loc == 3 ? "GART-C" : "GART-U";
+         break;
+      }
+   }
+   pthread_mutex_unlock(&g_diag_lock);
+   return res;
+}
+
+void nvkmd_nvgpu_diag_dump_mem(const char *tag) {
+   if (!diag_depth_mem_on()) return;
+   pthread_mutex_lock(&g_diag_lock);
+   fprintf(stderr,
+           "[mem-diag:%s] vram=%llu(%.1fMB) bar1_ok=%llu(%.1fMB) bar1_fail=%llu "
+           "gart_from_local_map=%llu(%.1fMB) gart_explicit=%llu(%.1fMB) live_vas=%zu\n",
+           tag,
+           (unsigned long long)g_cnt_vram, g_bytes_vram / (1024.0 * 1024.0),
+           (unsigned long long)g_cnt_bar1_ok, g_bytes_bar1_ok / (1024.0 * 1024.0),
+           (unsigned long long)g_cnt_bar1_fail,
+           (unsigned long long)g_cnt_gart_local_map, g_bytes_gart_local_map / (1024.0 * 1024.0),
+           (unsigned long long)g_cnt_gart_explicit, g_bytes_gart_explicit / (1024.0 * 1024.0),
+           g_diag_va_cnt);
+   fflush(stderr);
+   pthread_mutex_unlock(&g_diag_lock);
+}
 
 VkResult
 nvkmd_nvgpu_alloc_mem(struct nvkmd_dev *dev,
@@ -56,8 +135,20 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
                    (flags & NVKMD_MEM_CAN_MAP) != 0 ||
                    (dev->base.pdev->debug_flags & NVK_DEBUG_FORCE_GART) != 0;
 
-   /* Discrete GPU maps are coherent (DART sysmem is uncached PCF=0x19; BAR1 is WC). */
+   /* Capture caller intent BEFORE forcing NVKMD_MEM_COHERENT so internal
+    * event_heap (LOCAL|COHERENT) stays uncached while shader-read local+map
+    * pools (images/samplers/descriptors/upload) get GPU L2 caching. */
+   const bool caller_coherent = (flags & NVKMD_MEM_COHERENT) != 0;
+
+   /* Discrete GPU maps are coherent (DART sysmem is uncached PCF=0x19 or L2-cached PCF=0x18; BAR1 is WC). */
    flags |= NVKMD_MEM_COHERENT;
+
+   /* Align all >= 2 MB VRAM and BAR1 allocations to 2 MB so both phys_or_iova and
+    * GPU VA hit the 2 MB PD0 huge-page fast path in nvgpu_mmu_map_ex()
+    * (any < 2 MB remainder tail is mapped with 4 KB PTEs without inflating size_B). */
+   if ((!use_gart || want_bar1) && size_B >= (2ULL << 20)) {
+      align_B = MAX2(align_B, 2ULL << 20);
+   }
 
    struct nvkmd_nvgpu_mem *mem = CALLOC_STRUCT(nvkmd_nvgpu_mem);
    if (mem == NULL)
@@ -74,10 +165,20 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
       use_gart = false;
    } else if ((flags & NVKMD_MEM_VRAM) && (flags & NVKMD_MEM_CAN_MAP) &&
               !(dev->base.pdev->debug_flags & NVK_DEBUG_FORCE_GART)) {
+      if (diag_depth_mem_on()) {
+         pthread_mutex_lock(&g_diag_lock);
+         g_cnt_bar1_fail++;
+         pthread_mutex_unlock(&g_diag_lock);
+      }
       FREE(mem);
       return vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    } else if (use_gart) {
       mem->is_gart = true;
+      mem->gart_cached = !(flags & NVKMD_MEM_SHARED) &&
+                         ((flags & NVKMD_MEM_GART_CACHED) != 0 ||
+                          ((flags & NVKMD_MEM_LOCAL) != 0 &&
+                           (flags & NVKMD_MEM_CAN_MAP) != 0 &&
+                           !caller_coherent));
       if (nvgpu_vk_alloc_gart(dev->nvgpu, size_B, align_B,
                               &mem->phys_or_iova, &mem->gart_cpu_ptr) != 0) {
          fprintf(stderr, "[nvk-mem] alloc_gart failed (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
@@ -113,10 +214,30 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
    if (result != VK_SUCCESS)
       goto fail_va;
 
+   if (diag_depth_mem_on()) {
+      uint8_t loc = mem->is_bar1 ? 1 : (mem->is_gart ? (mem->gart_cached ? 3 : 2) : 0);
+      diag_va_add(mem->base.va->addr, size_B, loc);
+      pthread_mutex_lock(&g_diag_lock);
+      if (mem->is_bar1) {
+         g_cnt_bar1_ok++; g_bytes_bar1_ok += size_B;
+      } else if (mem->is_gart) {
+         if ((flags & NVKMD_MEM_LOCAL) && (flags & NVKMD_MEM_CAN_MAP)) {
+            g_cnt_gart_local_map++; g_bytes_gart_local_map += size_B;
+         } else {
+            g_cnt_gart_explicit++; g_bytes_gart_explicit += size_B;
+         }
+      } else {
+         g_cnt_vram++; g_bytes_vram += size_B;
+      }
+      pthread_mutex_unlock(&g_diag_lock);
+   }
+
    *mem_out = &mem->base;
    return VK_SUCCESS;
 
 fail_va:
+   if (diag_depth_mem_on() && mem->base.va)
+      diag_va_del(mem->base.va->addr);
    nvkmd_va_free(mem->base.va);
 fail_phys:
    if (mem->is_bar1)
@@ -151,6 +272,7 @@ nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *_dev,
 
    mem->is_gart = imp.is_gart;
    mem->is_bar1 = false;
+   mem->gart_cached = false;
    mem->imported_export_id = imp.export_id;
    mem->phys_or_iova = imp.phys_or_iova;
    mem->gart_cpu_ptr = imp.cpu_ptr;
@@ -172,10 +294,30 @@ nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *_dev,
 
    result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0, &mem->base, 0, size_B);
    if (result != VK_SUCCESS) {
-      nvkmd_va_free(mem->base.va);
+      if (diag_depth_mem_on() && mem->base.va)
+      diag_va_del(mem->base.va->addr);
+   nvkmd_va_free(mem->base.va);
       nvgpu_vk_mem_release_imported(dev->nvgpu, &imp);
       FREE(mem);
       return result;
+   }
+
+   if (diag_depth_mem_on()) {
+      uint8_t loc = mem->is_bar1 ? 1 : (mem->is_gart ? (mem->gart_cached ? 3 : 2) : 0);
+      diag_va_add(mem->base.va->addr, size_B, loc);
+      pthread_mutex_lock(&g_diag_lock);
+      if (mem->is_bar1) {
+         g_cnt_bar1_ok++; g_bytes_bar1_ok += size_B;
+      } else if (mem->is_gart) {
+         if ((flags & NVKMD_MEM_LOCAL) && (flags & NVKMD_MEM_CAN_MAP)) {
+            g_cnt_gart_local_map++; g_bytes_gart_local_map += size_B;
+         } else {
+            g_cnt_gart_explicit++; g_bytes_gart_explicit += size_B;
+         }
+      } else {
+         g_cnt_vram++; g_bytes_vram += size_B;
+      }
+      pthread_mutex_unlock(&g_diag_lock);
    }
 
    *mem_out = &mem->base;
@@ -188,6 +330,8 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
    struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
    struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_mem->dev);
 
+   if (diag_depth_mem_on() && mem->base.va)
+      diag_va_del(mem->base.va->addr);
    nvkmd_va_free(mem->base.va);
    if (mem->imported_export_id != 0) {
       NVGPUVkImportedMem imp = { .export_id = mem->imported_export_id };

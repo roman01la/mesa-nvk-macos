@@ -359,41 +359,100 @@ wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *contex
    free(context);
 }
 
+void *
+wsi_metal_layer_create_buffer(struct wsi_metal_layer_blit_context *context,
+   void *buffer, uint32_t height, uint32_t row_pitch)
+{
+   if (!context || !context->device || !buffer || height == 0 || row_pitch == 0)
+      return NULL;
+
+   @autoreleasepool {
+      NSUInteger image_size = (NSUInteger)height * (NSUInteger)row_pitch;
+      /* Apple Silicon MTLDevice newBufferWithBytesNoCopy requires 16 KB page-aligned length */
+      NSUInteger page_size = (NSUInteger)getpagesize();
+      NSUInteger aligned_size = (image_size + page_size - 1UL) & ~(page_size - 1UL);
+      id<MTLBuffer> mtl_buf = [context->device newBufferWithBytesNoCopy:buffer
+         length:aligned_size
+         options:MTLResourceStorageModeShared
+         deallocator:nil];
+      return (void *)mtl_buf;
+   }
+}
+
+void
+wsi_metal_layer_destroy_buffer(void *mtl_buffer)
+{
+   if (!mtl_buffer)
+      return;
+
+   @autoreleasepool {
+      [(id<MTLBuffer>)mtl_buffer release];
+   }
+}
+
+void
+wsi_metal_layer_blit_and_present_ex(struct wsi_metal_layer_blit_context *context,
+   CAMetalDrawable **drawable_ptr, void *buffer, void *cached_mtl_buffer,
+   uint32_t width, uint32_t height, uint32_t row_pitch,
+   wsi_metal_blit_complete_cb completed_cb, void *completed_ctx)
+{
+   @autoreleasepool {
+      id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
+      *drawable_ptr = nil;
+
+      id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
+      if (!commandBuffer) {
+         if (completed_cb)
+            completed_cb(completed_ctx);
+         return;
+      }
+
+      id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
+      NSUInteger image_size = (NSUInteger)height * (NSUInteger)row_pitch;
+      id<MTLBuffer> image_buffer = (id<MTLBuffer>)cached_mtl_buffer;
+      if (!image_buffer) {
+         NSUInteger page_size = (NSUInteger)getpagesize();
+         NSUInteger aligned_size = (image_size + page_size - 1UL) & ~(page_size - 1UL);
+         image_buffer = [[context->device newBufferWithBytesNoCopy:buffer
+            length:aligned_size
+            options:MTLResourceStorageModeShared
+            deallocator:nil] autorelease];
+      }
+
+      if (commandEncoder && image_buffer) {
+         [commandEncoder copyFromBuffer:image_buffer
+            sourceOffset:0
+            sourceBytesPerRow:row_pitch
+            sourceBytesPerImage:image_size
+            sourceSize:MTLSizeMake(width, height, 1)
+            toTexture:drawable.texture
+            destinationSlice:0
+            destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+         [commandEncoder endEncoding];
+      } else if (commandEncoder) {
+         [commandEncoder endEncoding];
+      }
+
+      if (completed_cb) {
+         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            (void)cb;
+            completed_cb(completed_ctx);
+         }];
+      }
+
+      [commandBuffer presentDrawable:drawable];
+      [commandBuffer commit];
+   }
+}
+
 void
 wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
    CAMetalDrawable **drawable_ptr, void *buffer,
    uint32_t width, uint32_t height, uint32_t row_pitch)
 {
-   @autoreleasepool {
-      id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
-
-      id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
-      id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
-
-      NSUInteger image_size = (NSUInteger)height * (NSUInteger)row_pitch;
-      /* Apple Silicon MTLDevice newBufferWithBytesNoCopy requires 16 KB page-aligned length */
-      NSUInteger page_size = (NSUInteger)getpagesize();
-      NSUInteger aligned_size = (image_size + page_size - 1UL) & ~(page_size - 1UL);
-      id<MTLBuffer> image_buffer = [[context->device newBufferWithBytesNoCopy:buffer
-         length:aligned_size
-         options:MTLResourceStorageModeShared
-         deallocator:nil] autorelease];
-
-      [commandEncoder copyFromBuffer:image_buffer
-         sourceOffset:0
-         sourceBytesPerRow:row_pitch
-         sourceBytesPerImage:image_size
-         sourceSize:MTLSizeMake(width, height, 1)
-         toTexture:drawable.texture
-         destinationSlice:0
-         destinationLevel:0
-         destinationOrigin:MTLOriginMake(0, 0, 0)];
-      [commandEncoder endEncoding];
-      [commandBuffer presentDrawable:drawable];
-      [commandBuffer commit];
-
-      *drawable_ptr = nil;
-   }
+   wsi_metal_layer_blit_and_present_ex(context, drawable_ptr, buffer, NULL,
+      width, height, row_pitch, NULL, NULL);
 }
 
 void

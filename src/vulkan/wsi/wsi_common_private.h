@@ -239,6 +239,10 @@ struct wsi_swapchain {
     */
    VkSemaphore present_id_timeline;
    bool present_wait_enabled;
+   /* When true on sw WSI backends, queue_present() asynchronously waits on
+    * swapchain->fences[image_index] on a dedicated present worker thread so
+    * vkQueuePresentKHR() never stalls the application render thread. */
+   bool async_present;
 
    int signal_dma_buf_from_semaphore;
    /**

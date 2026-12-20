@@ -55,6 +55,9 @@ enum nvkmd_mem_flags {
 
    /** This memory object has coherent CPU maps */
    NVKMD_MEM_COHERENT   = 1 << 5,
+
+   /** This GART memory object may be cached in GPU L2 (PCF=0x18). */
+   NVKMD_MEM_GART_CACHED = 1 << 6,
 };
 
 #define NVKMD_MEM_PLACEMENT_FLAGS \
@@ -130,6 +133,7 @@ struct nvkmd_pdev_ops {
    void (*destroy)(struct nvkmd_pdev *pdev);
 
    uint64_t (*get_vram_used)(struct nvkmd_pdev *pdev);
+   uint64_t (*get_bar1_used)(struct nvkmd_pdev *pdev);
    uint64_t (*get_gart_used)(struct nvkmd_pdev *pdev);
    uint64_t (*get_gart_budget)(struct nvkmd_pdev *pdev);
    uint64_t (*get_gart_available)(struct nvkmd_pdev *pdev);
@@ -408,6 +412,12 @@ static inline uint64_t
 nvkmd_pdev_get_vram_used(struct nvkmd_pdev *pdev)
 {
    return pdev->ops->get_vram_used(pdev);
+}
+
+static inline uint64_t
+nvkmd_pdev_get_bar1_used(struct nvkmd_pdev *pdev)
+{
+   return pdev->ops->get_bar1_used ? pdev->ops->get_bar1_used(pdev) : 0;
 }
 
 static inline uint64_t

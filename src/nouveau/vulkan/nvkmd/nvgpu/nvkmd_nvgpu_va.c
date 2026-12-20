@@ -140,13 +140,14 @@ nvkmd_nvgpu_va_bind_mem(struct nvkmd_va *_va,
 
    assert(_mem->dev == _va->dev);
 
-   if (nvgpu_vk_va_bind(dev->nvgpu,
-                        va->base.addr + va_offset_B,
-                        mem->phys_or_iova + mem_offset_B,
-                        range_B,
-                        mem->is_gart,
-                        va->base.pte_kind,
-                        true /* invalidate_tlb */) != 0) {
+   if (nvgpu_vk_va_bind_ex(dev->nvgpu,
+                           va->base.addr + va_offset_B,
+                           mem->phys_or_iova + mem_offset_B,
+                           range_B,
+                           mem->is_gart,
+                           mem->gart_cached,
+                           va->base.pte_kind,
+                           true /* invalidate_tlb */) != 0) {
       fprintf(stderr, "[nvk-va] va_bind failed (va=0x%" PRIx64 " phys=0x%" PRIx64 " range=%" PRIu64 " gart=%d)\n",
               va->base.addr + va_offset_B, mem->phys_or_iova + mem_offset_B, range_B, (int)mem->is_gart);
       return vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);

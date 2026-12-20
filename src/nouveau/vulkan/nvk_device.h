@@ -64,6 +64,9 @@ struct nvk_device {
    struct nvk_shader *clear_r32g32b32;
    struct nvk_shader *rt_indirect_prep;
    uint32_t rt_stage_id_alloc;
+
+   simple_mtx_t wsi_blit_queue_mtx;
+   struct nvk_queue *wsi_blit_queue;
 };
 
 VK_DEFINE_HANDLE_CASTS(nvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)

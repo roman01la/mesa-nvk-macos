@@ -88,6 +88,8 @@ nvkmd_nvgpu_dev_destroy(struct nvkmd_dev *_dev)
 {
    struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
 
+   nvkmd_nvgpu_diag_dump_mem("dev-destroy");
+
    pthread_mutex_lock(&domain_lock);
    assert(dev->domain == &domain && domain.refs);
    if (--domain.refs == 0) {
