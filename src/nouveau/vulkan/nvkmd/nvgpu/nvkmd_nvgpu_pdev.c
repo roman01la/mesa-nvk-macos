@@ -94,6 +94,7 @@ nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
    pdev->base.kmd_info = (struct nvkmd_info) {
       .has_dma_buf = true,
       .has_get_vram_used = true,
+      .has_get_gart_used = true,
       .has_alloc_tiled = true,
       .has_map_fixed = true,
       .has_overmap = true,
@@ -129,6 +130,20 @@ nvkmd_nvgpu_pdev_get_vram_used(struct nvkmd_pdev *_pdev)
    return nvgpu_vk_get_vram_used_active();
 }
 
+static uint64_t
+nvkmd_nvgpu_pdev_get_gart_used(struct nvkmd_pdev *_pdev)
+{
+   (void)_pdev;
+   return nvgpu_vk_get_gart_used_active();
+}
+
+static uint64_t
+nvkmd_nvgpu_pdev_get_gart_budget(struct nvkmd_pdev *_pdev)
+{
+   (void)_pdev;
+   return nvgpu_vk_get_gart_budget_active();
+}
+
 static int
 nvkmd_nvgpu_pdev_get_drm_primary_fd(struct nvkmd_pdev *_pdev)
 {
@@ -139,6 +154,8 @@ nvkmd_nvgpu_pdev_get_drm_primary_fd(struct nvkmd_pdev *_pdev)
 const struct nvkmd_pdev_ops nvkmd_nvgpu_pdev_ops = {
    .destroy = nvkmd_nvgpu_pdev_destroy,
    .get_vram_used = nvkmd_nvgpu_pdev_get_vram_used,
+   .get_gart_used = nvkmd_nvgpu_pdev_get_gart_used,
+   .get_gart_budget = nvkmd_nvgpu_pdev_get_gart_budget,
    .get_drm_primary_fd = nvkmd_nvgpu_pdev_get_drm_primary_fd,
    .create_dev = nvkmd_nvgpu_create_dev,
 };

@@ -1699,7 +1699,21 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
    }
 
 #ifdef __APPLE__
-   sysmem_size_B = MIN2(sysmem_size_B, 1536ULL << 20);
+   if (pdev->nvkmd->kmd_info.has_get_gart_used) {
+      const uint64_t gart_budget = nvkmd_pdev_get_gart_budget(pdev->nvkmd);
+      const uint64_t gart_used = nvkmd_pdev_get_gart_used(pdev->nvkmd);
+      const uint64_t budget = gart_budget > 0 ? gart_budget : (1856ULL << 20);
+      /* Reserve 128 MB for slab-boundary fragmentation across 32 MB DART slabs;
+       * keep >= 4 MB floor so heapBudget remains non-zero per Vulkan spec. */
+      const uint64_t eff_budget = budget > (128ULL << 20)
+                                ? (budget - (128ULL << 20)) : budget;
+      const uint64_t gart_avail = (eff_budget > gart_used)
+                                ? MAX2(eff_budget - gart_used, 4ULL << 20)
+                                : (4ULL << 20);
+      sysmem_size_B = MIN2(sysmem_size_B, gart_avail);
+   } else {
+      sysmem_size_B = MIN2(sysmem_size_B, 1536ULL << 20);
+   }
 #endif
    return ROUND_DOWN_TO(sysmem_size_B, 1 << 20);
 }

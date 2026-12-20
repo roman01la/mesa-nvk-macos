@@ -119,6 +119,7 @@ enum nvkmd_bind_op {
 struct nvkmd_info {
    bool has_dma_buf;
    bool has_get_vram_used;
+   bool has_get_gart_used;
    bool has_alloc_tiled;
    bool has_map_fixed;
    bool has_overmap;
@@ -129,6 +130,8 @@ struct nvkmd_pdev_ops {
    void (*destroy)(struct nvkmd_pdev *pdev);
 
    uint64_t (*get_vram_used)(struct nvkmd_pdev *pdev);
+   uint64_t (*get_gart_used)(struct nvkmd_pdev *pdev);
+   uint64_t (*get_gart_budget)(struct nvkmd_pdev *pdev);
 
    int (*get_drm_primary_fd)(struct nvkmd_pdev *pdev);
 
@@ -404,6 +407,18 @@ static inline uint64_t
 nvkmd_pdev_get_vram_used(struct nvkmd_pdev *pdev)
 {
    return pdev->ops->get_vram_used(pdev);
+}
+
+static inline uint64_t
+nvkmd_pdev_get_gart_used(struct nvkmd_pdev *pdev)
+{
+   return pdev->ops->get_gart_used ? pdev->ops->get_gart_used(pdev) : 0;
+}
+
+static inline uint64_t
+nvkmd_pdev_get_gart_budget(struct nvkmd_pdev *pdev)
+{
+   return pdev->ops->get_gart_budget ? pdev->ops->get_gart_budget(pdev) : 0;
 }
 
 static inline int
