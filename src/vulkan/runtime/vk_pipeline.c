@@ -2160,48 +2160,171 @@ vk_create_graphics_pipeline(struct vk_device *device,
          }
       }
    } else {
-      for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
-         const VkPipelineShaderStageCreateInfo *stage_info =
-            &pCreateInfo->pStages[i];
+      const struct vk_device_shader_ops *ops = device->shader_ops;
+      bool spirv_fast_done = false;
+      if (ops->compile_spirv_stages != NULL &&
+          !compile_info.retain_precomp &&
+          compile_info.part_count == 1 &&
+          compile_info.stage_count > 0 &&
+          compile_info.stage_count == pCreateInfo->stageCount &&
+          !(pipeline_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+         const VkPipelineShaderStageCreateInfo *stage_infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES] = {0};
+         bool eligible = true;
+         for (uint32_t k = 0; k < pCreateInfo->stageCount; k++) {
+            const VkPipelineShaderStageCreateInfo *si = &pCreateInfo->pStages[k];
+            mesa_shader_stage st = vk_to_mesa_shader_stage(si->stage);
+            uint32_t idx = compile_info.stage_to_index[st];
+            if (compile_info.stages[idx].imported ||
+                get_builtin_nir(si) != NULL ||
+                vk_find_struct_const(si->pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) != NULL ||
+                vk_find_struct_const(si->pNext, PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT) != NULL) {
+               eligible = false;
+               break;
+            }
+            stage_infos[idx] = si;
+         }
 
-         const int64_t stage_start = os_time_get_nano();
+         if (eligible) {
+            const int64_t part_start = os_time_get_nano();
+            bool all_found = (cache != NULL);
+            bool all_cache_hits = (cache != NULL);
+            if (cache != NULL) {
+               for (uint32_t i = 0; i < compile_info.stage_count; i++) {
+                  struct vk_pipeline_stage *st = &compile_info.stages[i];
+                  bool hit = false;
+                  struct vk_pipeline_cache_object *co =
+                     vk_pipeline_cache_lookup_object(cache, &st->shader_key,
+                                                     sizeof(st->shader_key),
+                                                     &pipeline_shader_cache_ops,
+                                                     &hit);
+                  if (co != NULL) {
+                     st->shader = vk_shader_from_cache_obj(co);
+                  } else {
+                     all_found = false;
+                  }
+                  if (co == NULL && !hit)
+                     all_cache_hits = false;
+               }
+            }
+            if (all_found) {
+               const int64_t part_end = os_time_get_nano();
+               for (uint32_t i = 0; i < compile_info.stage_count; i++) {
+                  mesa_shader_stage s = compile_info.stages[i].stage;
+                  stage_feedbacks[s].flags |= VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+                  if (all_cache_hits && cache != device->mem_cache)
+                     stage_feedbacks[s].flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+                  stage_feedbacks[s].duration += part_end - part_start;
+               }
+               spirv_fast_done = true;
+            } else {
+               for (uint32_t i = 0; i < compile_info.stage_count; i++) {
+                  if (compile_info.stages[i].shader != NULL) {
+                     vk_shader_unref(device, compile_info.stages[i].shader);
+                     compile_info.stages[i].shader = NULL;
+                  }
+               }
+               VkShaderStageFlags all_stages = 0;
+               for (uint32_t i = 0; i < compile_info.stage_count; i++)
+                  all_stages |= mesa_to_vk_shader_stage(compile_info.stages[i].stage);
 
-         assert(util_bitcount(stage_info->stage) == 1);
+               mesa_shader_stage stages_arr[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
+               VkShaderCreateFlagsEXT flags_arr[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
+               VkShaderCreateFlagsMESA iflags_arr[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
+               struct vk_pipeline_robustness_state rs_arr[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
+               const VkShaderCreateFlagsMESA base_iflags =
+                  vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
 
-         mesa_shader_stage stage = vk_to_mesa_shader_stage(stage_info->stage);
+               for (uint32_t i = 0; i < compile_info.stage_count; i++) {
+                  mesa_shader_stage s = compile_info.stages[i].stage;
+                  stages_arr[i] = s;
+                  VkShaderCreateFlagsEXT sf =
+                     vk_pipeline_to_shader_flags(pipeline_flags, s, pipeline_layout);
+                  if (compile_info.stage_count > 1)
+                     sf |= VK_SHADER_CREATE_LINK_STAGE_BIT_EXT;
+                  if ((compile_info.part_stages[0] & VK_SHADER_STAGE_MESH_BIT_EXT) &&
+                      !(all_stages & VK_SHADER_STAGE_TASK_BIT_EXT))
+                     sf |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
+                  flags_arr[i] = sf;
 
-         /* We don't need to load anything for imported stages, precomp should be
-          * included if
-          * VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT was
-          * provided and shader should obviously be there.
-          */
-         if (compile_info.stages[compile_info.stage_to_index[stage]].imported)
-            continue;
+                  const VkShaderCreateInfoMESA *sinfo =
+                     vk_find_struct_const(stage_infos[i]->pNext, SHADER_CREATE_INFO_MESA);
+                  iflags_arr[i] = (sinfo != NULL ? sinfo->flags : 0) | base_iflags;
+                  vk_pipeline_robustness_state_fill(&device->robustness_state, &rs_arr[i],
+                                                    pCreateInfo->pNext, stage_infos[i]->pNext);
+               }
 
-         stage_feedbacks[stage].flags |=
-            VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
-
-         stage_feedbacks[stage].flags |= VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
-
-         struct vk_pipeline_stage *pipeline_stage =
-            &compile_info.stages[compile_info.stage_to_index[stage]];
-         result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
-                                                pCreateInfo->pNext,
-                                                stage_info, pipeline_stage);
-         if (result != VK_SUCCESS)
-            goto fail_stages;
-
-         const int64_t stage_end = os_time_get_nano();
-         stage_feedbacks[stage].duration += stage_end - stage_start;
+               struct vk_shader *shaders[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES] = {0};
+               VkResult fast_res = ops->compile_spirv_stages(
+                  device, compile_info.stage_count, stages_arr, flags_arr, iflags_arr,
+                  stage_infos, rs_arr,
+                  compile_info.set_layout_count, compile_info.set_layouts,
+                  compile_info.state, &device->alloc, shaders);
+               if (fast_res == VK_SUCCESS) {
+                  const int64_t part_end = os_time_get_nano();
+                  for (uint32_t i = 0; i < compile_info.stage_count; i++) {
+                     struct vk_pipeline_stage *st = &compile_info.stages[i];
+                     vk_shader_init_cache_obj(device, shaders[i], &st->shader_key,
+                                              sizeof(st->shader_key));
+                     struct vk_pipeline_cache_object *co = &shaders[i]->pipeline.cache_obj;
+                     if (cache != NULL)
+                        co = vk_pipeline_cache_add_object(cache, co);
+                     st->shader = vk_shader_from_cache_obj(co);
+                     stage_feedbacks[st->stage].flags |= VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+                     stage_feedbacks[st->stage].duration += part_end - part_start;
+                  }
+                  spirv_fast_done = true;
+               } else if (fast_res != VK_ERROR_FEATURE_NOT_PRESENT) {
+                  result = fast_res;
+                  goto fail_stages;
+               }
+            }
+         }
       }
 
-      result = vk_graphics_pipeline_compile_shaders(device, cache,
-                                                    pipeline_flags,
-                                                    pipeline_layout,
-                                                    &compile_info,
-                                                    stage_feedbacks);
-      if (result != VK_SUCCESS)
-         goto fail_stages;
+      if (!spirv_fast_done) {
+         for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+            const VkPipelineShaderStageCreateInfo *stage_info =
+               &pCreateInfo->pStages[i];
+
+            const int64_t stage_start = os_time_get_nano();
+
+            assert(util_bitcount(stage_info->stage) == 1);
+
+            mesa_shader_stage stage = vk_to_mesa_shader_stage(stage_info->stage);
+
+            /* We don't need to load anything for imported stages, precomp should be
+             * included if
+             * VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT was
+             * provided and shader should obviously be there.
+             */
+            if (compile_info.stages[compile_info.stage_to_index[stage]].imported)
+               continue;
+
+            stage_feedbacks[stage].flags |=
+               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+
+            stage_feedbacks[stage].flags |= VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+
+            struct vk_pipeline_stage *pipeline_stage =
+               &compile_info.stages[compile_info.stage_to_index[stage]];
+            result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
+                                                   pCreateInfo->pNext,
+                                                   stage_info, pipeline_stage);
+            if (result != VK_SUCCESS)
+               goto fail_stages;
+
+            const int64_t stage_end = os_time_get_nano();
+            stage_feedbacks[stage].duration += stage_end - stage_start;
+         }
+
+         result = vk_graphics_pipeline_compile_shaders(device, cache,
+                                                       pipeline_flags,
+                                                       pipeline_layout,
+                                                       &compile_info,
+                                                       stage_feedbacks);
+         if (result != VK_SUCCESS)
+            goto fail_stages;
+      }
    }
 
    /* Keep a reference on the set layouts */
@@ -2656,18 +2779,75 @@ vk_create_compute_pipeline(struct vk_device *device,
       if (result != VK_SUCCESS)
          goto fail_pipeline;
    } else {
-      result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
-                                             pCreateInfo->pNext,
-                                             &pCreateInfo->stage,
-                                             &stage);
-      if (result != VK_SUCCESS)
-         goto fail_pipeline;
+      const struct vk_device_shader_ops *ops = device->shader_ops;
+      bool spirv_fast_done = false;
+      cache_hit = false;
+      if (ops->compile_spirv_stages != NULL &&
+          !(pipeline_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) &&
+          get_builtin_nir(&pCreateInfo->stage) == NULL &&
+          vk_find_struct_const(pCreateInfo->stage.pNext,
+                               SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) == NULL &&
+          vk_find_struct_const(pCreateInfo->stage.pNext,
+                               PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT) == NULL) {
+         if (cache != NULL) {
+            struct vk_pipeline_cache_object *co =
+               vk_pipeline_cache_lookup_object(cache, stage.shader_key,
+                                               sizeof(stage.shader_key),
+                                               &pipeline_shader_cache_ops,
+                                               &cache_hit);
+            if (co != NULL) {
+               stage.shader = vk_shader_from_cache_obj(co);
+               spirv_fast_done = true;
+            }
+         }
+         if (!spirv_fast_done) {
+            mesa_shader_stage cs_stage = MESA_SHADER_COMPUTE;
+            VkShaderCreateFlagsEXT sf =
+               vk_pipeline_to_shader_flags(pipeline_flags, MESA_SHADER_COMPUTE, pipeline_layout);
+            const VkShaderCreateInfoMESA *sinfo =
+               vk_find_struct_const(pCreateInfo->stage.pNext, SHADER_CREATE_INFO_MESA);
+            VkShaderCreateFlagsMESA iflags =
+               (sinfo != NULL ? sinfo->flags : 0) |
+               vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
+            struct vk_pipeline_robustness_state rs;
+            vk_pipeline_robustness_state_fill(&device->robustness_state, &rs,
+                                              pCreateInfo->pNext, pCreateInfo->stage.pNext);
+            const VkPipelineShaderStageCreateInfo *stage_info_ptr = &pCreateInfo->stage;
+            struct vk_shader *shader = NULL;
+            VkResult fast_res = ops->compile_spirv_stages(
+               device, 1, &cs_stage, &sf, &iflags, &stage_info_ptr, &rs,
+               pipeline_layout ? pipeline_layout->set_count : 0,
+               pipeline_layout ? pipeline_layout->set_layouts : NULL,
+               NULL, &device->alloc, &shader);
+            if (fast_res == VK_SUCCESS) {
+               vk_shader_init_cache_obj(device, shader, &stage.shader_key,
+                                        sizeof(stage.shader_key));
+               struct vk_pipeline_cache_object *co = &shader->pipeline.cache_obj;
+               if (cache != NULL)
+                  co = vk_pipeline_cache_add_object(cache, co);
+               stage.shader = vk_shader_from_cache_obj(co);
+               spirv_fast_done = true;
+            } else if (fast_res != VK_ERROR_FEATURE_NOT_PRESENT) {
+               result = fast_res;
+               goto fail_pipeline;
+            }
+         }
+      }
 
-      result = vk_pipeline_compile_compute_stage(device, cache, pipeline,
-                                                 pipeline_layout, &stage,
-                                                 &cache_hit);
-      if (result != VK_SUCCESS)
-         goto fail_pipeline;
+      if (!spirv_fast_done) {
+         result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
+                                                pCreateInfo->pNext,
+                                                &pCreateInfo->stage,
+                                                &stage);
+         if (result != VK_SUCCESS)
+            goto fail_pipeline;
+
+         result = vk_pipeline_compile_compute_stage(device, cache, pipeline,
+                                                    pipeline_layout, &stage,
+                                                    &cache_hit);
+         if (result != VK_SUCCESS)
+            goto fail_pipeline;
+      }
    }
 
    pipeline->stage = vk_pipeline_stage_clone(&stage);

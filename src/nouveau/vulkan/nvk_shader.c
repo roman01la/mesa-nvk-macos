@@ -1777,12 +1777,129 @@ static const struct vk_shader_ops nvk_shader_ops = {
       nvk_shader_get_executable_internal_representations,
 };
 
+#if defined(__APPLE__) && defined(__x86_64__)
+static VkResult
+nvk_compile_spirv_stages(
+   struct vk_device *vk_dev,
+   uint32_t stage_count,
+   const mesa_shader_stage *stages,
+   const VkShaderCreateFlagsEXT *shader_flags,
+   const VkShaderCreateFlagsMESA *internal_flags,
+   const VkPipelineShaderStageCreateInfo * const *stage_infos,
+   const struct vk_pipeline_robustness_state *robustness,
+   uint32_t set_layout_count,
+   struct vk_descriptor_set_layout * const *set_layouts,
+   const struct vk_graphics_pipeline_state *state,
+   const VkAllocationCallbacks *pAllocator,
+   struct vk_shader **shaders_out)
+{
+   struct nvk_device *dev = container_of(vk_dev, struct nvk_device, vk);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
+   struct nak_fs_key fs_key_tmp, *fs_key = NULL;
+   for (uint32_t i = 0; i < stage_count; i++) {
+      if (stages[i] == MESA_SHADER_FRAGMENT) {
+         nvk_populate_fs_key(&fs_key_tmp, state);
+         fs_key = &fs_key_tmp;
+         break;
+      }
+   }
+
+   struct nvk_sd_compiled_stage compiled[NVK_SD_MAX_STAGES];
+   if (!nvk_shader_offload_compile_spirv_pipeline(
+          dev, stage_count, stages, shader_flags, internal_flags, stage_infos,
+          robustness, set_layout_count, set_layouts, fs_key, compiled)) {
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+
+   memset(shaders_out, 0, stage_count * sizeof(*shaders_out));
+   VkResult result = VK_SUCCESS;
+   uint32_t built = 0;
+   for (uint32_t i = 0; i < stage_count; i++) {
+      struct nvk_shader *shader = vk_shader_zalloc(
+         &dev->vk, &nvk_shader_ops, stages[i], pAllocator, sizeof(*shader));
+      if (shader == NULL) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         break;
+      }
+      shader->nak = NULL;
+      shader->info = compiled[i].info;
+      shader->cbuf_map = compiled[i].cbuf_map;
+      shader->code_ptr = compiled[i].code;
+      shader->code_size = compiled[i].code_size;
+      shader->asm_str = compiled[i].asm_str;
+      compiled[i].code = NULL;
+      compiled[i].asm_str = NULL;
+
+      if (compiled[i].const_size > 0) {
+         uint32_t data_align = nvk_min_cbuf_alignment(&pdev->info);
+         uint32_t data_size = align(compiled[i].const_size, data_align);
+         void *data = malloc(data_size);
+         if (data == NULL) {
+            nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            break;
+         }
+         memcpy(data, compiled[i].const_data, compiled[i].const_size);
+         memset((uint8_t *)data + compiled[i].const_size, 0,
+                data_size - compiled[i].const_size);
+         shader->data_ptr = data;
+         shader->data_size = data_size;
+      }
+      free(compiled[i].const_data);
+      compiled[i].const_data = NULL;
+
+      if (dev->nvkmd) {
+         result = nvk_shader_upload(dev, shader);
+         if (result != VK_SUCCESS) {
+            nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            break;
+         }
+      }
+
+      if (stages[i] == MESA_SHADER_FRAGMENT && state != NULL && state->ms != NULL) {
+         shader->sample_shading_enable = state->ms->sample_shading_enable;
+         if (state->ms->sample_shading_enable)
+            shader->min_sample_shading = state->ms->min_sample_shading;
+      }
+
+      if (stages[i] != MESA_SHADER_COMPUTE && dev->nvkmd) {
+         result = nvk_shader_fill_push(dev, shader, pAllocator);
+         if (result != VK_SUCCESS) {
+            nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+            break;
+         }
+      }
+
+      shaders_out[i] = &shader->vk;
+      built++;
+   }
+
+   if (result != VK_SUCCESS) {
+      for (uint32_t j = 0; j < built; j++)
+         nvk_shader_destroy(&dev->vk, shaders_out[j], pAllocator);
+      for (uint32_t j = built; j < stage_count; j++) {
+         free(compiled[j].code);
+         free(compiled[j].const_data);
+         free(compiled[j].asm_str);
+      }
+      memset(shaders_out, 0, stage_count * sizeof(*shaders_out));
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+#endif
+
 const struct vk_device_shader_ops nvk_device_shader_ops = {
    .get_nir_options = nvk_get_nir_options,
    .get_spirv_options = nvk_get_spirv_options,
    .preprocess_nir = nvk_preprocess_nir,
    .hash_state = nvk_hash_state,
    .compile = nvk_compile_shaders,
+#if defined(__APPLE__) && defined(__x86_64__)
+   .compile_spirv_stages = nvk_compile_spirv_stages,
+#endif
    .deserialize = nvk_deserialize_shader,
    .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
    .cmd_bind_shaders = nvk_cmd_bind_shaders,

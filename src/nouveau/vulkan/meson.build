@@ -379,13 +379,20 @@ libvulkan_nouveau = shared_library(
 if host_machine.system() == 'darwin' and host_machine.cpu_family() == 'aarch64'
   nvk_shaderd = executable(
     'nvk-shaderd',
-    ['nvk_shaderd.c', nvk_compiler_sha_h],
+    [
+      'nvk_shaderd.c',
+      'nvk_nir_lower_descriptors.c',
+      'nvk_nir_lower_ray_queries.c',
+      'nvk_nir_lower_mesh_shader.c',
+      nvk_compiler_sha_h,
+    ],
     include_directories : nvk_include_directories,
     dependencies : [
       idep_nak,
       idep_nil_h,
       idep_nir,
       idep_nir_headers,
+      idep_vtn,
       idep_mesautil,
       idep_nvidia_headers,
       idep_vulkan_runtime_headers,

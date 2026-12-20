@@ -304,6 +304,26 @@ struct vk_device_shader_ops {
                        const VkAllocationCallbacks* pAllocator,
                        struct vk_shader **shaders_out);
 
+   /** Optional fast-path: compile a linked set of SPIR-V stages directly into
+    * vk_shader objects without building or serializing intermediate NIR in the
+    * calling process (e.g. out-of-process native compiler daemon).
+    * Returning VK_ERROR_FEATURE_NOT_PRESENT transparently falls back to the
+    * standard precompile + compile path.
+    */
+   VkResult (*compile_spirv_stages)(
+      struct vk_device *device,
+      uint32_t stage_count,
+      const mesa_shader_stage *stages,
+      const VkShaderCreateFlagsEXT *shader_flags,
+      const VkShaderCreateFlagsMESA *internal_flags,
+      const VkPipelineShaderStageCreateInfo * const *stage_infos,
+      const struct vk_pipeline_robustness_state *robustness,
+      uint32_t set_layout_count,
+      struct vk_descriptor_set_layout * const *set_layouts,
+      const struct vk_graphics_pipeline_state *state,
+      const VkAllocationCallbacks *pAllocator,
+      struct vk_shader **shaders_out);
+
    /** Create a vk_shader from a binary blob */
    VkResult (*deserialize)(struct vk_device *device,
                            struct blob_reader *blob,

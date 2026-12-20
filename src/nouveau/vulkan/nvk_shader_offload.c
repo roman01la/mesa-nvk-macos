@@ -11,8 +11,18 @@
 #if defined(__APPLE__) && defined(__x86_64__)
 
 #include "nvk_compiler_sha.h"
+#include "nvk_descriptor_set_layout.h"
+#include "nvk_device.h"
+#include "nvk_instance.h"
+#include "nvk_physical_device.h"
+#include "nvk_sampler.h"
+#include "compiler/spirv/spirv_info.h"
 #include "nir_serialize.h"
 #include "util/blob.h"
+#include "vk_nir.h"
+#include "vk_pipeline.h"
+#include "vk_shader_module.h"
+#include "vk_ycbcr_conversion.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -29,6 +39,8 @@ static pthread_key_t  g_fd_key;
 static __thread int   tls_fd = -1;
 static __thread uint64_t tls_retry_after_ns = 0;
 
+static _Atomic uint64_t g_stat_spirv_pipe = 0;
+static _Atomic uint64_t g_stat_spirv_stages = 0;
 static _Atomic uint64_t g_stat_preproc = 0;
 static _Atomic uint64_t g_stat_varyings = 0;
 static _Atomic uint64_t g_stat_compile = 0;
@@ -58,8 +70,10 @@ stats_atexit(void)
 {
    if (g_stats_enabled == 1) {
       fprintf(stderr,
-              "[nvk-shader-offload] preprocess=%llu opt_varyings=%llu compile=%llu "
-              "fallback=%llu total_ms=%.2f\n",
+              "[nvk-shader-offload] spirv_pipe=%llu (%llu stages) preprocess=%llu "
+              "opt_varyings=%llu compile=%llu fallback=%llu total_ms=%.2f\n",
+              (unsigned long long)atomic_load(&g_stat_spirv_pipe),
+              (unsigned long long)atomic_load(&g_stat_spirv_stages),
               (unsigned long long)atomic_load(&g_stat_preproc),
               (unsigned long long)atomic_load(&g_stat_varyings),
               (unsigned long long)atomic_load(&g_stat_compile),
@@ -463,6 +477,295 @@ nvk_shader_offload_compile(const struct nv_device_info *dev_info,
    blob_finish(&b);
    if (ok) {
       atomic_fetch_add_explicit(&g_stat_compile, 1, memory_order_relaxed);
+      if (g_stats_enabled)
+         atomic_fetch_add_explicit(&g_stat_total_us, (now_ns() - t0) / 1000ULL, memory_order_relaxed);
+   } else {
+      atomic_fetch_add_explicit(&g_stat_fallback, 1, memory_order_relaxed);
+   }
+   return ok;
+}
+
+bool
+nvk_shader_offload_compile_spirv_pipeline(
+   struct nvk_device *dev,
+   uint32_t stage_count,
+   const mesa_shader_stage *stages,
+   const VkShaderCreateFlagsEXT *shader_flags,
+   const VkShaderCreateFlagsMESA *internal_flags,
+   const VkPipelineShaderStageCreateInfo * const *stage_infos,
+   const struct vk_pipeline_robustness_state *robustness,
+   uint32_t set_layout_count,
+   struct vk_descriptor_set_layout * const *set_layouts,
+   const struct nak_fs_key *fs_key,
+   struct nvk_sd_compiled_stage *out_stages)
+{
+   memset(out_stages, 0, stage_count * sizeof(*out_stages));
+   if (stage_count == 0 || stage_count > NVK_SD_MAX_STAGES ||
+       set_layout_count > NVK_MAX_SETS)
+      return false;
+
+   /* Fall back if NIR dump is requested (daemon doesn't return NIR text). */
+   for (uint32_t i = 0; i < stage_count; i++) {
+      if (internal_flags[i] & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA)
+         return false;
+   }
+
+   /* Fall back if any immutable sampler has YCbCr conversion. */
+   for (uint32_t s = 0; s < set_layout_count; s++) {
+      if (set_layouts[s] == NULL)
+         continue;
+      const struct nvk_descriptor_set_layout *dl =
+         vk_to_nvk_descriptor_set_layout(set_layouts[s]);
+      for (uint32_t b = 0; b < dl->binding_count; b++) {
+         if (dl->binding[b].immutable_samplers == NULL)
+            continue;
+         for (uint32_t a = 0; a < dl->binding[b].array_size; a++) {
+            const struct nvk_sampler *samp = dl->binding[b].immutable_samplers[a];
+            if (samp && samp->vk.ycbcr_conversion != NULL)
+               return false;
+         }
+      }
+   }
+
+   int fd = get_conn();
+   if (fd < 0) {
+      atomic_fetch_add_explicit(&g_stat_fallback, 1, memory_order_relaxed);
+      return false;
+   }
+
+   uint64_t t0 = g_stats_enabled ? now_ns() : 0;
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
+   const struct vk_properties *props = &pdev->vk.properties;
+   const struct spirv_capabilities spirv_caps =
+      vk_physical_device_get_spirv_capabilities(&pdev->vk);
+
+   struct blob b;
+   blob_init(&b);
+
+   struct nvk_sd_spirv_pipe_req req;
+   memset(&req, 0, sizeof(req));
+   req.dev_info = pdev->info;
+   req.debug_flags = (uint32_t)pdev->debug_flags;
+   req.min_ssbo_alignment = nvk_min_ssbo_alignment(instance);
+   req.min_ubo_alignment = nvk_min_cbuf_alignment(&pdev->info);
+   req.subgroup_size = props->subgroupSize;
+   req.min_subgroup_size = props->minSubgroupSize;
+   req.max_subgroup_size = props->maxSubgroupSize;
+   req.sampler_desc_size = props->samplerDescriptorSize;
+   req.sampler_desc_align = props->samplerDescriptorAlignment;
+   req.image_desc_size = props->imageDescriptorSize;
+   req.image_desc_align = props->imageDescriptorAlignment;
+   req.buffer_desc_size = props->bufferDescriptorSize;
+   req.buffer_desc_align = props->bufferDescriptorAlignment;
+   if (fs_key) {
+      req.fs_key = *fs_key;
+      req.has_fs_key = 1;
+   }
+   req.gb205_ttu = 0;
+   req.stage_count = (uint8_t)stage_count;
+   req.set_layout_count = (uint8_t)set_layout_count;
+   req.caps_len = (uint32_t)sizeof(spirv_caps);
+
+   blob_write_bytes(&b, &req, sizeof(req));
+   blob_write_bytes(&b, &spirv_caps, sizeof(spirv_caps));
+
+   for (uint32_t s = 0; s < set_layout_count; s++) {
+      struct nvk_sd_desc_set_wire ds;
+      memset(&ds, 0, sizeof(ds));
+      if (set_layouts[s] != NULL) {
+         const struct nvk_descriptor_set_layout *dl =
+            vk_to_nvk_descriptor_set_layout(set_layouts[s]);
+         ds.present = 1;
+         ds.flags = (uint32_t)dl->flags;
+         ds.non_variable_descriptor_buffer_size = dl->non_variable_descriptor_buffer_size;
+         ds.max_buffer_size = dl->max_buffer_size;
+         ds.dynamic_descriptor_count = dl->vk.dynamic_descriptor_count;
+         ds.binding_count = dl->binding_count;
+         ds.dynamic_ubos[0] = dl->dynamic_ubos[0];
+         ds.dynamic_ubos[1] = dl->dynamic_ubos[1];
+         ds.embedded_samplers_addr = dl->embedded_samplers_addr;
+         blob_write_bytes(&b, &ds, sizeof(ds));
+         for (uint32_t bi = 0; bi < dl->binding_count; bi++) {
+            struct nvk_sd_desc_binding_wire bw;
+            memset(&bw, 0, sizeof(bw));
+            bw.type = (uint32_t)dl->binding[bi].type;
+            bw.flags = (uint32_t)dl->binding[bi].flags;
+            bw.array_size = dl->binding[bi].array_size;
+            bw.offset = dl->binding[bi].offset;
+            bw.stride = dl->binding[bi].stride;
+            bw.dynamic_buffer_index = dl->binding[bi].dynamic_buffer_index;
+            blob_write_bytes(&b, &bw, sizeof(bw));
+         }
+      } else {
+         blob_write_bytes(&b, &ds, sizeof(ds));
+      }
+   }
+
+   for (uint32_t i = 0; i < stage_count; i++) {
+      const VkPipelineShaderStageCreateInfo *si = stage_infos[i];
+      VK_FROM_HANDLE(vk_shader_module, module, si->module);
+      const uint32_t *spirv_data = NULL;
+      uint32_t spirv_size = 0;
+      if (module != NULL) {
+         spirv_data = (const uint32_t *)module->data;
+         spirv_size = (uint32_t)module->size;
+      } else {
+         const VkShaderModuleCreateInfo *minfo =
+            vk_find_struct_const(si->pNext, SHADER_MODULE_CREATE_INFO);
+         if (minfo == NULL) {
+            blob_finish(&b);
+            return false;
+         }
+         spirv_data = minfo->pCode;
+         spirv_size = (uint32_t)minfo->codeSize;
+      }
+      if (!spirv_data || spirv_size < 8 || (spirv_size & 3U) != 0 ||
+          spirv_data[0] != 0x07230203U) {
+         blob_finish(&b);
+         return false;
+      }
+
+      const char *entry_name = si->pName ? si->pName : "main";
+      uint32_t name_len = (uint32_t)strlen(entry_name) + 1;
+
+      const VkSpecializationInfo *spec = si->pSpecializationInfo;
+      uint32_t spec_entry_count = spec ? spec->mapEntryCount : 0;
+      uint32_t spec_data_size = (spec && spec_entry_count > 0) ? (uint32_t)spec->dataSize : 0;
+
+      const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *rss =
+         vk_find_struct_const(si->pNext,
+                              PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
+
+      struct nvk_sd_spirv_stage_wire sw;
+      memset(&sw, 0, sizeof(sw));
+      sw.stage = (uint32_t)stages[i];
+      sw.shader_flags = (uint32_t)shader_flags[i];
+      sw.internal_flags = (uint64_t)internal_flags[i];
+      sw.ubo_behavior = (uint32_t)robustness[i].uniform_buffers;
+      sw.ssbo_behavior = (uint32_t)robustness[i].storage_buffers;
+      sw.img_behavior = (uint32_t)robustness[i].images;
+      sw.req_subgroup_size = rss ? rss->requiredSubgroupSize : 0;
+      sw.null_ubo = robustness[i].null_uniform_buffer_descriptor ? 1 : 0;
+      sw.null_ssbo = robustness[i].null_storage_buffer_descriptor ? 1 : 0;
+      sw.allow_varying_sg = (si->flags & VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) ? 1 : 0;
+      sw.require_full_sg = (si->flags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) ? 1 : 0;
+      sw.name_len = name_len;
+      sw.spec_entry_count = spec_entry_count;
+      sw.spec_data_size = spec_data_size;
+      sw.spirv_size = spirv_size;
+
+      blob_write_bytes(&b, &sw, sizeof(sw));
+      blob_write_bytes(&b, entry_name, name_len);
+      for (uint32_t e = 0; e < spec_entry_count; e++) {
+         struct nvk_sd_spec_entry_wire se = {
+            .constant_id = spec->pMapEntries[e].constantID,
+            .offset = spec->pMapEntries[e].offset,
+            .size = (uint32_t)spec->pMapEntries[e].size,
+         };
+         blob_write_bytes(&b, &se, sizeof(se));
+      }
+      if (spec_data_size > 0)
+         blob_write_bytes(&b, spec->pData, spec_data_size);
+      blob_write_bytes(&b, spirv_data, spirv_size);
+   }
+
+   if (b.out_of_memory || b.size > NVK_SD_MAX_PAYLOAD) {
+      blob_finish(&b);
+      atomic_fetch_add_explicit(&g_stat_fallback, 1, memory_order_relaxed);
+      return false;
+   }
+
+   struct nvk_sd_hdr hdr = {
+      .magic = NVK_SD_MAGIC,
+      .op = NVK_SD_OP_COMPILE_SPIRV_PIPELINE,
+      .payload_len = (uint32_t)b.size,
+      .status = 0,
+   };
+   struct nvk_sd_hdr resp_hdr;
+   uint8_t *rbuf = NULL;
+   bool ok = false;
+
+   struct iovec iov[2] = {
+      { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+      { .iov_base = b.data, .iov_len = b.size },
+   };
+   if (nvk_sd_writev_all(fd, iov, 2) == 0 &&
+       nvk_sd_read_all(fd, &resp_hdr, sizeof(resp_hdr)) == 0 &&
+       resp_hdr.magic == NVK_SD_MAGIC &&
+       resp_hdr.op == NVK_SD_OP_COMPILE_SPIRV_PIPELINE &&
+       resp_hdr.payload_len <= NVK_SD_MAX_PAYLOAD) {
+      if (resp_hdr.payload_len > 0) {
+         rbuf = malloc(resp_hdr.payload_len);
+         if (rbuf && nvk_sd_read_all(fd, rbuf, resp_hdr.payload_len) == 0 &&
+             resp_hdr.status == 0) {
+            size_t off = 0;
+            bool parse_ok = true;
+            for (uint32_t i = 0; i < stage_count; i++) {
+               if (sizeof(struct nvk_sd_pipe_stage_resp) > resp_hdr.payload_len - off) {
+                  parse_ok = false;
+                  break;
+               }
+               struct nvk_sd_pipe_stage_resp sr;
+               memcpy(&sr, rbuf + off, sizeof(sr));
+               off += sizeof(sr);
+               size_t need = (size_t)sr.code_size + (size_t)sr.constant_data_size + (size_t)sr.asm_len;
+               if (sr.code_size == 0 || need > resp_hdr.payload_len - off) {
+                  parse_ok = false;
+                  break;
+               }
+               void *code = malloc(sr.code_size);
+               void *cdata = sr.constant_data_size ? malloc(sr.constant_data_size) : NULL;
+               char *astr = sr.asm_len ? malloc(sr.asm_len) : NULL;
+               if (!code ||
+                   (sr.constant_data_size && !cdata) ||
+                   (sr.asm_len && !astr)) {
+                  free(code);
+                  free(cdata);
+                  free(astr);
+                  parse_ok = false;
+                  break;
+               }
+               memcpy(code, rbuf + off, sr.code_size);
+               off += sr.code_size;
+               if (sr.constant_data_size) {
+                  memcpy(cdata, rbuf + off, sr.constant_data_size);
+                  off += sr.constant_data_size;
+               }
+               if (sr.asm_len) {
+                  memcpy(astr, rbuf + off, sr.asm_len);
+                  astr[sr.asm_len - 1] = '\0';
+                  off += sr.asm_len;
+               }
+               out_stages[i].info = sr.info;
+               out_stages[i].cbuf_map = sr.cbuf_map;
+               out_stages[i].code = code;
+               out_stages[i].code_size = sr.code_size;
+               out_stages[i].const_data = cdata;
+               out_stages[i].const_size = sr.constant_data_size;
+               out_stages[i].asm_str = astr;
+            }
+            if (parse_ok && off == resp_hdr.payload_len) {
+               ok = true;
+            } else {
+               for (uint32_t i = 0; i < stage_count; i++) {
+                  free(out_stages[i].code);
+                  free(out_stages[i].const_data);
+                  free(out_stages[i].asm_str);
+               }
+               memset(out_stages, 0, stage_count * sizeof(*out_stages));
+            }
+         }
+      }
+   } else {
+      drop_conn();
+   }
+
+   free(rbuf);
+   blob_finish(&b);
+   if (ok) {
+      atomic_fetch_add_explicit(&g_stat_spirv_pipe, 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_stat_spirv_stages, stage_count, memory_order_relaxed);
       if (g_stats_enabled)
          atomic_fetch_add_explicit(&g_stat_total_us, (now_ns() - t0) / 1000ULL, memory_order_relaxed);
    } else {

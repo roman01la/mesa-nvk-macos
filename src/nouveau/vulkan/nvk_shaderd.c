@@ -10,9 +10,17 @@
 
 #include "nvk_cmd_buffer.h"
 #include "nvk_compiler_sha.h"
+#include "nvk_descriptor_set_layout.h"
+#include "nvk_physical_device.h"
+#include "nir_builder.h"
 #include "nir_serialize.h"
+#include "nir_xfb_info.h"
 #include "compiler/glsl_types.h"
+#include "compiler/spirv/nir_spirv.h"
+#include "compiler/spirv/spirv_info.h"
+#include "clb097.h"
 #include "util/blob.h"
+#include "vk_pipeline.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -332,6 +340,786 @@ handle_compile(int fd, const uint8_t *payload, uint32_t len)
    return rc;
 }
 
+/* Needed by nvk_nir_lower_descriptors.c (must match nvk_shader.c exactly). */
+nir_address_format
+nvk_ubo_addr_format(const struct nvk_physical_device *pdev,
+                    const struct vk_pipeline_robustness_state *rs)
+{
+   if (nvk_use_bindless_cbuf(&pdev->info)) {
+      return nir_address_format_vec2_index_32bit_offset;
+   } else if (rs->null_uniform_buffer_descriptor) {
+      return nir_address_format_64bit_bounded_global;
+   } else {
+      switch (rs->uniform_buffers) {
+      case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT:
+         return nir_address_format_64bit_global_32bit_offset;
+      case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT:
+      case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT:
+         return nir_address_format_64bit_bounded_global;
+      default:
+         UNREACHABLE("Invalid robust buffer access behavior");
+      }
+   }
+}
+
+nir_address_format
+nvk_ssbo_addr_format(const struct nvk_physical_device *pdev,
+                     const struct vk_pipeline_robustness_state *rs)
+{
+   if (rs->null_storage_buffer_descriptor) {
+      return nir_address_format_64bit_bounded_global;
+   } else {
+      switch (rs->storage_buffers) {
+      case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT:
+         return nir_address_format_64bit_global_32bit_offset;
+      case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT:
+      case VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT:
+         return nir_address_format_64bit_bounded_global;
+      default:
+         UNREACHABLE("Invalid robust buffer access behavior");
+      }
+   }
+}
+
+static void
+sd_shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+{
+   uint32_t comp_size = glsl_type_is_boolean(type) ? 4 : glsl_get_bit_size(type) / 8;
+   unsigned length = glsl_get_vector_elements(type);
+   *size = comp_size * length;
+   *align = comp_size;
+}
+
+static bool
+sd_is_not_xfb_output(nir_variable *var, void *data)
+{
+   (void)data;
+   if (var->data.mode != nir_var_shader_out)
+      return true;
+   if (!var->data.explicit_xfb_buffer)
+      return true;
+
+   bool is_array_block = var->interface_type != NULL &&
+      glsl_type_is_array(var->type) &&
+      glsl_without_array(var->type) == var->interface_type;
+
+   if (!is_array_block) {
+      return !var->data.explicit_offset;
+   } else {
+      unsigned aoa_size = glsl_get_aoa_size(var->type);
+      const struct glsl_type *itype = var->interface_type;
+      unsigned nfields = glsl_get_length(itype);
+      for (unsigned b = 0; b < aoa_size; b++) {
+         for (unsigned f = 0; f < nfields; f++) {
+            if (glsl_get_struct_field_offset(itype, f) >= 0)
+               return false;
+         }
+      }
+      return true;
+   }
+}
+
+static bool
+sd_lower_input_attachment_load_instr(nir_builder *b, nir_instr *instr, void *cb_data)
+{
+   (void)cb_data;
+   nir_deref_instr *deref;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+      if (intrin->intrinsic != nir_intrinsic_image_deref_load)
+         return false;
+      deref = nir_src_as_deref(intrin->src[0]);
+   } else if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      const int texture_src_idx =
+         nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      if (texture_src_idx < 0)
+         return false;
+      deref = nir_src_as_deref(tex->src[texture_src_idx].src);
+   } else {
+      return false;
+   }
+
+   enum glsl_sampler_dim image_dim = glsl_get_sampler_dim(deref->type);
+   if (image_dim != GLSL_SAMPLER_DIM_SUBPASS &&
+       image_dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+
+   nir_def *index;
+   nir_variable *var;
+   unsigned range = 1;
+   if (deref->deref_type == nir_deref_type_array) {
+      nir_deref_instr *parent = nir_deref_instr_parent(deref);
+      var = parent->var;
+      index = deref->arr.index.ssa;
+      range = glsl_array_size(parent->type);
+   } else {
+      var = deref->var;
+      index = nir_imm_int(b, 0);
+   }
+
+   bool is_stencil =
+      var->data.index == NIR_VARIABLE_NO_INDEX &&
+      glsl_base_type_is_integer(glsl_get_sampler_result_type(var->type));
+   bool is_depth =
+      var->data.index == NIR_VARIABLE_NO_INDEX &&
+      !glsl_base_type_is_integer(glsl_get_sampler_result_type(var->type));
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+      nir_def *new_def;
+      nir_def *offset = nir_trim_vector(b, intrin->src[1].ssa, 2);
+      nir_def *sample = intrin->src[2].ssa;
+      if (is_stencil) {
+         new_def = nir_image_deref_stencil_input_attachment_load(
+            b, intrin->def.num_components, intrin->def.bit_size,
+            intrin->src[0].ssa, offset, sample,
+            .image_dim = nir_intrinsic_image_dim(intrin),
+            .image_array = nir_intrinsic_image_array(intrin),
+            .access = nir_intrinsic_access(intrin),
+            .dest_type = nir_intrinsic_dest_type(intrin));
+      } else if (is_depth) {
+         new_def = nir_image_deref_depth_input_attachment_load(
+            b, intrin->def.num_components, intrin->def.bit_size,
+            intrin->src[0].ssa, offset, sample,
+            .image_dim = nir_intrinsic_image_dim(intrin),
+            .image_array = nir_intrinsic_image_array(intrin),
+            .access = nir_intrinsic_access(intrin),
+            .dest_type = nir_intrinsic_dest_type(intrin));
+      } else {
+         new_def = nir_image_deref_input_attachment_load(
+            b, intrin->def.num_components, intrin->def.bit_size,
+            intrin->src[0].ssa, offset, sample, index,
+            .image_dim = nir_intrinsic_image_dim(intrin),
+            .image_array = nir_intrinsic_image_array(intrin),
+            .access = nir_intrinsic_access(intrin),
+            .dest_type = nir_intrinsic_dest_type(intrin),
+            .base = var->data.index,
+            .range = range);
+      }
+      nir_def_rewrite_uses(&intrin->def, new_def);
+      nir_instr_remove(instr);
+   } else {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      tex->input_attachment_depth = is_depth;
+      tex->input_attachment_stencil = is_stencil;
+      tex->input_attachment_index = !is_depth && !is_stencil;
+      if (tex->input_attachment_index) {
+         tex->texture_index = var->index;
+         if (deref->deref_type == nir_deref_type_array) {
+            tex->texture_array_size = range;
+            nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, index);
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+sd_lower_input_attachment_loads(nir_shader *shader)
+{
+   return nir_shader_instructions_pass(shader, sd_lower_input_attachment_load_instr,
+                                       nir_metadata_control_flow, NULL);
+}
+
+static bool
+sd_lower_load_intrinsic(nir_builder *b, nir_intrinsic_instr *load, void *data)
+{
+   const struct nvk_physical_device *pdev = data;
+
+   switch (load->intrinsic) {
+   case nir_intrinsic_load_ubo: {
+      b->cursor = nir_before_instr(&load->instr);
+      nir_def *index = load->src[0].ssa;
+      nir_def *offset = load->src[1].ssa;
+      const enum gl_access_qualifier access = nir_intrinsic_access(load);
+      const uint32_t align_mul = nir_intrinsic_align_mul(load);
+      const uint32_t align_offset = nir_intrinsic_align_offset(load);
+
+      nir_def *val;
+      if (load->src[0].ssa->num_components == 1) {
+         val = nir_ldc_nv(b, load->num_components, load->def.bit_size,
+                          index, offset, .access = access,
+                          .align_mul = align_mul,
+                          .align_offset = align_offset);
+      } else if (load->src[0].ssa->num_components == 2) {
+         nir_def *handle = nir_pack_64_2x32(b, load->src[0].ssa);
+         val = nir_ldcx_nv(b, load->num_components, load->def.bit_size,
+                           handle, offset, .access = access,
+                           .align_mul = align_mul,
+                           .align_offset = align_offset);
+      } else {
+         UNREACHABLE("Invalid UBO index");
+      }
+      nir_def_rewrite_uses(&load->def, val);
+      return true;
+   }
+
+   case nir_intrinsic_load_global_constant_bounded:
+      if (pdev->info.sm >= 73)
+         return false;
+      FALLTHROUGH;
+   case nir_intrinsic_load_global_constant_offset: {
+      b->cursor = nir_before_instr(&load->instr);
+      nir_def *base_addr = load->src[0].ssa;
+      nir_def *offset = load->src[1].ssa;
+      nir_def *zero = NULL;
+      if (load->intrinsic == nir_intrinsic_load_global_constant_bounded) {
+         nir_def *bound = load->src[2].ssa;
+         unsigned bit_size = load->def.bit_size;
+         unsigned byte_size = bit_size / 8;
+         zero = nir_imm_zero(b, load->num_components, bit_size);
+         unsigned load_size = byte_size * load->num_components;
+         nir_def *sat_offset =
+            nir_umin(b, offset, nir_imm_int(b, UINT32_MAX - (load_size - 1)));
+         nir_def *in_bounds =
+            nir_ult(b, nir_iadd_imm(b, sat_offset, load_size - 1), bound);
+         nir_push_if(b, in_bounds);
+      }
+      nir_def *val = nir_load_global_constant(
+         b, load->def.num_components, load->def.bit_size,
+         nir_iadd(b, base_addr, nir_u2u64(b, offset)),
+         .align_mul = nir_intrinsic_align_mul(load),
+         .align_offset = nir_intrinsic_align_offset(load));
+      if (load->intrinsic == nir_intrinsic_load_global_constant_bounded) {
+         nir_pop_if(b, NULL);
+         val = nir_if_phi(b, val, zero);
+      }
+      nir_def_rewrite_uses(&load->def, val);
+      return true;
+   }
+
+   default:
+      return false;
+   }
+}
+
+static void
+sd_lower_nir(const struct nvk_physical_device *pdev, nir_shader *nir,
+             VkShaderCreateFlagsEXT shader_flags,
+             VkShaderCreateFlagsMESA internal_flags,
+             const struct vk_pipeline_robustness_state *rs,
+             uint32_t set_layout_count,
+             struct vk_descriptor_set_layout * const *set_layouts,
+             struct nvk_cbuf_map *cbuf_map_out)
+{
+   if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      NIR_PASS(_, nir, nir_lower_patch_vertices,
+               nir->info.tess.tcs_vertices_out, NULL);
+   }
+
+   nir_lower_compute_system_values_options csv_options = {
+      .has_base_workgroup_id = mesa_shader_stage_is_compute(nir->info.stage),
+      .lower_local_invocation_index = mesa_shader_stage_is_compute(nir->info.stage),
+      .lower_workgroup_id_to_index = mesa_shader_stage_is_mesh(nir->info.stage),
+      .lower_cs_local_id_to_index = mesa_shader_stage_is_mesh(nir->info.stage),
+   };
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
+
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+            nir_address_format_32bit_offset);
+
+   struct nvk_cbuf_map *cbuf_map = NULL;
+   if (!(pdev->debug_flags & NVK_DEBUG_NO_CBUF)) {
+      cbuf_map = cbuf_map_out;
+      NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
+   } else {
+      *cbuf_map_out = (struct nvk_cbuf_map) {
+         .cbuf_count = 1,
+         .cbufs = {
+            { .type = NVK_CBUF_TYPE_ROOT_DESC },
+         }
+      };
+   }
+
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+
+   nir_opt_access_options opt_access_options = {
+      .is_vulkan = true,
+   };
+   NIR_PASS(_, nir, nir_opt_access, &opt_access_options);
+
+   if (pdev->info.cls_eng3d < MAXWELL_A)
+      NIR_PASS(_, nir, nak_nir_lower_image_addrs, pdev->nak);
+
+   NIR_PASS(_, nir, nvk_nir_lower_descriptors, pdev, shader_flags, internal_flags, rs,
+            set_layout_count, set_layouts, cbuf_map);
+
+   NIR_PASS(_, nir, nir_opt_ray_queries);
+   NIR_PASS(_, nir, nir_opt_ray_query_ranges);
+   NIR_PASS(_, nir, nvk_nir_lower_ray_queries);
+
+   if (nvk_use_bindless_cbuf(&pdev->info)) {
+      if (nir_has_non_uniform_access(nir, nir_lower_non_uniform_ubo_access))
+         NIR_PASS(_, nir, nir_opt_non_uniform_access);
+   }
+
+   if (pdev->info.cls_eng3d < TURING_A) {
+      struct nir_lower_non_uniform_access_options opts = {
+         .types = nir_lower_non_uniform_texture_access |
+                  nir_lower_non_uniform_texture_query |
+                  nir_lower_non_uniform_image_access |
+                  nir_lower_non_uniform_image_query,
+         .callback = NULL,
+      };
+      if (nir_has_non_uniform_access(nir, opts.types)) {
+         NIR_PASS(_, nir, nir_opt_non_uniform_access);
+         NIR_PASS(_, nir, nir_lower_non_uniform_access, &opts);
+      }
+   }
+
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+            nir_address_format_64bit_global);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+            nvk_ssbo_addr_format(pdev, rs));
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+            nvk_ubo_addr_format(pdev, rs));
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+            sd_lower_load_intrinsic, nir_metadata_none, (void *)pdev);
+
+   if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
+      nir_variable_mode var_modes = nir_var_mem_shared;
+      if (mesa_shader_stage_is_mesh(nir->info.stage))
+         var_modes |= nir_var_mem_task_payload;
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, var_modes,
+               sd_shared_var_info);
+      NIR_PASS(_, nir, nir_lower_explicit_io, var_modes,
+               nir_address_format_32bit_offset);
+   }
+
+   nak_lower_nir_before_linking(nir, pdev->nak);
+   nir->info.io_lowered = true;
+}
+
+static void
+sd_lower_nir_late(nir_shader *nir, VkShaderCreateFlagsEXT shader_flags)
+{
+   if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
+      if (nir->info.stage == MESA_SHADER_TASK)
+         NIR_PASS(_, nir, nvk_nir_lower_task_shader);
+      else if (nir->info.stage == MESA_SHADER_MESH)
+         NIR_PASS(_, nir, nvk_nir_lower_mesh_shader, shader_flags);
+
+      if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
+         uint32_t alignment = mesa_shader_stage_is_mesh(nir->info.stage) ? 128 : 16;
+         uint32_t chunk_size = mesa_shader_stage_is_mesh(nir->info.stage) ? 4 : 16;
+         nir->info.shared_size = align(nir->info.shared_size, alignment);
+         NIR_PASS(_, nir, nir_zero_initialize_shared_memory,
+                  nir->info.shared_size, chunk_size);
+         nir_lower_compute_system_values_options csv_options = {
+            .lower_local_invocation_index = mesa_shader_stage_is_compute(nir->info.stage),
+         };
+         NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
+      }
+   }
+}
+
+static int
+handle_compile_spirv_pipeline(int fd, const uint8_t *payload, uint32_t len)
+{
+   if (len < sizeof(struct nvk_sd_spirv_pipe_req))
+      return send_reply(fd, NVK_SD_OP_COMPILE_SPIRV_PIPELINE, -EINVAL, NULL, 0);
+
+   struct nvk_sd_spirv_pipe_req req;
+   memcpy(&req, payload, sizeof(req));
+   if (req.stage_count == 0 || req.stage_count > NVK_SD_MAX_STAGES ||
+       req.set_layout_count > NVK_MAX_SETS ||
+       req.caps_len != sizeof(struct spirv_capabilities))
+      return send_reply(fd, NVK_SD_OP_COMPILE_SPIRV_PIPELINE, -EINVAL, NULL, 0);
+
+   size_t off = sizeof(req);
+   if (req.caps_len > len - off)
+      return send_reply(fd, NVK_SD_OP_COMPILE_SPIRV_PIPELINE, -EINVAL, NULL, 0);
+
+   struct spirv_capabilities spirv_caps;
+   memcpy(&spirv_caps, payload + off, sizeof(spirv_caps));
+   off += req.caps_len;
+
+   const struct nak_compiler *nak = get_nak_compiler(&req.dev_info);
+   if (!nak)
+      return send_reply(fd, NVK_SD_OP_COMPILE_SPIRV_PIPELINE, -ENODEV, NULL, 0);
+
+   struct nvk_physical_device fake_pdev;
+   memset(&fake_pdev, 0, sizeof(fake_pdev));
+   fake_pdev.info = req.dev_info;
+   fake_pdev.debug_flags = req.debug_flags;
+   (void)req.gb205_ttu;
+   fake_pdev.nak = (struct nak_compiler *)nak;
+
+   struct nvk_descriptor_set_layout *desc_layouts[NVK_MAX_SETS] = {0};
+   struct vk_descriptor_set_layout *vk_layouts[NVK_MAX_SETS] = {0};
+   int rc = 0;
+
+   for (uint32_t s = 0; s < req.set_layout_count; s++) {
+      if (sizeof(struct nvk_sd_desc_set_wire) > len - off) {
+         rc = -EINVAL;
+         goto out_cleanup_layouts;
+      }
+      struct nvk_sd_desc_set_wire ds;
+      memcpy(&ds, payload + off, sizeof(ds));
+      off += sizeof(ds);
+      if (!ds.present)
+         continue;
+      if (ds.binding_count > 65536 ||
+          (size_t)ds.binding_count * sizeof(struct nvk_sd_desc_binding_wire) > len - off) {
+         rc = -EINVAL;
+         goto out_cleanup_layouts;
+      }
+      size_t sz = sizeof(struct nvk_descriptor_set_layout) +
+                  (size_t)ds.binding_count * sizeof(struct nvk_descriptor_set_binding_layout);
+      struct nvk_descriptor_set_layout *dl = calloc(1, sz);
+      if (!dl) {
+         rc = -ENOMEM;
+         goto out_cleanup_layouts;
+      }
+      dl->vk.dynamic_descriptor_count = ds.dynamic_descriptor_count;
+      dl->flags = (VkDescriptorSetLayoutCreateFlagBits)ds.flags;
+      dl->non_variable_descriptor_buffer_size = ds.non_variable_descriptor_buffer_size;
+      dl->max_buffer_size = ds.max_buffer_size;
+      dl->binding_count = ds.binding_count;
+      dl->embedded_samplers_addr = ds.embedded_samplers_addr;
+      dl->dynamic_ubos[0] = ds.dynamic_ubos[0];
+      dl->dynamic_ubos[1] = ds.dynamic_ubos[1];
+      for (uint32_t b = 0; b < ds.binding_count; b++) {
+         struct nvk_sd_desc_binding_wire bw;
+         memcpy(&bw, payload + off, sizeof(bw));
+         off += sizeof(bw);
+         dl->binding[b].type = (VkDescriptorType)bw.type;
+         dl->binding[b].flags = (VkDescriptorBindingFlags)bw.flags;
+         dl->binding[b].array_size = bw.array_size;
+         dl->binding[b].offset = bw.offset;
+         dl->binding[b].stride = bw.stride;
+         dl->binding[b].dynamic_buffer_index = bw.dynamic_buffer_index;
+         dl->binding[b].immutable_samplers = NULL;
+      }
+      desc_layouts[s] = dl;
+      vk_layouts[s] = &dl->vk;
+   }
+
+   struct nvk_sd_spirv_stage_wire st_wire[NVK_SD_MAX_STAGES];
+   struct vk_pipeline_robustness_state st_rs[NVK_SD_MAX_STAGES];
+   nir_shader *nirs[NVK_SD_MAX_STAGES] = {0};
+   struct nvk_cbuf_map cbuf_maps[NVK_SD_MAX_STAGES];
+   memset(cbuf_maps, 0, sizeof(cbuf_maps));
+
+   for (uint32_t i = 0; i < req.stage_count; i++) {
+      if (sizeof(struct nvk_sd_spirv_stage_wire) > len - off) {
+         rc = -EINVAL;
+         goto out_cleanup_nirs;
+      }
+      memcpy(&st_wire[i], payload + off, sizeof(st_wire[i]));
+      off += sizeof(st_wire[i]);
+
+      if (st_wire[i].name_len == 0 || st_wire[i].name_len > len - off) {
+         rc = -EINVAL;
+         goto out_cleanup_nirs;
+      }
+      const char *entry_name = (const char *)(payload + off);
+      if (entry_name[st_wire[i].name_len - 1] != '\0') {
+         rc = -EINVAL;
+         goto out_cleanup_nirs;
+      }
+      off += st_wire[i].name_len;
+
+      size_t spec_entries_bytes = (size_t)st_wire[i].spec_entry_count * sizeof(struct nvk_sd_spec_entry_wire);
+      if (st_wire[i].spec_entry_count > 65536 || spec_entries_bytes > len - off) {
+         rc = -EINVAL;
+         goto out_cleanup_nirs;
+      }
+      const uint8_t *spec_entries_ptr = payload + off;
+      off += spec_entries_bytes;
+
+      if (st_wire[i].spec_data_size > len - off) {
+         rc = -EINVAL;
+         goto out_cleanup_nirs;
+      }
+      const uint8_t *spec_data_ptr = payload + off;
+      off += st_wire[i].spec_data_size;
+
+      if (st_wire[i].spirv_size < 8 || (st_wire[i].spirv_size & 3U) != 0 ||
+          st_wire[i].spirv_size > len - off) {
+         rc = -EINVAL;
+         goto out_cleanup_nirs;
+      }
+      const uint32_t *spirv_words = (const uint32_t *)(payload + off);
+      uint32_t spirv_word_count = st_wire[i].spirv_size / 4;
+      off += st_wire[i].spirv_size;
+
+      memset(&st_rs[i], 0, sizeof(st_rs[i]));
+      st_rs[i].uniform_buffers = (VkPipelineRobustnessBufferBehaviorEXT)st_wire[i].ubo_behavior;
+      st_rs[i].storage_buffers = (VkPipelineRobustnessBufferBehaviorEXT)st_wire[i].ssbo_behavior;
+      st_rs[i].images = (VkPipelineRobustnessImageBehaviorEXT)st_wire[i].img_behavior;
+      st_rs[i].null_uniform_buffer_descriptor = st_wire[i].null_ubo != 0;
+      st_rs[i].null_storage_buffer_descriptor = st_wire[i].null_ssbo != 0;
+
+      struct spirv_to_nir_options spirv_opts = {
+         .ssbo_addr_format = nvk_ssbo_addr_format(&fake_pdev, &st_rs[i]),
+         .phys_ssbo_addr_format = nir_address_format_64bit_global,
+         .ubo_addr_format = nvk_ubo_addr_format(&fake_pdev, &st_rs[i]),
+         .shared_addr_format = nir_address_format_32bit_offset,
+         .min_ssbo_alignment = req.min_ssbo_alignment,
+         .min_ubo_alignment = req.min_ubo_alignment,
+         .capabilities = &spirv_caps,
+         .sampler_descriptor_size = req.sampler_desc_size,
+         .sampler_descriptor_alignment = req.sampler_desc_align,
+         .image_descriptor_size = req.image_desc_size,
+         .image_descriptor_alignment = req.image_desc_align,
+         .buffer_descriptor_size = req.buffer_desc_size,
+         .buffer_descriptor_alignment = req.buffer_desc_align,
+      };
+
+      struct nir_spirv_specialization *spec = NULL;
+      if (st_wire[i].spec_entry_count > 0) {
+         spec = vtn_alloc_specialization(st_wire[i].spec_entry_count);
+         if (!spec) {
+            rc = -ENOMEM;
+            goto out_cleanup_nirs;
+         }
+         for (uint32_t e = 0; e < st_wire[i].spec_entry_count; e++) {
+            struct nvk_sd_spec_entry_wire se;
+            memcpy(&se, spec_entries_ptr + e * sizeof(se), sizeof(se));
+            if (se.offset > st_wire[i].spec_data_size ||
+                se.size > st_wire[i].spec_data_size - se.offset ||
+                !vtn_add_specialization_entry(spec, e, se.constant_id,
+                                              se.size, spec_data_ptr + se.offset, false)) {
+               vtn_free_specialization(spec);
+               rc = -EINVAL;
+               goto out_cleanup_nirs;
+            }
+         }
+      }
+
+      /* Copy SPIR-V to 4-byte aligned buffer if payload offset wasn't aligned */
+      uint32_t *aligned_spv = NULL;
+      const uint32_t *spv_use = spirv_words;
+      if (((uintptr_t)spirv_words & 3U) != 0) {
+         aligned_spv = malloc(st_wire[i].spirv_size);
+         if (!aligned_spv) {
+            vtn_free_specialization(spec);
+            rc = -ENOMEM;
+            goto out_cleanup_nirs;
+         }
+         memcpy(aligned_spv, spirv_words, st_wire[i].spirv_size);
+         spv_use = aligned_spv;
+      }
+
+      uint32_t spirv_ver = spv_use[1];
+      nir_shader *nir = spirv_to_nir(spv_use, spirv_word_count, spec,
+                                     (mesa_shader_stage)st_wire[i].stage,
+                                     entry_name, &spirv_opts, nak_nir_options(nak));
+      vtn_free_specialization(spec);
+      free(aligned_spv);
+      if (!nir) {
+         rc = -EPROTO;
+         goto out_cleanup_nirs;
+      }
+
+      /* Post-spirv_to_nir passes matching vk_spirv_to_nir() exactly */
+      nir->info.internal = (st_wire[i].internal_flags & VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA) != 0;
+      NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+      NIR_PASS(_, nir, nir_lower_returns);
+      NIR_PASS(_, nir, nir_inline_functions);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_deref);
+      nir_remove_non_cmat_call_entrypoints(nir);
+
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, sd_lower_input_attachment_loads);
+
+      NIR_PASS(_, nir, nir_lower_variable_initializers, ~0);
+      NIR_PASS(_, nir, nir_split_per_member_structs);
+
+      nir_remove_dead_variables_options dead_vars_opts = {
+         .can_remove_var = sd_is_not_xfb_output,
+      };
+      NIR_PASS(_, nir, nir_remove_dead_variables,
+               nir_var_shader_in | nir_var_shader_out | nir_var_system_value |
+               nir_var_shader_call_data_in | nir_var_ray_hit_attrib,
+               &dead_vars_opts);
+
+      nir_gather_clip_cull_distance_sizes_from_vars(nir);
+      NIR_PASS(_, nir, nir_merge_clip_cull_distance_vars);
+
+      if (nir->info.stage == MESA_SHADER_VERTEX ||
+          nir->info.stage == MESA_SHADER_TESS_EVAL ||
+          nir->info.stage == MESA_SHADER_GEOMETRY)
+         nir_shader_gather_xfb_info(nir);
+
+      NIR_PASS(_, nir, nir_propagate_invariant, false);
+
+      /* Subgroup size matching vk_set_subgroup_size() */
+      if (st_wire[i].req_subgroup_size) {
+         nir->info.api_subgroup_size = st_wire[i].req_subgroup_size;
+         nir->info.max_subgroup_size = st_wire[i].req_subgroup_size;
+         nir->info.min_subgroup_size = st_wire[i].req_subgroup_size;
+      } else if (st_wire[i].allow_varying_sg || spirv_ver >= 0x10600) {
+         /* Varying subgroup size */
+      } else if (req.subgroup_size) {
+         nir->info.api_subgroup_size = req.subgroup_size;
+         nir->info.max_subgroup_size = req.subgroup_size;
+         if (st_wire[i].require_full_sg)
+            nir->info.min_subgroup_size = req.subgroup_size;
+      }
+      if (req.max_subgroup_size) {
+         nir->info.max_subgroup_size = MIN2(nir->info.max_subgroup_size, req.max_subgroup_size);
+         nir->info.min_subgroup_size = MAX2(nir->info.min_subgroup_size, req.min_subgroup_size);
+      }
+
+      /* nvk_preprocess_nir() */
+      struct nir_lower_sysvals_to_varyings_options sysvals_opts = {
+         .primitive_id = nir->info.stage == MESA_SHADER_FRAGMENT,
+      };
+      nir_lower_sysvals_to_varyings(nir, &sysvals_opts);
+      nak_preprocess_nir(nir, nak);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+         nir_input_attachment_options ia_opts = {
+            .use_ia_coord_intrin = true,
+         };
+         NIR_PASS(_, nir, nir_lower_input_attachments, &ia_opts);
+      }
+
+      nirs[i] = nir;
+   }
+
+   if (off != len) {
+      rc = -EINVAL;
+      goto out_cleanup_nirs;
+   }
+
+   /* Merge tessellation info if both TCS and TES are present */
+   nir_shader *tcs_nir = NULL, *tes_nir = NULL;
+   for (uint32_t i = 0; i < req.stage_count; i++) {
+      if (nirs[i]->info.stage == MESA_SHADER_TESS_CTRL)
+         tcs_nir = nirs[i];
+      else if (nirs[i]->info.stage == MESA_SHADER_TESS_EVAL)
+         tes_nir = nirs[i];
+   }
+   if (tcs_nir && tes_nir) {
+      uint8_t tcs_verts = tcs_nir->info.tess.tcs_vertices_out | tes_nir->info.tess.tcs_vertices_out;
+      uint16_t prim_mode = tcs_nir->info.tess._primitive_mode | tes_nir->info.tess._primitive_mode;
+      uint8_t spacing = tcs_nir->info.tess.spacing | tes_nir->info.tess.spacing;
+      bool ccw = tcs_nir->info.tess.ccw | tes_nir->info.tess.ccw;
+      bool point_mode = tcs_nir->info.tess.point_mode | tes_nir->info.tess.point_mode;
+      tcs_nir->info.tess.tcs_vertices_out = tes_nir->info.tess.tcs_vertices_out = tcs_verts;
+      tcs_nir->info.tess._primitive_mode = tes_nir->info.tess._primitive_mode = prim_mode;
+      tcs_nir->info.tess.spacing = tes_nir->info.tess.spacing = spacing;
+      tcs_nir->info.tess.ccw = tes_nir->info.tess.ccw = ccw;
+      tcs_nir->info.tess.point_mode = tes_nir->info.tess.point_mode = point_mode;
+   }
+
+   /* Lower NIR (matching nvk_compile_shaders()) */
+   nir_shader *mesh_shader = NULL;
+   for (uint32_t i = 0; i < req.stage_count; i++) {
+      nir_shader *nir = nirs[i];
+      if (nir->info.stage == MESA_SHADER_MESH)
+         mesh_shader = nir;
+      if (nir->info.stage == MESA_SHADER_FRAGMENT && mesh_shader) {
+         nir_foreach_shader_in_variable(var, nir) {
+            if (var->data.location == VARYING_SLOT_PRIMITIVE_ID ||
+                var->data.location == VARYING_SLOT_VIEWPORT ||
+                var->data.location == VARYING_SLOT_LAYER)
+               var->data.per_primitive = true;
+         }
+      }
+      sd_lower_nir(&fake_pdev, nir,
+                   (VkShaderCreateFlagsEXT)st_wire[i].shader_flags,
+                   (VkShaderCreateFlagsMESA)st_wire[i].internal_flags,
+                   &st_rs[i], req.set_layout_count, vk_layouts, &cbuf_maps[i]);
+      if (nir->xfb_info) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         nir_io_add_intrinsic_xfb_info(nir);
+      }
+   }
+
+   nir_opt_varyings_bulk(nirs, req.stage_count, true, UINT32_MAX, UINT32_MAX,
+                         nir_opts, NULL, NULL);
+
+   struct nak_shader_bin *bins[NVK_SD_MAX_STAGES] = {0};
+   struct nvk_sd_pipe_stage_resp resps[NVK_SD_MAX_STAGES];
+   size_t total_payload = 0;
+
+   for (uint32_t i = 0; i < req.stage_count; i++) {
+      sd_lower_nir_late(nirs[i], (VkShaderCreateFlagsEXT)st_wire[i].shader_flags);
+
+      bool dump_asm = (st_wire[i].internal_flags &
+                       VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA) != 0;
+      bool has_task_shader = (st_wire[i].shader_flags &
+                              VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) == 0;
+      nir_variable_mode robust2_modes = 0;
+      if (st_rs[i].uniform_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
+         robust2_modes |= nir_var_mem_ubo;
+      if (st_rs[i].storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
+         robust2_modes |= nir_var_mem_ssbo;
+      const struct nak_fs_key *fs_key =
+         (nirs[i]->info.stage == MESA_SHADER_FRAGMENT && req.has_fs_key) ? &req.fs_key : NULL;
+
+      bins[i] = nak_compile_shader(nirs[i], dump_asm, nak,
+                                   robust2_modes, fs_key, has_task_shader);
+      if (!bins[i]) {
+         rc = -EIO;
+         goto out_cleanup_bins;
+      }
+
+      uint32_t asm_len = (dump_asm && bins[i]->asm_str && bins[i]->asm_str[0])
+                         ? (uint32_t)(strlen(bins[i]->asm_str) + 1) : 0;
+      memset(&resps[i], 0, sizeof(resps[i]));
+      resps[i].info = bins[i]->info;
+      resps[i].cbuf_map = cbuf_maps[i];
+      resps[i].code_size = bins[i]->code_size;
+      resps[i].constant_data_size = nirs[i]->constant_data_size;
+      resps[i].asm_len = asm_len;
+      total_payload += sizeof(resps[i]) + resps[i].code_size +
+                       resps[i].constant_data_size + asm_len;
+   }
+
+   if (total_payload > NVK_SD_MAX_PAYLOAD) {
+      rc = -ENOMEM;
+      goto out_cleanup_bins;
+   }
+
+   struct nvk_sd_hdr hdr = {
+      .magic = NVK_SD_MAGIC,
+      .op = NVK_SD_OP_COMPILE_SPIRV_PIPELINE,
+      .payload_len = (uint32_t)total_payload,
+      .status = 0,
+   };
+   struct iovec iov[1 + NVK_SD_MAX_STAGES * 4];
+   int iovcnt = 0;
+   iov[iovcnt++] = (struct iovec){ .iov_base = &hdr, .iov_len = sizeof(hdr) };
+   for (uint32_t i = 0; i < req.stage_count; i++) {
+      iov[iovcnt++] = (struct iovec){ .iov_base = &resps[i], .iov_len = sizeof(resps[i]) };
+      if (resps[i].code_size > 0)
+         iov[iovcnt++] = (struct iovec){ .iov_base = (void *)bins[i]->code, .iov_len = resps[i].code_size };
+      if (resps[i].constant_data_size > 0)
+         iov[iovcnt++] = (struct iovec){ .iov_base = (void *)nirs[i]->constant_data, .iov_len = resps[i].constant_data_size };
+      if (resps[i].asm_len > 0)
+         iov[iovcnt++] = (struct iovec){ .iov_base = (void *)bins[i]->asm_str, .iov_len = resps[i].asm_len };
+   }
+   int wrc = nvk_sd_writev_all(fd, iov, iovcnt);
+
+out_cleanup_bins:
+   for (uint32_t i = 0; i < req.stage_count; i++) {
+      if (bins[i])
+         nak_shader_bin_destroy(bins[i]);
+   }
+out_cleanup_nirs:
+   for (uint32_t i = 0; i < req.stage_count; i++) {
+      if (nirs[i])
+         ralloc_free(nirs[i]);
+   }
+out_cleanup_layouts:
+   for (uint32_t s = 0; s < req.set_layout_count; s++)
+      free(desc_layouts[s]);
+
+   if (rc != 0)
+      return send_reply(fd, NVK_SD_OP_COMPILE_SPIRV_PIPELINE, rc, NULL, 0);
+   return wrc;
+}
+
 static void *
 client_thread(void *arg)
 {
@@ -375,6 +1163,9 @@ client_thread(void *arg)
          break;
       case NVK_SD_OP_COMPILE:
          rc = handle_compile(fd, buf, hdr.payload_len);
+         break;
+      case NVK_SD_OP_COMPILE_SPIRV_PIPELINE:
+         rc = handle_compile_spirv_pipeline(fd, buf, hdr.payload_len);
          break;
       default:
          rc = send_reply(fd, hdr.op, -ENOSYS, NULL, 0);
