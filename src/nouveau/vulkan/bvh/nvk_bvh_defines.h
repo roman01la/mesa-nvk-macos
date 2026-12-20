@@ -10,7 +10,8 @@
 
 #include "vk_bvh_defines.h"
 
-#define NVK_GEOMETRY_OPAQUE (1u << 31)
+#define NVK_GEOMETRY_OPAQUE          (1u << 31)
+#define NVK_GEOMETRY_OMM_TRANSPARENT (1u << 27)
 
 #define NVK_INSTANCE_FORCE_OPAQUE                 (1u << 31)
 #define NVK_INSTANCE_NO_FORCE_NOT_OPAQUE          (1u << 30)

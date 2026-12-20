@@ -7,6 +7,7 @@
 #include "vk_log.h"
 
 #include <inttypes.h>
+#include <stdio.h>
 
 static VkResult MUST_CHECK
 alloc_heap_addr(struct nvkmd_nvgpu_dev *dev,
@@ -36,12 +37,16 @@ alloc_heap_addr(struct nvkmd_nvgpu_dev *dev,
       }
    } else if (flags & NVKMD_VA_REPLAY) {
       *addr_out = util_vma_heap_alloc(&dev->replay_heap, size_B, align_B);
-      if (*addr_out == 0)
+      if (*addr_out == 0) {
+         fprintf(stderr, "[nvk-va] replay_heap OOM (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
          result = vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
    } else {
       *addr_out = util_vma_heap_alloc(&dev->heap, size_B, align_B);
-      if (*addr_out == 0)
+      if (*addr_out == 0) {
+         fprintf(stderr, "[nvk-va] main heap OOM (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
          result = vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
    }
 
    simple_mtx_unlock(&dev->heap_mutex);
@@ -141,6 +146,8 @@ nvkmd_nvgpu_va_bind_mem(struct nvkmd_va *_va,
                         mem->is_gart,
                         va->base.pte_kind,
                         true /* invalidate_tlb */) != 0) {
+      fprintf(stderr, "[nvk-va] va_bind failed (va=0x%" PRIx64 " phys=0x%" PRIx64 " range=%" PRIu64 " gart=%d)\n",
+              va->base.addr + va_offset_B, mem->phys_or_iova + mem_offset_B, range_B, (int)mem->is_gart);
       return vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 

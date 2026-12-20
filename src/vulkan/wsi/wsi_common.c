@@ -3773,12 +3773,12 @@ wsi_instance_supports_google_display_timing(const struct vk_instance *instance,
                                             const struct driOptionCache *dri_options)
 {
    /* Surfaces requested where extension is definitely supported in a compliant way? */
-   bool req_supported = instance->enabled_extensions.KHR_display;
+   bool req_supported = instance->enabled_extensions.KHR_display ||
+                        instance->enabled_extensions.EXT_metal_surface;
 
    /* Surfaces requested where extension is definitely not supported? */
    bool req_unsupported = instance->enabled_extensions.EXT_headless_surface ||
                            instance->enabled_extensions.KHR_win32_surface ||
-                           instance->enabled_extensions.EXT_metal_surface ||
                            instance->enabled_extensions.KHR_android_surface;
 
    /* Surfaces requested where extension is maybe supported, but we can't be certain at this point? */
@@ -3817,6 +3817,6 @@ wsi_SetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount,
    for (uint32_t i = 0; i < swapchainCount; i++) {
       VK_FROM_HANDLE(wsi_swapchain, swapchain, pSwapchains[i]);
       if (swapchain->set_hdr_metadata)
-         swapchain->set_hdr_metadata(swapchain, pMetadata);
+         swapchain->set_hdr_metadata(swapchain, &pMetadata[i]);
    }
 }

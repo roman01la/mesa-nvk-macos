@@ -516,6 +516,8 @@ nvkmd_nvgpu_create_ctx(struct nvkmd_dev *_dev,
    if (engines & NVKMD_ENGINE_M2MF)    mask |= NVGPU_VK_ENG_M2MF;
    if (engines & NVKMD_ENGINE_COMPUTE) mask |= NVGPU_VK_ENG_COMPUTE;
    if (engines & NVKMD_ENGINE_VDEC)    mask |= NVGPU_VK_ENG_VDEC;
+   if (engines & NVKMD_ENGINE_VENC)    mask |= NVGPU_VK_ENG_VENC;
+   if (engines & NVKMD_ENGINE_OFA)     mask |= NVGPU_VK_ENG_OFA;
 
    if (mask == 0)
       return vk_error(log_obj, VK_ERROR_INITIALIZATION_FAILED);

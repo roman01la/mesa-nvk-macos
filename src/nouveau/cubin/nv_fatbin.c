@@ -8,6 +8,53 @@
 
 #include "util/macros.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool
+nv_fatbin_lz4_decompress(const uint8_t *src, size_t src_len,
+                         uint8_t *dst, size_t dst_cap, size_t *out_len)
+{
+   size_t sp = 0, dp = 0;
+   while (sp < src_len) {
+      uint8_t tok = src[sp++];
+      size_t lit_len = (tok >> 4) & 0x0FU;
+      if (lit_len == 15) {
+         uint8_t b;
+         do {
+            if (sp >= src_len) return false;
+            b = src[sp++];
+            lit_len += b;
+         } while (b == 255);
+      }
+      if (sp + lit_len > src_len || dp + lit_len > dst_cap) return false;
+      memcpy(dst + dp, src + sp, lit_len);
+      sp += lit_len;
+      dp += lit_len;
+      if (sp >= src_len) break;
+      if (sp + 2 > src_len) return false;
+      uint16_t offset = (uint16_t)src[sp] | ((uint16_t)src[sp + 1] << 8);
+      sp += 2;
+      if (offset == 0 || offset > dp) return false;
+      size_t match_len = (tok & 0x0FU) + 4U;
+      if ((tok & 0x0FU) == 15) {
+         uint8_t b;
+         do {
+            if (sp >= src_len) return false;
+            b = src[sp++];
+            match_len += b;
+         } while (b == 255);
+      }
+      if (dp + match_len > dst_cap) return false;
+      for (size_t i = 0; i < match_len; i++)
+         dst[dp + i] = dst[dp + i - offset];
+      dp += match_len;
+   }
+   *out_len = dp;
+   return true;
+}
+
 bool
 nv_fatbin_init(struct nv_fatbin *fatbin, const void *data, size_t size)
 {
@@ -20,8 +67,18 @@ nv_fatbin_init(struct nv_fatbin *fatbin, const void *data, size_t size)
 
    fatbin->header = data;
    fatbin->data = ((const uint8_t *)data) + header->header_size;
-   fatbin->size = MIN2(header->size, size - sizeof(struct nv_fatbin_header_t));
+   fatbin->size = MIN2(header->size, size - header->header_size);
+   fatbin->decompressed_buf = NULL;
    return true;
+}
+
+void
+nv_fatbin_finish(struct nv_fatbin *fatbin)
+{
+   if (fatbin->decompressed_buf) {
+      free(fatbin->decompressed_buf);
+      fatbin->decompressed_buf = NULL;
+   }
 }
 
 bool
@@ -29,28 +86,68 @@ nv_fatbin_get_bytecode(struct nv_fatbin *fatbin, uint32_t sm, bool backwards_com
                        const void **out_data, size_t *out_size)
 {
    uint32_t sm_found = 0;
+   const uint8_t *best_ptr = NULL;
+   size_t best_comp_sz = 0;
+   size_t best_raw_sz = 0;
+   uint32_t best_flags = 0;
+   uint64_t best_uncomp_sz = 0;
+
    const uint8_t *ptr = fatbin->data;
    const uint8_t *end = fatbin->data + fatbin->size;
-   while (ptr < end) {
+   while (ptr + 32 <= end) {
       const struct nv_fatbin_object_header_t *object =
          (const struct nv_fatbin_object_header_t *)ptr;
-      ptr += object->header_size;
+      if (object->header_size < 32 || ptr + object->header_size + object->size > end)
+         break;
+      const uint8_t *payload = ptr + object->header_size;
 
       /* pick bytecode for our gpu */
       if (object->kind == NV_FATBIN_OBJECT_KIND_BYTECODE &&
           nv_is_sm_compatible(sm, object->sm, backwards_compat)) {
          if (object->sm > sm_found) {
             sm_found = object->sm;
-            *out_data = ptr;
-            *out_size = object->size;
+            best_ptr = payload;
+            best_raw_sz = object->size;
+            if (object->header_size >= sizeof(struct nv_fatbin_object_header_t)) {
+               best_comp_sz = object->compressed_size;
+               best_flags = object->flags;
+               best_uncomp_sz = object->uncompressed_size;
+            } else {
+               best_comp_sz = 0;
+               best_flags = 0;
+               best_uncomp_sz = 0;
+            }
          }
       }
-      ptr += object->size;
+      ptr = payload + object->size;
    }
 
-   if (sm_found == 0)
+   if (sm_found == 0 || !best_ptr) {
       fprintf(stderr, "Could not find bytecode for GPU in fatbin\n");
-   return sm_found != 0;
+      return false;
+   }
+
+   if ((best_flags & NV_FATBIN_FLAG_COMPRESS_LZ4) && best_uncomp_sz > 0) {
+      size_t src_len = best_comp_sz ? best_comp_sz : best_raw_sz;
+      uint8_t *buf = malloc((size_t)best_uncomp_sz);
+      if (!buf)
+         return false;
+      size_t out_len = 0;
+      if (!nv_fatbin_lz4_decompress(best_ptr, src_len, buf, (size_t)best_uncomp_sz, &out_len)) {
+         free(buf);
+         fprintf(stderr, "Failed to LZ4-decompress fatbin bytecode\n");
+         return false;
+      }
+      free(fatbin->decompressed_buf);
+      fatbin->decompressed_buf = buf;
+      *out_data = buf;
+      *out_size = out_len;
+      return true;
+   }
+
+   *out_data = best_ptr;
+   *out_size = best_raw_sz;
+   return true;
 }
 
 bool

@@ -72,7 +72,9 @@ static enum nak_matrix_type_layout
 determine_matrix_type(struct glsl_cmat_description desc)
 {
    bool is_int8 = desc.element_type == GLSL_TYPE_INT8 ||
-                  desc.element_type == GLSL_TYPE_UINT8;
+                  desc.element_type == GLSL_TYPE_UINT8 ||
+                  desc.element_type == GLSL_TYPE_FLOAT_E4M3FN ||
+                  desc.element_type == GLSL_TYPE_FLOAT_E5M2;
    bool is_int8_a = is_int8 && desc.use == GLSL_CMAT_USE_A;
    bool is_int8_b = is_int8 && desc.use == GLSL_CMAT_USE_B;
    ASSERTED bool is_int32 = desc.element_type == GLSL_TYPE_INT ||
@@ -869,6 +871,64 @@ lower_cmat_load(nir_builder *b, nir_intrinsic_instr *intr)
 }
 
 static bool
+lower_cmat_call_instr(nir_builder *b, nir_cmat_call_instr *call)
+{
+   b->cursor = nir_before_instr(&call->instr);
+   switch (call->op) {
+   case nir_cmat_call_op_per_element_op: {
+      /* per_element_op(dst_deref, row_off, col_off, src0, ...) */
+      const struct glsl_cmat_description desc = cmat_src_desc(call->params[0]);
+      const unsigned length = get_cmat_length(desc);
+      nir_def *src0 = load_cmat_src(b, call->params[3]);
+      nir_def *lane_id = nir_load_subgroup_invocation(b);
+      nir_def *row_off = call->params[1].ssa;
+      nir_def *col_off = call->params[2].ssa;
+      nir_def *out[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < length; i++) {
+         nir_def *c = NULL, *r = NULL;
+         compute_matrix_offsets(b, desc, GLSL_MATRIX_LAYOUT_ROW_MAJOR, lane_id, i, &c, &r);
+         nir_call_instr *nc = nir_call_instr_create(b->shader, call->callee);
+         nir_variable *ret_var = nir_local_variable_create(b->impl,
+            glsl_scalar_type(desc.element_type), "cmat_pe_ret");
+         nc->params[0] = nir_src_for_ssa(&nir_build_deref_var(b, ret_var)->def);
+         nc->params[1] = nir_src_for_ssa(nir_iadd(b, r, row_off));
+         nc->params[2] = nir_src_for_ssa(nir_iadd(b, c, col_off));
+         nc->params[3] = nir_src_for_ssa(nir_channel(b, src0, i));
+         for (unsigned p = 4; p < call->num_params && p < nc->num_params; p++)
+            nc->params[p] = call->params[p];
+         nir_builder_instr_insert(b, &nc->instr);
+         out[i] = nir_load_var(b, ret_var);
+      }
+      store_cmat_src(b, call->params[0], nir_vec(b, out, length));
+      nir_instr_remove(&call->instr);
+      return true;
+   }
+   case nir_cmat_call_op_reduce: {
+      /* reduce(dst_deref, src_deref) — subgroup reduction across matrix elements */
+      const struct glsl_cmat_description d_desc = cmat_src_desc(call->params[0]);
+      const unsigned length = get_cmat_length(d_desc);
+      nir_def *src = load_cmat_src(b, call->params[1]);
+      nir_def *acc = nir_channel(b, src, 0);
+      for (unsigned i = 1; i < length; i++) {
+         nir_call_instr *nc = nir_call_instr_create(b->shader, call->callee);
+         nir_variable *ret_var = nir_local_variable_create(b->impl,
+            glsl_scalar_type(d_desc.element_type), "cmat_red_ret");
+         nc->params[0] = nir_src_for_ssa(&nir_build_deref_var(b, ret_var)->def);
+         nc->params[1] = nir_src_for_ssa(acc);
+         nc->params[2] = nir_src_for_ssa(nir_channel(b, src, i));
+         nir_builder_instr_insert(b, &nc->instr);
+         acc = nir_load_var(b, ret_var);
+      }
+      store_cmat_src(b, call->params[0], nir_replicate(b, acc, length));
+      nir_instr_remove(&call->instr);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
 lower_cmat_instr(nir_builder *b,
                  nir_instr *instr,
                  struct hash_table *type_mapping,
@@ -887,6 +947,9 @@ lower_cmat_instr(nir_builder *b,
          return false;
       }
    }
+
+   if (instr->type == nir_instr_type_cmat_call)
+      return lower_cmat_call_instr(b, nir_instr_as_cmat_call(instr));
 
    if (instr->type != nir_instr_type_intrinsic)
       return false;
@@ -951,13 +1014,28 @@ lower_cmat_instr(nir_builder *b,
    case nir_intrinsic_cmat_muladd: {
       const struct glsl_cmat_description d_desc = cmat_src_desc(intr->src[0]);
 
-      const struct glsl_cmat_description a_desc = cmat_src_desc(intr->src[1]);
-      const struct glsl_cmat_description b_desc = cmat_src_desc(intr->src[2]);
+      struct glsl_cmat_description a_desc = cmat_src_desc(intr->src[1]);
+      struct glsl_cmat_description b_desc = cmat_src_desc(intr->src[2]);
       const struct glsl_cmat_description c_desc = cmat_src_desc(intr->src[3]);
 
       nir_def *cmat_a = load_cmat_src(b, intr->src[1]);
       nir_def *cmat_b = load_cmat_src(b, intr->src[2]);
       nir_def *cmat_c = load_cmat_src(b, intr->src[3]);
+
+      if (a_desc.element_type == GLSL_TYPE_FLOAT_E4M3FN ||
+          a_desc.element_type == GLSL_TYPE_FLOAT_E5M2) {
+         bool is_e5m2 = (a_desc.element_type == GLSL_TYPE_FLOAT_E5M2);
+         nir_def *f32 = is_e5m2 ? nir_e5m22f(b, cmat_a) : nir_e4m3fn2f(b, cmat_a);
+         cmat_a = nir_f2f16(b, f32);
+         a_desc.element_type = GLSL_TYPE_FLOAT16;
+      }
+      if (b_desc.element_type == GLSL_TYPE_FLOAT_E4M3FN ||
+          b_desc.element_type == GLSL_TYPE_FLOAT_E5M2) {
+         bool is_e5m2 = (b_desc.element_type == GLSL_TYPE_FLOAT_E5M2);
+         nir_def *f32 = is_e5m2 ? nir_e5m22f(b, cmat_b) : nir_e4m3fn2f(b, cmat_b);
+         cmat_b = nir_f2f16(b, f32);
+         b_desc.element_type = GLSL_TYPE_FLOAT16;
+      }
 
       nir_def *ret = lower_cmat_muladd(b, intr, cmat_a, cmat_b, cmat_c, a_desc,
                                        b_desc, c_desc, d_desc, nak->sm);
@@ -1036,6 +1114,25 @@ lower_cmat_instr(nir_builder *b,
    case nir_intrinsic_cmat_copy: {
       nir_build_copy_deref(b, intr->src[0].ssa, intr->src[1].ssa);
       nir_instr_remove(instr);
+      return true;
+   }
+
+   case nir_intrinsic_cmat_transpose: {
+      nir_def *mat = load_cmat_src(b, intr->src[1]);
+      store_cmat_src(b, intr->src[0], transpose_matrix(b, mat));
+      nir_instr_remove(instr);
+      return true;
+   }
+
+   case nir_intrinsic_cmat_get_coordinate: {
+      const struct glsl_cmat_description desc = cmat_src_desc(intr->src[0]);
+      nir_def *idx_def = intr->src[1].ssa;
+      nir_def *lane_id = nir_load_subgroup_invocation(b);
+      unsigned idx = nir_src_is_const(intr->src[1]) ? nir_src_as_uint(intr->src[1]) : 0;
+      (void)idx_def;
+      nir_def *col = NULL, *row = NULL;
+      compute_matrix_offsets(b, desc, GLSL_MATRIX_LAYOUT_ROW_MAJOR, lane_id, idx, &col, &row);
+      nir_def_replace(&intr->def, nir_vec2(b, row, col));
       return true;
    }
 

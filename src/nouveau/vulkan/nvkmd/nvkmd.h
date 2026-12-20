@@ -103,6 +103,8 @@ enum nvkmd_engines {
    NVKMD_ENGINE_COMPUTE = 1 << 4,
    NVKMD_ENGINE_BIND    = 1 << 5,
    NVKMD_ENGINE_VDEC    = 1 << 6,
+   NVKMD_ENGINE_VENC    = 1 << 7,
+   NVKMD_ENGINE_OFA     = 1 << 8,
 };
 
 enum nvkmd_bind_op {

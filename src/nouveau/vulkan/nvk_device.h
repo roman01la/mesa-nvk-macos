@@ -87,4 +87,7 @@ nvk_device_physical_mut(struct nvk_device *dev)
 VkResult nvk_device_init_meta(struct nvk_device *dev);
 void nvk_device_finish_meta(struct nvk_device *dev);
 
+VkResult nvk_device_init_low_latency(struct nvk_device *dev);
+void nvk_device_finish_low_latency(struct nvk_device *dev);
+
 #endif

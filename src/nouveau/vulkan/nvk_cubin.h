@@ -7,6 +7,7 @@
 #define NVK_CUBIN_H 1
 
 #include "nvk_private.h"
+#include "nouveau/cubin/nv_fatbin.h"
 
 struct nv_cubin_module;
 struct nv_cubin_function;
@@ -15,6 +16,8 @@ struct nvk_cubin_module {
    struct vk_object_base base;
 
    struct nv_cubin_module *info;
+   bool has_fatbin;
+   struct nv_fatbin fatbin;
 };
 
 struct nvk_cubin_function {
@@ -25,6 +28,9 @@ struct nvk_cubin_function {
 
    uint32_t upload_size;
    uint64_t upload_addr;
+
+   uint64_t const2_addr;
+   size_t const2_size;
 
    uint32_t max_warps_per_sm;
 };

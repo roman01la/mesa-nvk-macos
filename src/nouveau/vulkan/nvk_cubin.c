@@ -46,18 +46,19 @@ nvk_cubin_module_init(struct nvk_device *dev, struct nvk_cubin_module *module,
    bool backwards_compat =
       instance->experimental_flags & NVK_EXPERIMENTAL_DLSS_BACK_COMPAT;
 
-   struct nv_fatbin fatbin;
-   if (nv_fatbin_init(&fatbin, pCreateInfo->pData, pCreateInfo->dataSize)) {
+   module->has_fatbin = nv_fatbin_init(&module->fatbin, pCreateInfo->pData, pCreateInfo->dataSize);
+   if (module->has_fatbin) {
       /* Must be a fatbin. */
 #ifndef NDEBUG
       if (debug_get_bool_option("NVK_CUBIN_DUMP", false))
          nvk_cubin_dump("fatbin", pCreateInfo->pData, pCreateInfo->dataSize);
 #endif
 
-      if (!nv_fatbin_get_bytecode(&fatbin, pdev->info.sm,
-                                  backwards_compat, &data, &size))
+      if (!nv_fatbin_get_bytecode(&module->fatbin, pdev->info.sm,
+                                  backwards_compat, &data, &size)) {
          return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                          "Fatbin does not have compatible bytecode");
+      }
    } else {
       /* Must be a cubin. */
       data = pCreateInfo->pData;
@@ -73,6 +74,8 @@ nvk_cubin_module_init(struct nvk_device *dev, struct nvk_cubin_module *module,
       vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(struct nv_cubin_module), 8,
                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
 
+   /* Keep module->fatbin alive until nvk_cubin_module_destroy() so any
+    * LZ4-decompressed buffer backing module->info stays valid. */
    if (!nv_cubin_module_init(module->info, data, size))
       return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -92,6 +95,10 @@ nvk_cubin_module_destroy(struct nvk_device *dev,
    if (module->info) {
       nv_cubin_module_fini(module->info);
       vk_free2(&dev->vk.alloc, pAllocator, module->info);
+   }
+   if (module->has_fatbin) {
+      nv_fatbin_finish(&module->fatbin);
+      module->has_fatbin = false;
    }
    vk_object_free(&dev->vk, pAllocator, module);
 }
@@ -164,6 +171,20 @@ nvk_cubin_function_init(struct nvk_device *dev,
    function->upload_size = function->info->code_size;
    function->max_warps_per_sm = nak_max_warps_per_sm(function->info->gpr_count, nak);
 
+   if (function->info->const2_ptr && function->info->const2_size > 0) {
+      size_t c2_aligned = align(function->info->const2_size, 0x100);
+      uint8_t *tmp = calloc(1, c2_aligned);
+      if (!tmp)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      memcpy(tmp, function->info->const2_ptr, function->info->const2_size);
+      result = nvk_heap_upload(dev, &dev->shader_heap, tmp, c2_aligned,
+                               0x100, &function->const2_addr);
+      free(tmp);
+      if (result != VK_SUCCESS)
+         return result;
+      function->const2_size = c2_aligned;
+   }
+
    return VK_SUCCESS;
 }
 
@@ -172,6 +193,10 @@ nvk_cubin_function_destroy(struct nvk_device *dev,
                            struct nvk_cubin_function *function,
                            const VkAllocationCallbacks *pAllocator)
 {
+   if (function->const2_size) {
+      nvk_heap_free(dev, &dev->shader_heap, function->const2_addr,
+                    function->const2_size);
+   }
    if (function->upload_size) {
       nvk_heap_free(dev, &dev->shader_heap, function->upload_addr,
                     function->upload_size);
@@ -247,23 +272,6 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
     */
    struct nvk_cubin_root_descriptor stack_root;
    struct nvk_cubin_root_descriptor *root = NULL;
-   const size_t root_size =
-      align(MAX2(sizeof(struct nvk_cubin_root_descriptor),
-                 function_info->params_offset + function_info->params_size),
-            0x100);
-   if (root_size <= 4096) {
-      root = &stack_root;
-   } else {
-      root = malloc(root_size);
-   }
-   memset(root, 0, root_size);
-   root->block_dim[0] = pLaunchInfo->blockDimX;
-   root->block_dim[1] = pLaunchInfo->blockDimY;
-   root->block_dim[2] = pLaunchInfo->blockDimZ;
-   root->grid_dim[0] = pLaunchInfo->gridDimX;
-   root->grid_dim[1] = pLaunchInfo->gridDimY;
-   root->grid_dim[2] = pLaunchInfo->gridDimZ;
-
    const void *param_buffer = NULL;
    const uint32_t *param_buffer_size = NULL;
    if (pLaunchInfo->extraCount) {
@@ -283,6 +291,28 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
          extra++;
       }
    }
+
+   size_t needed_root = MAX2(sizeof(struct nvk_cubin_root_descriptor),
+                             function_info->params_offset + function_info->params_size);
+   if (param_buffer && param_buffer_size) {
+      const struct nv_cubin_function_param_info *p0 =
+         nv_cubin_function_get_param_info(function_info, 0);
+      size_t off0 = function_info->params_offset + (p0 ? p0->offset : 0);
+      needed_root = MAX2(needed_root, off0 + (size_t)(*param_buffer_size));
+   }
+   const size_t root_size = align(needed_root, 0x100);
+   if (root_size <= 4096) {
+      root = &stack_root;
+   } else {
+      root = malloc(root_size);
+   }
+   memset(root, 0, root_size);
+   root->block_dim[0] = pLaunchInfo->blockDimX;
+   root->block_dim[1] = pLaunchInfo->blockDimY;
+   root->block_dim[2] = pLaunchInfo->blockDimZ;
+   root->grid_dim[0] = pLaunchInfo->gridDimX;
+   root->grid_dim[1] = pLaunchInfo->gridDimY;
+   root->grid_dim[2] = pLaunchInfo->gridDimZ;
 
    if (param_buffer && param_buffer_size) {
       /* CU_LAUNCH_PARAM_BUFFER_POINTER contains ALL parameters. */
@@ -317,7 +347,7 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
    memset(&shader, 0, sizeof(shader));
    shader.upload_size = function->upload_size;
    shader.upload_addr = function->upload_addr;
-   shader.hdr_addr = function->upload_addr;
+   shader.hdr_addr = function->upload_addr + function_info->func_offset;
    shader.data_addr = function->upload_addr + function_info->func_offset;
    shader.info.stage = MESA_SHADER_COMPUTE;
    shader.info.sm = function->module->info->sm;
@@ -331,8 +361,21 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
    shader.info.cs.local_size[2] = pLaunchInfo->blockDimZ;
    shader.info.cs.smem_size =
       function_info->static_smem_size + pLaunchInfo->sharedMemBytes;
-   shader.cbuf_map.cbuf_count = 1;
-   shader.cbuf_map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   if (function->const2_size > 0) {
+      shader.data_addr = function->const2_addr;
+      shader.data_size = (uint32_t)function->const2_size;
+      shader.cbuf_map.cbuf_count = 3;
+      shader.cbuf_map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+      shader.cbuf_map.cbufs[1].type = NVK_CBUF_TYPE_INVALID;
+      shader.cbuf_map.cbufs[2].type = NVK_CBUF_TYPE_SHADER_DATA;
+   } else {
+      shader.cbuf_map.cbuf_count = 1;
+      shader.cbuf_map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   }
+
+   /* Ensure VK_NVX_image_view_handle descriptor heaps are bound before launch */
+   nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 
    nvk_cmd_dispatch_with_root(cmd, &shader, root, root_size, pLaunchInfo->gridDimX,
                               pLaunchInfo->gridDimY, pLaunchInfo->gridDimZ);

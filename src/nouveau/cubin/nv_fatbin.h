@@ -16,9 +16,11 @@ struct nv_fatbin {
    const struct nv_fatbin_header_t *header;
    const uint8_t *data;
    size_t size;
+   uint8_t *decompressed_buf;
 };
 
 bool nv_fatbin_init(struct nv_fatbin *fatbin, const void *data, size_t size);
+void nv_fatbin_finish(struct nv_fatbin *fatbin);
 bool nv_fatbin_get_bytecode(struct nv_fatbin *fatbin, uint32_t sm, bool backwards_compat,
                             const void **out_data, size_t *out_size);
 

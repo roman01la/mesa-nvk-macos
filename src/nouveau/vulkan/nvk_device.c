@@ -391,6 +391,12 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.cmd_dispatch_unaligned = nvk_dispatch_unaligned;
    dev->vk.cmd_fill_buffer_addr = nvk_cmd_fill_buffer_addr;
 
+   if (queue_count > 0) {
+      result = nvk_device_init_low_latency(dev);
+      if (result != VK_SUCCESS)
+         goto fail_mem_cache;
+   }
+
    *pDevice = nvk_device_to_handle(dev);
 
    return VK_SUCCESS;
@@ -443,6 +449,8 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (dev->nvkmd && NAK_CAN_PRINTF)
       nvk_destroy_printf(dev);
+
+   nvk_device_finish_low_latency(dev);
 
    if (dev->copy_queries)
       vk_shader_destroy(&dev->vk, &dev->copy_queries->vk, &dev->vk.alloc);

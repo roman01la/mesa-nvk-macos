@@ -66,15 +66,30 @@ nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
    info->cls_gpfifo = BLACKWELL_CHANNEL_GPFIFO_B; /* 0xCA6F */
 
    info->vram_size_B = hw.vram_size_bytes;
-   /* Expose BAR1 / host-visible budget conservatively within DART slab cap */
-   info->bar_size_B = hw.bar1_size_bytes ? hw.bar1_size_bytes : (256ULL << 20);
+   /* Expose usable 176 MB Write-Combining BAR1 direct-VRAM pool (slots 32..119 of 256 MB BAR1) */
+   const char *no_bar1_env = getenv("NVGPU_NO_BAR1");
+   bool no_bar1 = (no_bar1_env && no_bar1_env[0] != '\0' && no_bar1_env[0] != '0');
+   info->bar_size_B = (!no_bar1 && hw.bar1_size_bytes >= (256ULL << 20))
+                      ? (176ULL << 20) : 0ULL;
 
    /* Blackwell sm_120 shared memory configuration (matches nouveau_device.c) */
    static const uint16_t sm120_smem_kB[6] = { 0, 8, 16, 32, 64, 100 };
    info->sm_smem_size_count = 6;
    typed_memcpy(info->sm_smem_sizes_kB, sm120_smem_kB, 6);
    info->max_smem_per_wg_kB = 99;
-   info->has_zcull_info = false;
+   if (hw.has_zcull_info && !getenv("NVGPU_NO_ZCULL") &&
+       hw.zcull_info.aliquot_total > 0 &&
+       hw.zcull_info.pixel_squares_by_aliquots > 0 &&
+       hw.zcull_info.subregion_count > 0 &&
+       hw.zcull_info.subregion_count <= 16 &&
+       hw.zcull_info.subregion_width_align_pixels > 0 &&
+       hw.zcull_info.subregion_height_align_pixels > 0) {
+      STATIC_ASSERT(sizeof(info->zcull_info) == sizeof(hw.zcull_info));
+      memcpy(&info->zcull_info, &hw.zcull_info, sizeof(info->zcull_info));
+      info->has_zcull_info = true;
+   } else {
+      info->has_zcull_info = false;
+   }
 
    pdev->base.kmd_info = (struct nvkmd_info) {
       .has_dma_buf = true,

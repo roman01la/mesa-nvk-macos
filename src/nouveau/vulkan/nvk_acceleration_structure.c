@@ -8,16 +8,34 @@
 #include "nvk_cmd_buffer.h"
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
+#include "nvk_micromap.h"
 #include "nvk_physical_device.h"
 #include "nvk_query_pool.h"
 #include "nvk_shader.h"
 
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
+#include "vk_util.h"
 #include "bvh/nvk_bvh_defines.h"
 
 static const uint32_t nvk_bvh_encode_spv[] = {
 #include "bvh/encode.spv.h"
+};
+
+#include "nvk_omm_blas_spv.h"
+
+struct nvk_omm_blas_push {
+   uint64_t bvh_addr;
+   uint64_t omm_addr;
+   uint64_t index_addr;
+   uint32_t leaf_count;
+   uint32_t geom_idx;
+   uint32_t index_stride;
+   uint32_t index_type;
+   uint32_t base_triangle;
+   uint32_t special_index;
+   uint32_t pad0;
+   uint32_t pad1;
 };
 
 static uint32_t
@@ -175,6 +193,102 @@ nvk_GetAccelerationStructureBuildSizesKHR(
                          pSizeInfo, &nvk_as_build_args);
 }
 
+static void
+nvk_as_apply_omm(VkCommandBuffer commandBuffer,
+                 struct nvk_device *dev,
+                 uint32_t infoCount,
+                 const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+                 const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+{
+   bool any_omm = false;
+   for (uint32_t i = 0; i < infoCount && !any_omm; i++) {
+      const VkAccelerationStructureBuildGeometryInfoKHR *info = &pInfos[i];
+      if (info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+         continue;
+      for (uint32_t g = 0; g < info->geometryCount; g++) {
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->ppGeometries ? info->ppGeometries[g] : &info->pGeometries[g];
+         if (geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+             vk_find_struct_const(geom->geometry.triangles.pNext,
+                                  ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT)) {
+            any_omm = true;
+            break;
+         }
+      }
+   }
+   if (!any_omm)
+      return;
+
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   if (vk_get_bvh_build_pipeline_layout(&dev->vk, &dev->meta,
+                                        sizeof(struct nvk_omm_blas_push),
+                                        &layout) != VK_SUCCESS)
+      return;
+
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   if (vk_get_bvh_build_pipeline_spv(&dev->vk, &dev->meta,
+                                     VK_META_OBJECT_KEY_DRIVER_OFFSET + 1,
+                                     nvk_omm_blas_spv, sizeof(nvk_omm_blas_spv),
+                                     sizeof(struct nvk_omm_blas_push),
+                                     &nvk_as_build_args, 0, &pipeline, false) != VK_SUCCESS)
+      return;
+
+   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+   dev->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
+   for (uint32_t i = 0; i < infoCount; i++) {
+      const VkAccelerationStructureBuildGeometryInfoKHR *info = &pInfos[i];
+      if (info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+         continue;
+      VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
+      if (!dst)
+         continue;
+      uint32_t total_tris = 0;
+      for (uint32_t g = 0; g < info->geometryCount; g++)
+         total_tris += ppBuildRangeInfos[i][g].primitiveCount;
+      if (total_tris == 0)
+         continue;
+
+      for (uint32_t g = 0; g < info->geometryCount; g++) {
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->ppGeometries ? info->ppGeometries[g] : &info->pGeometries[g];
+         if (geom->geometryType != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+            continue;
+         const VkAccelerationStructureTrianglesOpacityMicromapEXT *omm =
+            vk_find_struct_const(geom->geometry.triangles.pNext,
+                                 ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT);
+         if (!omm)
+            continue;
+
+         VK_FROM_HANDLE(nvk_micromap, mm, omm->micromap);
+         uint32_t idx_type = 0;
+         if (omm->indexBuffer.deviceAddress) {
+            if (omm->indexType == VK_INDEX_TYPE_UINT16)
+               idx_type = 1;
+            else if (omm->indexType == VK_INDEX_TYPE_UINT32)
+               idx_type = 2;
+         }
+         struct nvk_omm_blas_push pc = {
+            .bvh_addr = vk_acceleration_structure_get_va(dst),
+            .omm_addr = mm ? mm->addr : 0ULL,
+            .index_addr = omm->indexBuffer.deviceAddress,
+            .leaf_count = total_tris,
+            .geom_idx = g,
+            .index_stride = (uint32_t)omm->indexStride,
+            .index_type = idx_type,
+            .base_triangle = omm->baseTriangle,
+            .special_index = (uint32_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_EXT,
+         };
+         dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout,
+                                                 VK_SHADER_STAGE_COMPUTE_BIT,
+                                                 0, sizeof(pc), &pc);
+         dev->vk.dispatch_table.CmdDispatch(commandBuffer,
+                                            DIV_ROUND_UP(total_tris, 64u), 1, 1);
+      }
+   }
+   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdBuildAccelerationStructuresKHR(
     VkCommandBuffer commandBuffer,
@@ -192,6 +306,7 @@ nvk_CmdBuildAccelerationStructuresKHR(
    vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
                                         infoCount, pInfos, ppBuildRangeInfos,
                                         &nvk_as_build_args);
+   nvk_as_apply_omm(commandBuffer, dev, infoCount, pInfos, ppBuildRangeInfos);
 
    cmd->state.cs.shader = saved_cs;
    memcpy(cmd->state.cs.descriptors.root, &saved_root, sizeof(saved_root));

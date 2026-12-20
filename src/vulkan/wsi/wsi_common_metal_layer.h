@@ -41,8 +41,11 @@ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr);
 
 void
 wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
-                                      void (*presented_handler)(void *, uint64_t),
+                                      void (*presented_handler)(void *, uint64_t, uint64_t),
                                       void *present_info_ptr, uint64_t present_id);
+
+uint64_t
+wsi_metal_layer_get_refresh_period_ns(const CAMetalLayer *metal_layer);
 
 struct wsi_metal_layer_blit_context;
 

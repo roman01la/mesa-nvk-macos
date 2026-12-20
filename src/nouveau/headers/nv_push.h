@@ -94,8 +94,10 @@ void vk_push_print(FILE *fp, const struct nv_push *push,
 #define SUBC_NV90B5 4
 #define SUBC_NVC1B5 4
 
-/* video decode will get push on sub channel 4 */
+/* video decode / encode will get push on sub channel 4 */
 #define SUBC_NVC5B0 4
+#define SUBC_NVC9B0 4
+#define SUBC_NVC9B7 4
 
 static inline uint8_t
 NVC0_FIFO_SUBC_FROM_PKHDR(uint32_t hdr)

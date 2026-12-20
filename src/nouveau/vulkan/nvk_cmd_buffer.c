@@ -379,8 +379,6 @@ nvk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    if (queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)
       nvk_cmd_buffer_begin_video_decode(cmd, pBeginInfo);
 
-   assert(!(queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR));
-
    return VK_SUCCESS;
 }
 

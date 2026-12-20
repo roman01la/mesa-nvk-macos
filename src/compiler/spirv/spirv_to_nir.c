@@ -166,6 +166,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .ShaderClockKHR = true,
    .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
+   .ShaderInvocationReorderNV = true,
    .ShaderLayer = true,
    .ShaderNonUniformEXT = true,
    .ShaderSMBuiltinsNV = true,
@@ -2523,6 +2524,20 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
        */
       if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
          val->type->access = ACCESS_INCLUDE_HELPERS;
+      break;
+   }
+
+   case SpvOpTypeHitObjectNV: {
+      /* Flat 64 x uint32_t backing array for VK_NV_ray_tracing_invocation_reorder. */
+      struct vtn_type *elem = vtn_zalloc(b, struct vtn_type);
+      elem->base_type = vtn_base_type_scalar;
+      elem->type = glsl_uint_type();
+      elem->stride = 4;
+      val->type->base_type = vtn_base_type_array;
+      val->type->array_element = elem;
+      val->type->length = 64;
+      val->type->stride = 4;
+      val->type->type = glsl_array_type(glsl_uint_type(), 64, 4);
       break;
    }
 
@@ -5794,6 +5809,7 @@ vtn_handle_variable_or_type_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpTypePipe:
    case SpvOpTypeAccelerationStructureKHR:
    case SpvOpTypeRayQueryKHR:
+   case SpvOpTypeHitObjectNV:
    case SpvOpTypeCooperativeMatrixKHR:
    case SpvOpTypeUntypedPointerKHR:
    case SpvOpTypeBufferEXT:
@@ -6016,6 +6032,318 @@ vtn_handle_ptr(struct vtn_builder *b, SpvOp opcode,
    }
 
    vtn_push_nir_ssa(b, w[2], def);
+}
+
+static inline void
+vtn_ho_store(nir_builder *nb, nir_deref_instr *ho, unsigned idx, nir_def *val)
+{
+   nir_def *u = val;
+   if (u->bit_size == 1)
+      u = nir_b2i32(nb, u);
+   nir_store_deref(nb, nir_build_deref_array_imm(nb, ho, idx), u, 1);
+}
+
+static inline nir_def *
+vtn_ho_load(nir_builder *nb, nir_deref_instr *ho, unsigned idx)
+{
+   return nir_load_deref(nb, nir_build_deref_array_imm(nb, ho, idx));
+}
+
+static inline void
+vtn_ho_store_vec3(nir_builder *nb, nir_deref_instr *ho, unsigned base, nir_def *v)
+{
+   for (unsigned i = 0; i < 3; i++)
+      vtn_ho_store(nb, ho, base + i, nir_channel(nb, v, i));
+}
+
+static inline nir_def *
+vtn_ho_load_vec3(nir_builder *nb, nir_deref_instr *ho, unsigned base)
+{
+   return nir_vec3(nb, vtn_ho_load(nb, ho, base + 0),
+                       vtn_ho_load(nb, ho, base + 1),
+                       vtn_ho_load(nb, ho, base + 2));
+}
+
+static void
+vtn_handle_hit_object_instruction(struct vtn_builder *b, SpvOp opcode,
+                                  const uint32_t *w, unsigned count)
+{
+   /* Fixed word layout inside 64 x uint32_t HitObjectNV:
+    *   0=status (0=empty, 1=hit, 2=miss)
+    *   1..3=world_origin, 4..6=world_dir, 7=tmin, 8=tmax
+    *   9=ray_flags, 10=cull_mask, 11=sbt_offset, 12=sbt_stride, 13=miss_index
+    *   14..15=as_handle (u64 lo/hi)
+    *   16=hit_t, 17=prim_idx, 18=geom_idx, 19=inst_id, 20=inst_custom_idx
+    *   21=hit_kind, 22=sbt_record_idx, 23..24=bary_uv
+    *   25..36=obj_to_world (4x3 col-major), 37..48=world_to_obj (4x3 col-major)
+    *   49..56=hit_attribs (8 dwords), 57..59=obj_origin, 60..62=obj_dir
+    */
+   nir_builder *nb = &b->nb;
+
+   switch (opcode) {
+   case SpvOpReorderThreadWithHitObjectNV:
+   case SpvOpReorderThreadWithHintNV:
+      /* Valid spec no-op for VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_NV */
+      return;
+
+   case SpvOpHitObjectRecordEmptyNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[1]);
+      vtn_ho_store(nb, ho, 0, nir_imm_int(nb, 0));
+      return;
+   }
+
+   case SpvOpHitObjectRecordMissNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[1]);
+      vtn_ho_store(nb, ho, 0, nir_imm_int(nb, 2));
+      vtn_ho_store(nb, ho, 13, vtn_get_nir_ssa(b, w[2]));
+      vtn_ho_store_vec3(nb, ho, 1, vtn_get_nir_ssa(b, w[3]));
+      vtn_ho_store(nb, ho, 7, vtn_get_nir_ssa(b, w[4]));
+      vtn_ho_store_vec3(nb, ho, 4, vtn_get_nir_ssa(b, w[5]));
+      vtn_ho_store(nb, ho, 8, vtn_get_nir_ssa(b, w[6]));
+      return;
+   }
+
+   case SpvOpHitObjectRecordHitNV:
+   case SpvOpHitObjectRecordHitWithIndexNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[1]);
+      nir_def *as = vtn_get_nir_ssa(b, w[2]);
+      if (as->bit_size == 64) {
+         vtn_ho_store(nb, ho, 14, nir_unpack_64_2x32_split_x(nb, as));
+         vtn_ho_store(nb, ho, 15, nir_unpack_64_2x32_split_y(nb, as));
+      } else {
+         vtn_ho_store(nb, ho, 14, nir_channel(nb, as, 0));
+         vtn_ho_store(nb, ho, 15, as->num_components > 1 ? nir_channel(nb, as, 1) : nir_imm_int(nb, 0));
+      }
+      vtn_ho_store(nb, ho, 0, nir_imm_int(nb, 1));
+      vtn_ho_store(nb, ho, 19, vtn_get_nir_ssa(b, w[3])); /* InstanceId */
+      vtn_ho_store(nb, ho, 17, vtn_get_nir_ssa(b, w[4])); /* PrimitiveId */
+      vtn_ho_store(nb, ho, 18, vtn_get_nir_ssa(b, w[5])); /* GeometryIndex */
+      vtn_ho_store(nb, ho, 21, vtn_get_nir_ssa(b, w[6])); /* HitKind */
+      unsigned idx_o;
+      if (opcode == SpvOpHitObjectRecordHitNV) {
+         vtn_ho_store(nb, ho, 11, vtn_get_nir_ssa(b, w[7])); /* sbt_offset */
+         vtn_ho_store(nb, ho, 12, vtn_get_nir_ssa(b, w[8])); /* sbt_stride */
+         idx_o = 9;
+      } else {
+         vtn_ho_store(nb, ho, 22, vtn_get_nir_ssa(b, w[7])); /* sbt_record_index */
+         vtn_ho_store(nb, ho, 11, vtn_get_nir_ssa(b, w[7]));
+         vtn_ho_store(nb, ho, 12, nir_imm_int(nb, 0));
+         idx_o = 8;
+      }
+      vtn_ho_store_vec3(nb, ho, 1, vtn_get_nir_ssa(b, w[idx_o + 0])); /* Origin */
+      vtn_ho_store(nb, ho, 7, vtn_get_nir_ssa(b, w[idx_o + 1]));      /* TMin */
+      vtn_ho_store_vec3(nb, ho, 4, vtn_get_nir_ssa(b, w[idx_o + 2])); /* Direction */
+      vtn_ho_store(nb, ho, 8, vtn_get_nir_ssa(b, w[idx_o + 3]));      /* TMax */
+      vtn_ho_store(nb, ho, 16, vtn_get_nir_ssa(b, w[idx_o + 3]));     /* hit_t = TMax */
+      return;
+   }
+
+   case SpvOpHitObjectTraceRayNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[1]);
+      nir_def *as = vtn_get_nir_ssa(b, w[2]);
+      nir_def *flags = vtn_get_nir_ssa(b, w[3]);
+      nir_def *cull = vtn_get_nir_ssa(b, w[4]);
+      nir_def *sbt_off = vtn_get_nir_ssa(b, w[5]);
+      nir_def *sbt_str = vtn_get_nir_ssa(b, w[6]);
+      nir_def *miss_idx = vtn_get_nir_ssa(b, w[7]);
+      nir_def *origin = vtn_get_nir_ssa(b, w[8]);
+      nir_def *tmin = vtn_get_nir_ssa(b, w[9]);
+      nir_def *dir = vtn_get_nir_ssa(b, w[10]);
+      nir_def *tmax = vtn_get_nir_ssa(b, w[11]);
+
+      if (as->bit_size == 64) {
+         vtn_ho_store(nb, ho, 14, nir_unpack_64_2x32_split_x(nb, as));
+         vtn_ho_store(nb, ho, 15, nir_unpack_64_2x32_split_y(nb, as));
+      } else {
+         vtn_ho_store(nb, ho, 14, nir_channel(nb, as, 0));
+         vtn_ho_store(nb, ho, 15, as->num_components > 1 ? nir_channel(nb, as, 1) : nir_imm_int(nb, 0));
+      }
+      vtn_ho_store(nb, ho, 9, flags);
+      vtn_ho_store(nb, ho, 10, cull);
+      vtn_ho_store(nb, ho, 11, sbt_off);
+      vtn_ho_store(nb, ho, 12, sbt_str);
+      vtn_ho_store(nb, ho, 13, miss_idx);
+      vtn_ho_store_vec3(nb, ho, 1, origin);
+      vtn_ho_store(nb, ho, 7, tmin);
+      vtn_ho_store_vec3(nb, ho, 4, dir);
+      vtn_ho_store(nb, ho, 8, tmax);
+
+      /* Perform inline ray query to populate HitObjectNV state */
+      nir_variable *rq = nir_local_variable_create(nb->impl, glsl_uint64_t_type(), "ho_rq");
+      rq->data.ray_query = true;
+      nir_rq_initialize(nb, &nir_build_deref_var(nb, rq)->def, as, flags, cull, origin, tmin, dir, tmax);
+      nir_push_loop(nb);
+      {
+         nir_def *cont = nir_rq_proceed(nb, 1, &nir_build_deref_var(nb, rq)->def);
+         nir_push_if(nb, nir_inot(nb, cont));
+         nir_jump(nb, nir_jump_break);
+         nir_pop_if(nb, NULL);
+         nir_def *ct = nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+                                   .ray_query_value = nir_ray_query_value_intersection_type,
+                                   .committed = false);
+         nir_push_if(nb, nir_ieq_imm(nb, ct, 0));
+         nir_rq_confirm_intersection(nb, &nir_build_deref_var(nb, rq)->def);
+         nir_pop_if(nb, NULL);
+      }
+      nir_pop_loop(nb, NULL);
+
+      nir_def *itype = nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+                                   .ray_query_value = nir_ray_query_value_intersection_type,
+                                   .committed = true);
+      nir_push_if(nb, nir_ieq_imm(nb, itype, 0));
+      {
+         vtn_ho_store(nb, ho, 0, nir_imm_int(nb, 2)); /* miss */
+      }
+      nir_push_else(nb, NULL);
+      {
+         vtn_ho_store(nb, ho, 0, nir_imm_int(nb, 1)); /* hit */
+         vtn_ho_store(nb, ho, 16, nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_t, .committed = true));
+         vtn_ho_store(nb, ho, 17, nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_primitive_index, .committed = true));
+         vtn_ho_store(nb, ho, 18, nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_geometry_index, .committed = true));
+         vtn_ho_store(nb, ho, 19, nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_instance_id, .committed = true));
+         vtn_ho_store(nb, ho, 20, nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_instance_custom_index, .committed = true));
+         vtn_ho_store(nb, ho, 22, nir_rq_load(nb, 1, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index, .committed = true));
+         nir_def *front = nir_rq_load(nb, 1, 1, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_front_face, .committed = true);
+         vtn_ho_store(nb, ho, 21, nir_bcsel(nb, front, nir_imm_int(nb, 0xFE), nir_imm_int(nb, 0xFF)));
+         nir_def *bary = nir_rq_load(nb, 2, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_barycentrics, .committed = true);
+         vtn_ho_store(nb, ho, 23, nir_channel(nb, bary, 0));
+         vtn_ho_store(nb, ho, 24, nir_channel(nb, bary, 1));
+         vtn_ho_store_vec3(nb, ho, 57, nir_rq_load(nb, 3, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_object_ray_origin, .committed = true));
+         vtn_ho_store_vec3(nb, ho, 60, nir_rq_load(nb, 3, 32, &nir_build_deref_var(nb, rq)->def,
+            .ray_query_value = nir_ray_query_value_intersection_object_ray_direction, .committed = true));
+         for (unsigned c = 0; c < 4; c++) {
+            nir_def *o2w = nir_rq_load(nb, 3, 32, &nir_build_deref_var(nb, rq)->def,
+               .ray_query_value = nir_ray_query_value_intersection_object_to_world,
+               .committed = true, .column = c);
+            nir_def *w2o = nir_rq_load(nb, 3, 32, &nir_build_deref_var(nb, rq)->def,
+               .ray_query_value = nir_ray_query_value_intersection_world_to_object,
+               .committed = true, .column = c);
+            vtn_ho_store_vec3(nb, ho, 25 + c * 3, o2w);
+            vtn_ho_store_vec3(nb, ho, 37 + c * 3, w2o);
+         }
+      }
+      nir_pop_if(nb, NULL);
+      return;
+   }
+
+   case SpvOpHitObjectExecuteShaderNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[1]);
+      nir_deref_instr *payload = vtn_nir_deref(b, w[2]);
+      nir_def *status = vtn_ho_load(nb, ho, 0);
+      nir_def *as = nir_pack_64_2x32_split(nb, vtn_ho_load(nb, ho, 14), vtn_ho_load(nb, ho, 15));
+      nir_def *origin = vtn_ho_load_vec3(nb, ho, 1);
+      nir_def *dir = vtn_ho_load_vec3(nb, ho, 4);
+      nir_def *tmin = vtn_ho_load(nb, ho, 7);
+      nir_def *tmax = vtn_ho_load(nb, ho, 8);
+      nir_def *flags = vtn_ho_load(nb, ho, 9);
+      nir_def *cull = vtn_ho_load(nb, ho, 10);
+      nir_def *sbt_off = vtn_ho_load(nb, ho, 11);
+      nir_def *sbt_str = vtn_ho_load(nb, ho, 12);
+      nir_def *miss_idx = vtn_ho_load(nb, ho, 13);
+
+      /* Dispatch CHIT on hit (status==1) or MISS on miss (status==2) via trace_ray */
+      nir_push_if(nb, nir_ine_imm(nb, status, 0));
+      {
+         nir_def *is_miss = nir_ieq_imm(nb, status, 2);
+         nir_def *eff_cull = nir_bcsel(nb, is_miss, nir_imm_int(nb, 0), cull);
+         nir_def *eff_flags = nir_bcsel(nb, is_miss, flags, nir_ior_imm(nb, flags, SpvRayFlagsOpaqueKHRMask));
+         nir_intrinsic_instr *tr = nir_intrinsic_instr_create(nb->shader, nir_intrinsic_trace_ray);
+         tr->src[0] = nir_src_for_ssa(as);
+         tr->src[1] = nir_src_for_ssa(eff_flags);
+         tr->src[2] = nir_src_for_ssa(eff_cull);
+         tr->src[3] = nir_src_for_ssa(sbt_off);
+         tr->src[4] = nir_src_for_ssa(sbt_str);
+         tr->src[5] = nir_src_for_ssa(miss_idx);
+         tr->src[6] = nir_src_for_ssa(origin);
+         tr->src[7] = nir_src_for_ssa(tmin);
+         tr->src[8] = nir_src_for_ssa(dir);
+         tr->src[9] = nir_src_for_ssa(tmax);
+         tr->src[10] = nir_src_for_ssa(&payload->def);
+         nir_builder_instr_insert(nb, &tr->instr);
+      }
+      nir_pop_if(nb, NULL);
+      return;
+   }
+
+   case SpvOpHitObjectGetAttributesNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[1]);
+      nir_deref_instr *attr = vtn_nir_deref(b, w[2]);
+      nir_def *bary = nir_vec2(nb, vtn_ho_load(nb, ho, 23), vtn_ho_load(nb, ho, 24));
+      nir_store_deref(nb, attr, bary, 0x3);
+      return;
+   }
+
+   case SpvOpHitObjectIsEmptyNV:
+      vtn_push_nir_ssa(b, w[2], nir_ieq_imm(nb, vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 0), 0));
+      return;
+   case SpvOpHitObjectIsHitNV:
+      vtn_push_nir_ssa(b, w[2], nir_ieq_imm(nb, vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 0), 1));
+      return;
+   case SpvOpHitObjectIsMissNV:
+      vtn_push_nir_ssa(b, w[2], nir_ieq_imm(nb, vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 0), 2));
+      return;
+   case SpvOpHitObjectGetRayTMinNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 7));
+      return;
+   case SpvOpHitObjectGetRayTMaxNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[3]);
+      nir_def *is_hit = nir_ieq_imm(nb, vtn_ho_load(nb, ho, 0), 1);
+      vtn_push_nir_ssa(b, w[2], nir_bcsel(nb, is_hit, vtn_ho_load(nb, ho, 16), vtn_ho_load(nb, ho, 8)));
+      return;
+   }
+   case SpvOpHitObjectGetWorldRayOriginNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load_vec3(nb, vtn_nir_deref(b, w[3]), 1));
+      return;
+   case SpvOpHitObjectGetWorldRayDirectionNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load_vec3(nb, vtn_nir_deref(b, w[3]), 4));
+      return;
+   case SpvOpHitObjectGetObjectRayOriginNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load_vec3(nb, vtn_nir_deref(b, w[3]), 57));
+      return;
+   case SpvOpHitObjectGetObjectRayDirectionNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load_vec3(nb, vtn_nir_deref(b, w[3]), 60));
+      return;
+   case SpvOpHitObjectGetPrimitiveIndexNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 17));
+      return;
+   case SpvOpHitObjectGetGeometryIndexNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 18));
+      return;
+   case SpvOpHitObjectGetInstanceIdNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 19));
+      return;
+   case SpvOpHitObjectGetInstanceCustomIndexNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 20));
+      return;
+   case SpvOpHitObjectGetHitKindNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 21));
+      return;
+   case SpvOpHitObjectGetShaderBindingTableRecordIndexNV:
+      vtn_push_nir_ssa(b, w[2], vtn_ho_load(nb, vtn_nir_deref(b, w[3]), 22));
+      return;
+   case SpvOpHitObjectGetObjectToWorldNV:
+   case SpvOpHitObjectGetWorldToObjectNV: {
+      nir_deref_instr *ho = vtn_nir_deref(b, w[3]);
+      unsigned base = (opcode == SpvOpHitObjectGetObjectToWorldNV) ? 25 : 37;
+      struct vtn_ssa_value *mat = vtn_create_ssa_value(b, vtn_get_type(b, w[1])->type);
+      for (unsigned c = 0; c < 4; c++)
+         mat->elems[c]->def = vtn_ho_load_vec3(nb, ho, base + c * 3);
+      vtn_push_ssa_value(b, w[2], mat);
+      return;
+   }
+
+   default:
+      vtn_fail_with_opcode("Unhandled HitObjectNV opcode", opcode);
+   }
 }
 
 static void
@@ -6850,6 +7178,35 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpRayQueryGetIntersectionWorldToObjectKHR:
    case SpvOpRayQueryGetIntersectionTriangleVertexPositionsKHR:
       vtn_handle_ray_query_intrinsic(b, opcode, w, count);
+      break;
+
+   case SpvOpHitObjectRecordEmptyNV:
+   case SpvOpHitObjectRecordMissNV:
+   case SpvOpHitObjectRecordHitNV:
+   case SpvOpHitObjectRecordHitWithIndexNV:
+   case SpvOpHitObjectTraceRayNV:
+   case SpvOpHitObjectExecuteShaderNV:
+   case SpvOpHitObjectGetAttributesNV:
+   case SpvOpHitObjectIsEmptyNV:
+   case SpvOpHitObjectIsHitNV:
+   case SpvOpHitObjectIsMissNV:
+   case SpvOpHitObjectGetRayTMinNV:
+   case SpvOpHitObjectGetRayTMaxNV:
+   case SpvOpHitObjectGetWorldRayOriginNV:
+   case SpvOpHitObjectGetWorldRayDirectionNV:
+   case SpvOpHitObjectGetObjectRayOriginNV:
+   case SpvOpHitObjectGetObjectRayDirectionNV:
+   case SpvOpHitObjectGetPrimitiveIndexNV:
+   case SpvOpHitObjectGetGeometryIndexNV:
+   case SpvOpHitObjectGetInstanceIdNV:
+   case SpvOpHitObjectGetInstanceCustomIndexNV:
+   case SpvOpHitObjectGetHitKindNV:
+   case SpvOpHitObjectGetShaderBindingTableRecordIndexNV:
+   case SpvOpHitObjectGetObjectToWorldNV:
+   case SpvOpHitObjectGetWorldToObjectNV:
+   case SpvOpReorderThreadWithHitObjectNV:
+   case SpvOpReorderThreadWithHintNV:
+      vtn_handle_hit_object_instruction(b, opcode, w, count);
       break;
 
    case SpvOpLifetimeStart:

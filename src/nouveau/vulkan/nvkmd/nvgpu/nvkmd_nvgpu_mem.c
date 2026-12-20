@@ -7,6 +7,7 @@
 #include "vk_log.h"
 
 #include <inttypes.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -78,6 +79,7 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
       mem->is_gart = true;
       if (nvgpu_vk_alloc_gart(dev->nvgpu, size_B, align_B,
                               &mem->phys_or_iova, &mem->gart_cpu_ptr) != 0) {
+         fprintf(stderr, "[nvk-mem] alloc_gart failed (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
          FREE(mem);
          return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "nvgpu_vk_alloc_gart(%" PRIu64 ") failed", size_B);
@@ -86,6 +88,7 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
       mem->is_gart = false;
       if (nvgpu_vk_alloc_vram(dev->nvgpu, size_B, align_B,
                               &mem->phys_or_iova) != 0) {
+         fprintf(stderr, "[nvk-mem] alloc_vram failed (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
          FREE(mem);
          return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "nvgpu_vk_alloc_vram(%" PRIu64 ") failed", size_B);

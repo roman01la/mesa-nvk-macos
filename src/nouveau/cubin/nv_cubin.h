@@ -28,6 +28,9 @@ struct nv_cubin_function {
    size_t code_size;
    size_t func_offset; /* offset of function in the code section */
 
+   const uint8_t *const2_ptr;
+   size_t const2_size;
+
    uint32_t static_smem_size;
 
    /* from .nv.info */

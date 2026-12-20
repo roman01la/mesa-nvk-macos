@@ -969,6 +969,7 @@ nvk_rt_compile_monolithic(struct nvk_device *dev,
 
    NIR_PASS(_, b.shader, nir_lower_global_vars_to_local);
    NIR_PASS(_, b.shader, nir_opt_deref);
+   nir_index_ssa_defs(b.impl);
    NIR_PASS(_, b.shader, nir_opt_dce);
    nir_validate_shader(b.shader, "after nvk_rt_compile_monolithic");
 

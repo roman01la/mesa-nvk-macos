@@ -55,7 +55,7 @@ struct nvk_physical_device {
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
 
-   struct nvk_queue_family queue_families[3];
+   struct nvk_queue_family queue_families[6];
    uint8_t queue_family_count;
 };
 

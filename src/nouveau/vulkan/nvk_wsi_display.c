@@ -208,6 +208,7 @@ static const VkSurfaceFormatKHR nvk_display_formats[] = {
    { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
    { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
    { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
 };
 
 static VkResult
@@ -367,6 +368,33 @@ nvk_display_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    return VK_SUCCESS;
 }
 
+static void
+nvk_display_swapchain_set_hdr_metadata(struct wsi_swapchain *wsi_chain,
+                                       const VkHdrMetadataEXT *metadata)
+{
+   struct nvk_display_swapchain *chain = (struct nvk_display_swapchain *)wsi_chain;
+   if (!metadata || chain->display_id == 0)
+      return;
+   VK_FROM_HANDLE(nvk_device, dev, wsi_chain->device);
+   struct nvkmd_nvgpu_dev *ndev =
+      container_of(dev->nvkmd, struct nvkmd_nvgpu_dev, base);
+   NVGPUDisplayHdr10Metadata hw = {
+      .display_id = chain->display_id,
+      .enable = true,
+      .eotf = 2U, /* SMPTE ST 2084 PQ */
+      .primaries_x = { metadata->displayPrimaryRed.x, metadata->displayPrimaryGreen.x, metadata->displayPrimaryBlue.x },
+      .primaries_y = { metadata->displayPrimaryRed.y, metadata->displayPrimaryGreen.y, metadata->displayPrimaryBlue.y },
+      .white_x = metadata->whitePoint.x,
+      .white_y = metadata->whitePoint.y,
+      .max_mastering_lum = metadata->maxLuminance,
+      .min_mastering_lum = metadata->minLuminance,
+      .max_cll = (uint16_t)metadata->maxContentLightLevel,
+      .max_fall = (uint16_t)metadata->maxFrameAverageLightLevel,
+      .bt2020 = true,
+   };
+   (void)nvgpu_vk_disp_set_hdr10_metadata(ndev->nvgpu, &hw);
+}
+
 static VkResult
 nvk_display_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                                      VkDevice device,
@@ -403,6 +431,7 @@ nvk_display_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.queue_present = nvk_display_swapchain_queue_present;
    chain->base.wait_for_present = nvk_display_swapchain_wait_for_present;
    chain->base.wait_for_present2 = nvk_display_swapchain_wait_for_present;
+   chain->base.set_hdr_metadata = nvk_display_swapchain_set_hdr_metadata;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
    chain->base.image_count = num_images;
    chain->width = pCreateInfo->imageExtent.width;

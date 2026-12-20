@@ -532,6 +532,7 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
       if (result != VK_SUCCESS)
          return result;
    }
+   /* On macOS Blackwell, libnvgpu_compute pre-binds NVENC0 (0xCFB7) on subch 4. */
 
    return nvk_queue_push(queue, &push);
 }
@@ -595,6 +596,9 @@ nvk_queue_create(struct nvk_device *dev,
 
    if (queue_family->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)
       queue->engines |= NVKMD_ENGINE_VDEC;
+
+   if (queue_family->queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
+      queue->engines |= NVKMD_ENGINE_VENC;
 
    if (queue->engines) {
       result = nvkmd_dev_create_ctx(dev->nvkmd, &dev->vk.base,

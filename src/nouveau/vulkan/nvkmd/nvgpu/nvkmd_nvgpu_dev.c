@@ -43,9 +43,11 @@ nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
    uint64_t replay_start = NVKMD_NVGPU_REPLAY_HEAP_START;
    uint64_t replay_end   = NVKMD_NVGPU_REPLAY_HEAP_END;
    if (vk_info.client_va_size >= (4ULL << 30)) {
-      uint64_t half = vk_info.client_va_size / 2ULL;
+      /* Give 7/8 of the client's isolated VA window to the main heap (e.g. 56 GB out of 64 GB)
+       * and 1/8 to replay_heap so UE5/DX12 placed & sparse heaps never exhaust VA. */
+      uint64_t replay_sz = (vk_info.client_va_size / 8ULL) & ~((1ULL << 21) - 1ULL);
       heap_start   = vk_info.client_va_base;
-      heap_end     = vk_info.client_va_base + half;
+      heap_end     = vk_info.client_va_base + vk_info.client_va_size - replay_sz;
       replay_start = heap_end;
       replay_end   = vk_info.client_va_base + vk_info.client_va_size;
    }

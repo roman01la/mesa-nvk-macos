@@ -715,8 +715,8 @@ mod qmd_3_0 {
 
         qmd_impl_common!(clc6c0, QMDV03_00);
 
-        fn set_crs_size(&mut self, crs_size: u32) {
-            assert!(crs_size == 0);
+        fn set_crs_size(&mut self, _crs_size: u32) {
+            /* Hopper/Blackwell fold CRS stack into SLM in fill_qmd(). */
         }
 
         qmd_impl_set_cbuf!(clc6c0, QMDV03_00, NONE, SHIFTED4);
@@ -770,8 +770,8 @@ mod qmd_4_0 {
 
         qmd_impl_common!(clcbc0, QMDV04_00);
 
-        fn set_crs_size(&mut self, crs_size: u32) {
-            assert!(crs_size == 0);
+        fn set_crs_size(&mut self, _crs_size: u32) {
+            /* Hopper/Blackwell fold CRS stack into SLM in fill_qmd(). */
         }
 
         qmd_impl_set_cbuf!(clcbc0, QMDV04_00, SHIFTED6, SHIFTED4);
@@ -820,8 +820,8 @@ mod qmd_5_0 {
 
         qmd_impl_common!(clcdc0, QMDV05_00);
 
-        fn set_crs_size(&mut self, crs_size: u32) {
-            assert!(crs_size == 0);
+        fn set_crs_size(&mut self, _crs_size: u32) {
+            /* Hopper/Blackwell fold CRS stack into SLM in fill_qmd(). */
         }
 
         qmd_impl_set_cbuf!(clcdc0, QMDV05_00, SHIFTED6, SHIFTED4);
@@ -864,8 +864,13 @@ fn fill_qmd<Q: QMD>(
     );
     qmd.set_prog_addr(qmd_info.addr);
     qmd.set_register_count(info.num_gprs);
-    qmd.set_crs_size(info.crs_size);
-    qmd.set_slm_size(info.slm_size);
+    if dev.sm >= 80 {
+        qmd.set_crs_size(0);
+        qmd.set_slm_size(info.slm_size.saturating_add(info.crs_size));
+    } else {
+        qmd.set_crs_size(info.crs_size);
+        qmd.set_slm_size(info.slm_size);
+    }
     qmd.set_dependence_counter(qmd_info.dependence_counter);
     qmd.set_hw_dependence_counter(qmd_info.hw_dependence_counter);
 

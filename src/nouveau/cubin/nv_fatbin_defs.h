@@ -20,15 +20,25 @@ struct nv_fatbin_header_t {
 #define NV_FATBIN_OBJECT_KIND_PTX      1
 #define NV_FATBIN_OBJECT_KIND_BYTECODE 2
 
+#define NV_FATBIN_FLAG_COMPRESS_LZ4    0x00002000U
+#define NV_FATBIN_FLAG_COMPRESS_ZSTD   0x00080000U
+
 struct nv_fatbin_object_header_t {
    uint16_t kind;
    uint16_t unknown1;
    uint32_t header_size;
    uint64_t size;
-   uint32_t unknown2;
+   uint32_t compressed_size;
    uint32_t unknown3;
-   uint32_t unknown4;
+   uint16_t minor_ver;
+   uint16_t major_ver;
    uint32_t sm;
-};
+   uint32_t unknown5;
+   uint32_t unknown6;
+   uint32_t flags;
+   uint32_t unknown7;
+   uint32_t unknown8;
+   uint64_t uncompressed_size;
+} __attribute__((packed));
 
 #endif

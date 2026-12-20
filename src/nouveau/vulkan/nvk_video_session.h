@@ -25,8 +25,10 @@ struct nvk_video_session {
     * We must ensure they're allocated and that the size is correctly computed
     * from codec parameters.
     */
-   struct nvk_vid_mem mems[3];
-   /** Opaque pointer to data managed by the Rust side. */
+   struct nvk_vid_mem mems[8];
+   /** Frame sequence counter for H.265/AV1 decode and NVENC encode */
+   uint32_t frame_num;
+   /** Opaque pointer to data managed by the Rust side (H.264 decode only). */
    void *rust;
 };
 

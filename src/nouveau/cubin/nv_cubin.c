@@ -246,6 +246,21 @@ nv_cubin_function_init(struct nv_cubin_module *module,
    function->static_smem_size =
       nv_cubin_module_get_static_smem_size(module, symbol_name);
 
+   {
+      char c2_name[2048];
+      snprintf(c2_name, sizeof(c2_name), ".nv.constant2.%s", symbol_name);
+      Elf_Scn *c2_sec = nv_cubin_module_get_section(module, c2_name);
+      if (!c2_sec)
+         c2_sec = nv_cubin_module_get_section(module, ".nv.constant2");
+      if (c2_sec) {
+         Elf_Data *c2_data = elf_getdata(c2_sec, NULL);
+         if (c2_data && c2_data->d_buf && c2_data->d_size > 0) {
+            function->const2_ptr = (const uint8_t *)c2_data->d_buf;
+            function->const2_size = c2_data->d_size;
+         }
+      }
+   }
+
    if (module->abi < NV_ELF_OSABI_41) {
       /* old version has SHF_BARRIERS in .sectionheader */
       const uint8_t shf_barriers = (code_section_header->sh_flags >> 20) & 0xf;

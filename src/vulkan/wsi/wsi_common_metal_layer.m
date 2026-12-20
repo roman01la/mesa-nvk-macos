@@ -10,6 +10,7 @@
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 
 void
 wsi_metal_layer_size(const CAMetalLayer *metal_layer,
@@ -174,7 +175,10 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
       metal_layer.pixelFormat = metal_format;
 
       metal_layer.colorspace = cg_color_space;
-      metal_layer.wantsExtendedDynamicRangeContent = wants_edr && vk_format_is_float(format);
+      metal_layer.wantsExtendedDynamicRangeContent =
+         wants_edr && (vk_format_is_float(format) ||
+                       format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                       format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
       /* Needs release: https://github.com/KhronosGroup/MoltenVK/issues/940 */
       CGColorSpaceRelease(cg_color_space);
    }
@@ -284,15 +288,46 @@ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr)
 
 void
 wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
-                                      void (*presented_handler)(void *, uint64_t),
+                                      void (*presented_handler)(void *, uint64_t, uint64_t),
                                       void *present_info_ptr, uint64_t present_id)
 {
    @autoreleasepool {
       id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
       [drawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
-         presented_handler(present_info_ptr, present_id);
+         struct timespec ts;
+         clock_gettime(CLOCK_MONOTONIC, &ts);
+         uint64_t mono_now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+         double ca_now = CACurrentMediaTime();
+         double ca_pres = mtlDrwbl.presentedTime;
+         uint64_t pres_ns = mono_now_ns;
+         if (ca_pres > 0.0 && ca_now > 0.0) {
+            double delta_ns = (ca_pres - ca_now) * 1e9;
+            if (delta_ns > -1e9 && delta_ns < 1e9) {
+               int64_t adj = (int64_t)mono_now_ns + (int64_t)delta_ns;
+               if (adj > 0) pres_ns = (uint64_t)adj;
+            }
+         }
+         presented_handler(present_info_ptr, present_id, pres_ns);
       }];
    }
+}
+
+uint64_t
+wsi_metal_layer_get_refresh_period_ns(const CAMetalLayer *metal_layer)
+{
+   (void)metal_layer;
+   @autoreleasepool {
+      Class ns_screen = NSClassFromString(@"NSScreen");
+      if (ns_screen && [ns_screen respondsToSelector:@selector(mainScreen)]) {
+         id screen = ((id (*)(id, SEL))objc_msgSend)(ns_screen, @selector(mainScreen));
+         if (screen && [screen respondsToSelector:@selector(maximumFramesPerSecond)]) {
+            NSInteger fps = ((NSInteger (*)(id, SEL))objc_msgSend)(screen, @selector(maximumFramesPerSecond));
+            if (fps >= 24 && fps <= 1000)
+               return 1000000000ULL / (uint64_t)fps;
+         }
+      }
+   }
+   return 8333333ULL; /* 120 Hz ProMotion fallback */
 }
 
 struct wsi_metal_layer_blit_context {

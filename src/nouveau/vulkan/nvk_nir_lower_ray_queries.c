@@ -431,8 +431,16 @@ nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *arg
             nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
                                     intersection.base.geometry_id_and_flags);
 
+         /* Skip triangles marked fully transparent by VK_EXT_opacity_micromap
+          * unless FORCE_OPAQUE overrides opacity micromap state. */
+         nir_def *omm_transparent =
+            nir_test_mask(b, intersection.base.geometry_id_and_flags,
+                          NVK_GEOMETRY_OMM_TRANSPARENT);
+         nir_def *omm_skip = nir_iand(b, omm_transparent, nir_inot(b, ray_flags->force_opaque));
+
          not_cull = nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque,
                               ray_flags->no_cull_no_opaque);
+         not_cull = nir_iand(b, not_cull, nir_inot(b, omm_skip));
          nir_push_if(b, not_cull);
          {
             args->triangle_cb(b, &intersection, args, ray_flags);

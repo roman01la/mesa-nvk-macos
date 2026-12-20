@@ -55,6 +55,7 @@ nv_classes = [
   'clc997',
   'clc9b0',
   'clc9b5',
+  'clc9b7',
   'clc9c0',
   'clca6f',
   'clcab5',

@@ -9,8 +9,12 @@
 #include "vk_util.h"
 
 #include "util/cnd_monotonic.h"
+#include "util/os_time.h"
 #include "util/timespec.h"
 #include "util/u_vector.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
@@ -41,6 +45,7 @@ wsi_metal_surface_get_support(VkIcdSurfaceBase *surface,
 
 static const VkPresentModeKHR present_modes[] = {
    VK_PRESENT_MODE_IMMEDIATE_KHR,
+   VK_PRESENT_MODE_MAILBOX_KHR,
    VK_PRESENT_MODE_FIFO_KHR,
 };
 
@@ -162,8 +167,10 @@ wsi_metal_surface_get_capabilities2(VkIcdSurfaceBase *surface,
       case VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT: {
          VkPresentTimingSurfaceCapabilitiesEXT *wait = ext;
 
-         wait->presentStageQueries = 0;
-         wait->presentTimingSupported = VK_FALSE;
+         wait->presentStageQueries =
+            VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT |
+            VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
+         wait->presentTimingSupported = VK_TRUE;
          wait->presentAtAbsoluteTimeSupported = VK_FALSE;
          wait->presentAtRelativeTimeSupported = VK_FALSE;
          break;
@@ -365,6 +372,8 @@ struct wsi_metal_swapchain {
 
    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
    bool opaque_composition;
+
+   struct wsi_image_timing_request timing_request;
 
    struct wsi_metal_image images[0];
 };
@@ -666,14 +675,17 @@ wsi_metal_swapchain_set_present_mode(struct wsi_swapchain *wsi_chain,
                                      VkPresentModeKHR mode)
 {
    struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
-   const bool immediate_mode = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+   const bool immediate_mode =
+      mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+      mode == VK_PRESENT_MODE_MAILBOX_KHR;
    wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
 }
 
 static void
-wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id, uint64_t presented_time_ns)
 {
    struct wsi_metal_present_info *present_info = present_info_ptr;
+   (void)presented_time_ns;
 
    mtx_lock(&present_info->mutex);
    if (present_id > present_info->present_id) {
@@ -683,6 +695,60 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
    mtx_unlock(&present_info->mutex);
 
    wsi_metal_release_present_info(present_info);
+}
+
+struct wsi_metal_timing_cb_ctx {
+   struct wsi_metal_swapchain *chain;
+   struct wsi_image *image;
+   uint64_t timing_serial;
+   uint64_t present_id;
+   bool notify_present_id;
+   bool notify_timing;
+};
+
+static void
+wsi_metal_present_complete_ex(void *cb_ptr, uint64_t present_id, uint64_t presented_time_ns)
+{
+   struct wsi_metal_timing_cb_ctx *ctx = cb_ptr;
+   struct wsi_metal_swapchain *chain = ctx->chain;
+   if (ctx->notify_present_id) {
+      mtx_lock(&chain->present_info->mutex);
+      if (present_id > chain->present_info->present_id) {
+         chain->present_info->present_id = present_id;
+         u_cnd_monotonic_broadcast(&chain->present_info->present_id_cond);
+      }
+      mtx_unlock(&chain->present_info->mutex);
+      wsi_metal_release_present_info(chain->present_info);
+   }
+   if (ctx->notify_timing && chain->base.present_timing.active) {
+      uint64_t ts = presented_time_ns ? presented_time_ns : os_time_get_nano();
+      wsi_swapchain_present_timing_notify_completion(&chain->base, ctx->timing_serial, ts, ctx->image);
+   }
+   free(ctx);
+}
+
+static void
+wsi_metal_set_timing_request(struct wsi_swapchain *wsi_chain,
+                             const struct wsi_image_timing_request *request)
+{
+   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
+   chain->timing_request = *request;
+}
+
+static void
+wsi_metal_poll_timing_request(struct wsi_swapchain *wsi_chain)
+{
+   (void)wsi_chain;
+}
+
+static uint64_t
+wsi_metal_poll_early_refresh(struct wsi_swapchain *wsi_chain, uint64_t *interval)
+{
+   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
+   uint64_t dur = wsi_metal_layer_get_refresh_period_ns(chain->surface->pLayer);
+   if (interval)
+      *interval = dur;
+   return dur;
 }
 
 static VkResult
@@ -698,14 +764,83 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 
    struct wsi_metal_image *image = &chain->images[image_index];
 
-   if (present_id && wsi_chain->present_wait_enabled) {
-      wsi_metal_retain_present_info(chain->present_info);
-      wsi_metal_layer_add_presented_handler(
-         image->drawable, wsi_metal_present_complete, chain->present_info,
-         present_id);
+   bool want_pid = (present_id && wsi_chain->present_wait_enabled);
+   uint64_t timing_serial = chain->timing_request.serial;
+   memset(&chain->timing_request, 0, sizeof(chain->timing_request));
+   bool want_timing = (wsi_chain->present_timing.active && timing_serial != 0);
+   if (want_pid || want_timing) {
+      struct wsi_metal_timing_cb_ctx *cb = malloc(sizeof(*cb));
+      if (cb) {
+         cb->chain = chain;
+         cb->image = &image->base;
+         cb->timing_serial = timing_serial;
+         cb->present_id = present_id;
+         cb->notify_present_id = want_pid;
+         cb->notify_timing = want_timing;
+         if (want_pid)
+            wsi_metal_retain_present_info(chain->present_info);
+         wsi_metal_layer_add_presented_handler(
+            image->drawable, wsi_metal_present_complete_ex, cb, present_id);
+      } else if (want_pid) {
+         wsi_metal_retain_present_info(chain->present_info);
+         wsi_metal_layer_add_presented_handler(
+            image->drawable, wsi_metal_present_complete, chain->present_info,
+            present_id);
+      }
    }
 
+   static int s_fps_log = -1;
+   if (s_fps_log < 0)
+      s_fps_log = (getenv("NVGPU_WSI_FPS_LOG") != NULL) ? 1 : 0;
+   uint64_t t_blit0 = s_fps_log ? os_time_get_nano() : 0;
+
    if (wsi_chain->wsi->sw) {
+      static uint32_t s_dump_tick = 0;
+      if ((++s_dump_tick & 31U) == 0U && access("/tmp/nvgpu_dump_frame", F_OK) == 0) {
+         unlink("/tmp/nvgpu_dump_frame");
+         FILE *fp = fopen("/tmp/nvgpu_frame.ppm", "wb");
+         if (fp && image->base.cpu_map) {
+            uint32_t w = chain->extent.width, h = chain->extent.height;
+            uint32_t pitch = image->base.row_pitches[0];
+            bool is_bgra = (chain->vk_format == VK_FORMAT_B8G8R8A8_UNORM ||
+                            chain->vk_format == VK_FORMAT_B8G8R8A8_SRGB);
+            bool is_abgr10 = (chain->vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+            bool is_argb10 = (chain->vk_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+            fprintf(fp, "P6\n%u %u\n255\n", w, h);
+            uint8_t *row_rgb = malloc((size_t)w * 3U);
+            if (row_rgb) {
+               const uint8_t *base = (const uint8_t *)image->base.cpu_map;
+               for (uint32_t y = 0; y < h; y++) {
+                  const uint8_t *src = base + (size_t)y * pitch;
+                  if (is_abgr10 || is_argb10) {
+                     const uint32_t *px = (const uint32_t *)src;
+                     for (uint32_t x = 0; x < w; x++) {
+                        uint32_t v = px[x];
+                        uint8_t c0 = (uint8_t)((v & 0x3FFU) >> 2);
+                        uint8_t c1 = (uint8_t)(((v >> 10) & 0x3FFU) >> 2);
+                        uint8_t c2 = (uint8_t)(((v >> 20) & 0x3FFU) >> 2);
+                        row_rgb[x * 3 + 0] = is_abgr10 ? c0 : c2;
+                        row_rgb[x * 3 + 1] = c1;
+                        row_rgb[x * 3 + 2] = is_abgr10 ? c2 : c0;
+                     }
+                  } else {
+                     for (uint32_t x = 0; x < w; x++) {
+                        row_rgb[x * 3 + 0] = is_bgra ? src[x * 4 + 2] : src[x * 4 + 0];
+                        row_rgb[x * 3 + 1] = src[x * 4 + 1];
+                        row_rgb[x * 3 + 2] = is_bgra ? src[x * 4 + 0] : src[x * 4 + 2];
+                     }
+                  }
+                  fwrite(row_rgb, 1, (size_t)w * 3U, fp);
+               }
+               free(row_rgb);
+            }
+            fclose(fp);
+            fprintf(stderr, "[wsi-dump] Captured %ux%u (fmt=%d) -> /tmp/nvgpu_frame.ppm\n",
+                    w, h, (int)chain->vk_format);
+         } else if (fp) {
+            fclose(fp);
+         }
+      }
       wsi_metal_layer_blit_and_present(chain->blit_context,
          &image->drawable,
          image->base.cpu_map,
@@ -714,6 +849,27 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    } else {
       /* Blit is already recorded, just present now */
       wsi_metal_layer_present(&image->drawable);
+   }
+
+   if (s_fps_log) {
+      uint64_t t_now = os_time_get_nano();
+      uint64_t blit_ns = t_now - t_blit0;
+      static uint64_t s_win_start = 0, s_blit_sum = 0;
+      static uint32_t s_frames = 0;
+      if (s_win_start == 0) s_win_start = t_now;
+      s_frames++;
+      s_blit_sum += blit_ns;
+      uint64_t dt = t_now - s_win_start;
+      if (dt >= 2000000000ULL) {
+         double fps = (double)s_frames * 1e9 / (double)dt;
+         double avg_ms = (double)dt / (double)s_frames / 1e6;
+         double blit_ms = (double)s_blit_sum / (double)s_frames / 1e6;
+         fprintf(stderr, "[wsi-fps] %ux%u: %.1f FPS (%.2f ms/frame, metal_blit=%.2f ms, frames=%u)\n",
+                 chain->extent.width, chain->extent.height, fps, avg_ms, blit_ms, s_frames);
+         s_win_start = t_now;
+         s_frames = 0;
+         s_blit_sum = 0;
+      }
    }
 
    uint32_t width = 0u, height = 0u;
@@ -891,7 +1047,8 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    const bool opaque_composition =
       pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
    const bool immediate_mode =
-      pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+      pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+      pCreateInfo->presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
 
    /* Non-software implementations need to work around a Metal bug
     * when presenting through Metal4. This is accomplished through
@@ -943,11 +1100,19 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.wait_for_present = wsi_metal_swapchain_wait_for_present;
    chain->base.wait_for_present2 = wsi_metal_swapchain_wait_for_present;
    chain->base.set_hdr_metadata = wsi_metal_swapchain_set_hdr_metadata;
+   chain->base.set_timing_request = wsi_metal_set_timing_request;
+   chain->base.poll_timing_request = wsi_metal_poll_timing_request;
+   chain->base.poll_early_refresh = wsi_metal_poll_early_refresh;
+   chain->base.present_timing.time_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
    chain->base.image_count = num_images;
    chain->extent = pCreateInfo->imageExtent;
    chain->vk_format = pCreateInfo->imageFormat;
    chain->surface = metal_surface;
+   if (chain->base.present_timing.active) {
+      uint64_t dur = wsi_metal_layer_get_refresh_period_ns(metal_surface->pLayer);
+      wsi_swapchain_present_timing_update_refresh_rate(&chain->base, dur, dur, 0);
+   }
    chain->current_image_index = 0;
    chain->opaque_composition = opaque_composition;
 
