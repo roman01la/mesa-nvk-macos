@@ -96,6 +96,8 @@ enum vk_internal_build_type {
    VK_INTERNAL_BUILD_TYPE_PLOC,
    VK_INTERNAL_BUILD_TYPE_HPLOC,
    VK_INTERNAL_BUILD_TYPE_UPDATE,
+   /* Build IR leaves, then let the driver's encoder reuse the source topology. */
+   VK_INTERNAL_BUILD_TYPE_REFIT,
 };
 
 struct vk_build_config {

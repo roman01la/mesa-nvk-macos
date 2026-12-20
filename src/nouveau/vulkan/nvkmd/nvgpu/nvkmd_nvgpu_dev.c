@@ -5,6 +5,12 @@
 
 #include "nvkmd_nvgpu.h"
 #include "vk_log.h"
+#include <pthread.h>
+
+/* libnvgpu_compute opens a singleton. Never hand a second, independent
+ * allocator the first connection's address window. */
+static pthread_mutex_t domain_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct nvkmd_nvgpu_domain domain;
 
 VkResult
 nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
@@ -32,11 +38,9 @@ nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
                        "nvgpu_vk_open() failed (check NVGPUDirect.kext & firmware)");
    }
 
-   simple_mtx_init(&dev->heap_mutex, mtx_plain);
-
-   NVGPUVkDeviceInfo vk_info;
-   memset(&vk_info, 0, sizeof(vk_info));
-   nvgpu_vk_get_info(dev->nvgpu, &vk_info);
+   NVGPUVkDeviceInfo vk_info = {0};
+   if (nvgpu_vk_get_info(dev->nvgpu, &vk_info) != 0)
+      goto fail;
 
    uint64_t heap_start   = NVKMD_NVGPU_HEAP_START;
    uint64_t heap_end     = NVKMD_NVGPU_HEAP_END;
@@ -51,15 +55,32 @@ nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
       replay_start = heap_end;
       replay_end   = vk_info.client_va_base + vk_info.client_va_size;
    }
-   dev->replay_start = replay_start;
-   dev->replay_end   = replay_end;
-   dev->base.va_end  = MAX2(NVKMD_NVGPU_REPLAY_HEAP_END, replay_end);
-
-   util_vma_heap_init(&dev->heap, heap_start, heap_end - heap_start);
-   util_vma_heap_init(&dev->replay_heap, replay_start, replay_end - replay_start);
-
+   pthread_mutex_lock(&domain_lock);
+   if (!domain.refs) {
+      domain.ctx = dev->nvgpu;
+      domain.replay_start = replay_start;
+      domain.replay_end = replay_end;
+      simple_mtx_init(&domain.heap_mutex, mtx_plain);
+      util_vma_heap_init(&domain.heap, heap_start, heap_end - heap_start);
+      util_vma_heap_init(&domain.replay_heap, replay_start, replay_end - replay_start);
+   } else if (domain.ctx != dev->nvgpu || domain.replay_start != replay_start ||
+              domain.replay_end != replay_end) {
+      pthread_mutex_unlock(&domain_lock);
+      goto fail;
+   }
+   domain.refs++;
+   dev->domain = &domain;
+   pthread_mutex_unlock(&domain_lock);
+   dev->base.va_start = heap_start;
+   dev->base.va_end = replay_end;
    *dev_out = &dev->base;
    return VK_SUCCESS;
+
+fail:
+   nvgpu_vk_close(dev->nvgpu);
+   simple_mtx_destroy(&dev->base.mems_mutex);
+   FREE(dev);
+   return vk_error(log_obj, VK_ERROR_INITIALIZATION_FAILED);
 }
 
 static void
@@ -67,9 +88,15 @@ nvkmd_nvgpu_dev_destroy(struct nvkmd_dev *_dev)
 {
    struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
 
-   util_vma_heap_finish(&dev->heap);
-   util_vma_heap_finish(&dev->replay_heap);
-   simple_mtx_destroy(&dev->heap_mutex);
+   pthread_mutex_lock(&domain_lock);
+   assert(dev->domain == &domain && domain.refs);
+   if (--domain.refs == 0) {
+      util_vma_heap_finish(&domain.heap);
+      util_vma_heap_finish(&domain.replay_heap);
+      simple_mtx_destroy(&domain.heap_mutex);
+      domain.ctx = NULL;
+   }
+   pthread_mutex_unlock(&domain_lock);
    simple_mtx_destroy(&dev->base.mems_mutex);
 
    if (dev->nvgpu) {

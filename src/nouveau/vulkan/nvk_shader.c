@@ -85,6 +85,7 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
    return (no_cbufs ? 1 << 12 : 0)
       | (use_edb_buffer_views ? 1 << 13 : 0)
       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
+      | (pdev->gb205_ttu ? 1 << 15 : 0)
       | (nak_flags << 48);
 }
 
@@ -451,7 +452,7 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, nir_opt_ray_queries);
    NIR_PASS(_, nir, nir_opt_ray_query_ranges);
-   NIR_PASS(_, nir, nvk_nir_lower_ray_queries);
+   NIR_PASS(_, nir, nvk_nir_lower_ray_queries, pdev->gb205_ttu);
 
    if (nvk_use_bindless_cbuf(&pdev->info)) {
       /* On Turing+ where we have bindless cbufs, we use ACCESS_NON_UNIFORM to

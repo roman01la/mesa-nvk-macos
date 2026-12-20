@@ -45,11 +45,8 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
    align_B = MAX2(align_B, dev->base.pdev->bind_align_B);
    size_B = align64(size_B, align_B);
 
-   /* Placement policy for Apple Silicon + External RTX 5070:
-    * - DEVICE_LOCAL | HOST_VISIBLE (NVKMD_MEM_VRAM | NVKMD_MEM_CAN_MAP): try 256 MB
-    *   Write-Combining BAR1 direct GDDR7 VRAM first, falling back to 1 GB DART GART!
-    * - Pure GART or LOCAL|CAN_MAP: lives in 1 GB persistent coherent DART GART slab.
-    * - Pure DEVICE_LOCAL (without CAN_MAP): lives in 12 GB GDDR7 VRAM! */
+   /* A mappable VRAM request consumes the dedicated WC heap. Never
+    * silently charge a BAR allocation to the pinned system heap. */
    bool want_bar1 = (flags & NVKMD_MEM_VRAM) != 0 &&
                     (flags & NVKMD_MEM_CAN_MAP) != 0 &&
                     (flags & NVKMD_MEM_GART) == 0 &&
@@ -75,6 +72,10 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
       mem->is_bar1 = true;
       mem->is_gart = false;
       use_gart = false;
+   } else if ((flags & NVKMD_MEM_VRAM) && (flags & NVKMD_MEM_CAN_MAP) &&
+              !(dev->base.pdev->debug_flags & NVK_DEBUG_FORCE_GART)) {
+      FREE(mem);
+      return vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    } else if (use_gart) {
       mem->is_gart = true;
       if (nvgpu_vk_alloc_gart(dev->nvgpu, size_B, align_B,

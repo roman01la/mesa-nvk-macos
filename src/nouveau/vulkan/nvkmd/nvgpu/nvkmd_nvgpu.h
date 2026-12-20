@@ -32,16 +32,22 @@ struct nvkmd_nvgpu_pdev {
 
 NVKMD_DECL_SUBCLASS(pdev, nvgpu);
 
-struct nvkmd_nvgpu_dev {
-   struct nvkmd_dev base;
-
-   NVGPUContext *nvgpu;
-
+/* All logical devices sharing a broker connection see the same GPU VA
+ * space. Keep allocation and replay reservations in a common domain. */
+struct nvkmd_nvgpu_domain {
+   NVGPUContext *ctx;
+   uint32_t refs;
    simple_mtx_t heap_mutex;
    struct util_vma_heap heap;
    struct util_vma_heap replay_heap;
    uint64_t replay_start;
    uint64_t replay_end;
+};
+
+struct nvkmd_nvgpu_dev {
+   struct nvkmd_dev base;
+   NVGPUContext *nvgpu;
+   struct nvkmd_nvgpu_domain *domain;
 };
 
 NVKMD_DECL_SUBCLASS(dev, nvgpu);

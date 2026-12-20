@@ -9,17 +9,35 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use nv_push_rs::*;
 use nvidia_headers::classes::clc5b0::mthd as clc5b0;
 
+use crate::Result;
 use crate::ffi;
 use crate::ffi::{
-    _nvdec_h264_pic_s, nvk_cmd_buffer, nvk_image, nvk_image_view,
-    StdVideoDecodeH264PictureInfo, StdVideoH264SequenceParameterSet,
-    VkVideoBeginCodingInfoKHR, VkVideoReferenceSlotInfoKHR, VK_SUCCESS,
+    _nvdec_h264_pic_s, StdVideoDecodeH264PictureInfo,
+    StdVideoH264SequenceParameterSet, VK_SUCCESS, VkVideoBeginCodingInfoKHR,
+    VkVideoReferenceSlotInfoKHR, nvk_cmd_buffer, nvk_image, nvk_image_view,
 };
 use crate::nvk_cmd_buffer_push;
 use crate::util::vk_find_struct_const;
 use crate::video::align_u32;
 use crate::video::decode::VideoDecoder;
-use crate::Result;
+
+/// StdVideo supplies coefficients in scan order. NVDEC uses raster order.
+fn to_raster<const N: usize>(src: &[u8], dst: &mut [[u8; N]; N]) {
+    let mut i = 0;
+    for diagonal in 0..2 * N - 1 {
+        let first = diagonal.saturating_sub(N - 1);
+        let last = diagonal.min(N - 1);
+        for j in first..=last {
+            let y = if diagonal % 2 == 0 {
+                first + last - j
+            } else {
+                j
+            };
+            dst[y][diagonal - y] = src[i];
+            i += 1;
+        }
+    }
+}
 
 /// The type of picture being decoded.
 #[derive(Debug, Default, Clone, Copy)]
@@ -105,6 +123,13 @@ unsafe fn upload_bytes(
         if res != VK_SUCCESS {
             return Err(res);
         }
+        if ptr.is_null()
+            || addr == 0
+            || addr & 255 != 0
+            || addr > (1u64 << 40) - u64::from(size)
+        {
+            return Err(ffi::VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        }
         if let Some((src, len)) = data {
             std::ptr::copy_nonoverlapping(src, ptr.cast::<u8>(), len);
         }
@@ -116,7 +141,7 @@ unsafe fn upload_bytes(
 fn upload_to_the_gpu(
     cmd: &mut nvk_cmd_buffer,
     nvh264: &_nvdec_h264_pic_s,
-    slice_offsets: &[u32; 256],
+    slice_offsets: &[u32],
 ) -> Result<GpuBufferAddresses> {
     let pic_size: u32 = std::mem::size_of::<ffi::nvdec_h264_pic_s>()
         .try_into()
@@ -216,8 +241,6 @@ fn plane_layer_base(img: *mut nvk_image, plane: u8, layer: u32) -> u32 {
 pub(crate) struct Decoder {
     /// Data associated with each DPB picture (image view + array layer).
     slots: FxHashMap<SlotKey, FrameData>,
-    /// A counter for the frame number. Note that the hardware wants a u32.
-    frame_num: u32,
     /// The free picture slots, as a bitmask (bit `i` set means slot `i` is
     /// free).
     free_pic_slots: u32,
@@ -505,6 +528,12 @@ impl Decoder {
 }
 
 impl VideoDecoder for Decoder {
+    fn reset(&mut self) {
+        self.slots.clear();
+        self.free_pic_slots = 0x1ffff;
+        self.free_dpb_slots = 0xffff;
+    }
+
     fn begin(
         &mut self,
         _cmd: &mut nvk_cmd_buffer,
@@ -544,8 +573,27 @@ impl VideoDecoder for Decoder {
                 &mut pps_ptr,
             );
         }
+        if sps_ptr.is_null() || pps_ptr.is_null() {
+            return Err(ffi::VK_ERROR_INITIALIZATION_FAILED);
+        }
         let sps = unsafe { *sps_ptr };
         let pps = unsafe { *pps_ptr };
+        let extent = frame_info.dstPictureResource.codedExtent;
+        if sps.max_num_ref_frames > 16
+            || sps.bit_depth_luma_minus8 != 0
+            || sps.bit_depth_chroma_minus8 != 0
+            || sps.chroma_format_idc != 1
+            || sps.flags.frame_mbs_only_flag() == 0
+            || sps.pic_width_in_mbs_minus1 != extent.width.div_ceil(16) - 1
+            || sps.pic_height_in_map_units_minus1
+                != extent.height.div_ceil(16) - 1
+            || (sps.flags.seq_scaling_matrix_present_flag() != 0
+                && sps.pScalingLists.is_null())
+            || (pps.flags.pic_scaling_matrix_present_flag() != 0
+                && pps.pScalingLists.is_null())
+        {
+            return Err(ffi::VK_ERROR_FEATURE_NOT_PRESENT);
+        }
 
         // I do not know why the size of the coloc buffer is not passed to the hardware.
         let (_coloc_size, mbhist_size, history_size) =
@@ -673,15 +721,34 @@ impl VideoDecoder for Decoder {
             std_pic_info.PicOrderCnt[0]
         };
 
-        nvh264.WeightScale = [[[0x10; 4]; 4]; 6];
-        nvh264.WeightScale8x8 = [[[0x10; 8]; 8]; 2];
+        let mut lists: ffi::StdVideoH264ScalingLists =
+            unsafe { std::mem::zeroed() };
+        unsafe {
+            ffi::vk_video_derive_h264_scaling_list(&sps, &pps, &mut lists)
+        };
+        for (dst, src) in
+            nvh264.WeightScale.iter_mut().zip(&lists.ScalingList4x4)
+        {
+            to_raster(src, dst);
+        }
+        for (dst, src) in
+            nvh264.WeightScale8x8.iter_mut().zip(&lists.ScalingList8x8)
+        {
+            to_raster(src, dst);
+        }
 
         // NVDEC wants sliceCount+1 entries: the byte offset of each slice plus a
         // final entry marking the end of the last slice. Vulkan's pSliceOffsets
         // only has sliceCount entries (the slice starts), so reading index
         // [sliceCount] is out of bounds.
         let slice_count = usize::try_from(h264_pic_info.sliceCount).unwrap();
-        let mut slice_offsets = [0; 256];
+        if slice_count == 0
+            || slice_count >= 4096
+            || h264_pic_info.pSliceOffsets.is_null()
+        {
+            return Err(ffi::VK_ERROR_FEATURE_NOT_PRESENT);
+        }
+        let mut slice_offsets = vec![0; slice_count + 1];
         for i in 0..slice_count {
             slice_offsets[i] = unsafe { *h264_pic_info.pSliceOffsets.add(i) };
         }
@@ -750,7 +817,8 @@ impl VideoDecoder for Decoder {
             gptimer_on: 1,
             err_conceal_on: 1,
             mbtimer_on: 1,
-            error_frm_idx: self.frame_num % u32::from(sps.max_num_ref_frames),
+            error_frm_idx: u32::from(std_pic_info.frame_num)
+                % u32::from(sps.max_num_ref_frames.max(1)),
             ret_error: 0,
             ec_intra_frame_using_pslc: 0,
             all_intra_frame: 0,
@@ -766,7 +834,7 @@ impl VideoDecoder for Decoder {
         });
 
         push.push_mthd(clc5b0::SetPictureIndex {
-            index: self.frame_num,
+            index: std_pic_info.frame_num.into(),
         });
 
         push.push_mthd(clc5b0::SetSliceOffsetsBufOffset {
@@ -804,7 +872,6 @@ impl VideoDecoder for Decoder {
         });
 
         nvk_cmd_buffer_push(cmd, push);
-        self.frame_num = self.frame_num.wrapping_add(1);
 
         Ok(())
     }

@@ -31,6 +31,7 @@ struct nvk_queue_heap_state {
 };
 
 struct nvk_queue_slm_state {
+   struct nvk_retired_slm *retired;
    struct nvkmd_mem *mem;
    uint32_t bytes_per_warp;
    uint32_t bytes_per_tpc;

@@ -116,12 +116,14 @@ get_lower_sizes(struct glsl_cmat_description desc, unsigned m_gran,
 
    get_rowcol_gran(desc, m_gran, n_gran, k_gran, &row_gran, &col_gran);
 
-   /* A zero granularity leaves that dimension alone. */
-   if (desc.rows && row_gran && desc.rows != row_gran) {
+   /* A native fixed-size tile may be smaller than the flexible granularity
+    * (e.g. NAK supports K=8 for FP16 but splits flexible K in units of 16).
+    * Do not turn such a dimension into zero tiles. */
+   if (row_gran && desc.rows > row_gran) {
       split_rows = row_gran;
       assert(desc.rows % split_rows == 0);
    }
-   if (desc.cols && col_gran && desc.cols != col_gran) {
+   if (col_gran && desc.cols > col_gran) {
       split_cols = col_gran;
       assert(desc.cols % split_cols == 0);
    }

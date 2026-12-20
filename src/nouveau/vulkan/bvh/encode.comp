@@ -53,7 +53,8 @@ uint32_t dst_leaf_size(uint32_t geom_type)
 
 void main(void)
 {
-   uint32_t gid = gl_GlobalInvocationID.x;
+   uint32_t gid = gl_GlobalInvocationID.x +
+                  gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
 
    uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
    uint32_t leaf_count = args.leaf_node_count;
@@ -85,9 +86,20 @@ void main(void)
       }
 
       uint32_t inst_cnt = (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
-                          ? DEREF(args.header).active_leaf_count : 0u;
-      DEREF(hdr).compacted_size = args.output_bvh_size;
-      DEREF(hdr).serialization_size = 56u + inst_cnt * 8u + args.output_bvh_size;
+                          ? leaf_count : 0u;
+      /* Keep the whole leaf array. Inactive instances need stable indices
+       * when the application replaces the serialized BLAS references. */
+      uint32_t compact_size = dst_leaves_offset + leaf_count * dst_lsize +
+                              NVK_BVH_NODE_PREFETCH_SIZE;
+      DEREF(hdr).ttu_offset = args.ttu_offset;
+      DEREF(hdr).ttu_root = 0u;
+      DEREF(hdr).ttu_invalid =
+         uint(args.ttu_offset == 0u || DEREF(args.header).active_leaf_count != leaf_count);
+      DEREF(hdr).ttu_leaf_count = leaf_count;
+      if (args.ttu_offset != 0u)
+         compact_size = args.output_bvh_size;
+      DEREF(hdr).compacted_size = compact_size;
+      DEREF(hdr).serialization_size = 56u + inst_cnt * 8u + compact_size;
       DEREF(hdr).instance_count = inst_cnt;
       DEREF(hdr).leaf_nodes_offset = dst_leaves_offset;
    }

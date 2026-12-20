@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+// Regenerate with glslangValidator -V --target-env vulkan1.2 --vn nvk_optical_flow_spv nvk_optical_flow.comp -o nvk_optical_flow_spv.h
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D current;
+layout(binding = 1) uniform sampler2D reference;
+layout(binding = 2, rg16i) writeonly uniform iimage2D flow;
+layout(binding = 3, r8ui) writeonly uniform uimage2D cost;
+layout(binding = 4, rg16i) readonly uniform iimage2D hints;
+layout(push_constant) uniform Params {
+   ivec2 extent;
+   int grid;
+   uint has_cost;
+   ivec2 flow_size;
+   int radius;
+   uint has_hint;
+   uint monochrome;
+} pc;
+
+float luma(vec3 rgb)
+{
+   return pc.monochrome != 0 ? rgb.r : dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Overlap support windows on dense grids so a 1x1 vector is not determined
+// by just one pixel. Both samplers clamp at the session boundaries.
+float sad(ivec2 origin, vec2 offset)
+{
+   float error = 0;
+   for (int y = 0; y < 4; y++) {
+      for (int x = 0; x < 4; x++) {
+         vec2 p = origin + ivec2(x, y) + vec2(0.5);
+         float a = luma(textureLod(current, p / pc.extent, 0).rgb);
+         float b = luma(textureLod(reference, (p + offset) / pc.extent, 0).rgb);
+         error += abs(a - b);
+      }
+   }
+   return error;
+}
+
+void main()
+{
+   ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+   if (any(greaterThanEqual(cell, pc.flow_size)))
+      return;
+
+   ivec2 pixel = cell * pc.grid;
+   ivec2 origin = pixel - ivec2((4 - pc.grid) / 2);
+   vec2 best = vec2(0);
+   if (pc.has_hint != 0)
+      best = vec2(imageLoad(hints, pixel / 4).xy) / 32.0;
+   float minimum = sad(origin, best);
+   if (pc.has_hint != 0) {
+      // Prefer the supplied motion on ties, but allow a bad hint to lose.
+      float stationary = sad(origin, vec2(0));
+      if (stationary < minimum) {
+         best = vec2(0);
+         minimum = stationary;
+      }
+   }
+
+   // Coarse-to-fine search. Medium and slow presets also refine to
+   // fractional-pixel positions by bilinear sampling of the reference.
+   float last = pc.radius == 4 ? 1.0 : pc.radius == 8 ? 0.5 : 0.25;
+   for (float stepSize = float(pc.radius) * 0.5;
+        stepSize >= last && minimum > 0; stepSize *= 0.5) {
+      vec2 center = best;
+      for (int y = -1; y <= 1; y++) {
+         for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0)
+               continue;
+            vec2 candidate = center + stepSize * vec2(x, y);
+            if (any(greaterThan(abs(candidate), vec2(pc.extent))) ||
+                any(lessThan(candidate, vec2(-1024))) ||
+                any(greaterThan(candidate, vec2(32767.0 / 32.0))))
+               continue;
+            float error = sad(origin, candidate);
+            if (error < minimum) {
+               minimum = error;
+               best = candidate;
+            }
+         }
+      }
+   }
+
+   imageStore(flow, cell, ivec4(round(best * 32.0), 0, 0));
+   if (pc.has_cost != 0)
+      imageStore(cost, cell, uvec4(round(clamp(minimum / 16.0, 0, 1) * 255.0)));
+}

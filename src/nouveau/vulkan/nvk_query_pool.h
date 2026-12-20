@@ -55,4 +55,11 @@ struct nvk_query_pool {
 VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
 
+struct nvk_cmd_buffer;
+
+uint64_t nvk_query_report_addr(struct nvk_query_pool *pool, uint32_t query);
+void nvk_cmd_mark_queries_available(struct nvk_cmd_buffer *cmd,
+                                    struct nvk_query_pool *pool,
+                                    uint32_t first_index, uint32_t num_queries);
+
 #endif /* NVK_QUERY_POOL_H */

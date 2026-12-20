@@ -406,7 +406,7 @@ nvk_GetImageViewHandleNVX(VkDevice _device,
       desc.image_index = view->planes[0].storage.desc_index;
       memcpy(&handle, &desc, sizeof(uint32_t));
    } else {
-      struct nvk_sampled_image_descriptor desc;
+      struct nvk_sampled_image_descriptor desc = {0};
       STATIC_ASSERT(sizeof(desc) == sizeof(handle));
 
       desc.image_index = view->planes[0].sampled.desc_index;
@@ -417,6 +417,23 @@ nvk_GetImageViewHandleNVX(VkDevice _device,
       memcpy(&handle, &desc, sizeof(uint32_t));
    }
 
+   return handle;
+}
+
+/* Use the same TIC/TSC layout as sampled-image descriptors and the
+ * combined-image form of GetImageViewHandleNVX. */
+VKAPI_ATTR uint64_t VKAPI_CALL
+nvk_GetDeviceCombinedImageSamplerIndexNVX(VkDevice device,
+                                           uint64_t imageViewIndex,
+                                           uint64_t samplerIndex)
+{
+   const struct nvk_sampled_image_descriptor desc = {
+      .image_index = imageViewIndex,
+      .sampler_index = samplerIndex,
+   };
+   uint32_t handle;
+   STATIC_ASSERT(sizeof(desc) == sizeof(handle));
+   memcpy(&handle, &desc, sizeof(handle));
    return handle;
 }
 

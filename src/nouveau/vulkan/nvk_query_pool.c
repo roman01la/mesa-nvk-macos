@@ -109,6 +109,12 @@ static uint32_t
 nvk_query_pool_report_count(const struct nvk_query_pool *pool)
 {
    switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+   case VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT:
+   case VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT:
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_TIMESTAMP:
@@ -134,6 +140,12 @@ vk_query_pool_statistics_counter_mask(const struct vk_query_pool *vk_pool)
    uint32_t result = 0;
 
    switch (vk_pool->query_type) {
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+   case VK_QUERY_TYPE_MICROMAP_COMPACTED_SIZE_EXT:
+   case VK_QUERY_TYPE_MICROMAP_SERIALIZATION_SIZE_EXT:
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
@@ -186,6 +198,16 @@ nvk_CreateQueryPool(VkDevice device,
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    struct nvk_query_pool *pool;
    VkResult result;
+
+   /* Reject unsupported query families before the common initializer consumes
+    * video-specific pNext data or a backend report switch is reached. */
+   switch (pCreateInfo->queryType) {
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
+   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   default:
+      break;
+   }
 
    pool = vk_query_pool_create(&dev->vk, pCreateInfo,
                                pAllocator, sizeof(*pool));
@@ -313,7 +335,7 @@ static uint64_t
 nvk_query_available_offset_B(struct nvk_query_pool *pool, uint32_t query)
 {
    assert(query < pool->vk.query_count);
-   return query * nvk_query_available_stride_B(pool);
+   return (uint64_t)query * nvk_query_available_stride_B(pool);
 }
 
 static uint64_t
@@ -332,10 +354,10 @@ static uint64_t
 nvk_query_report_offset_B(struct nvk_query_pool *pool, uint32_t query)
 {
    assert(query < pool->vk.query_count);
-   return pool->reports_start + query * pool->query_stride;
+   return pool->reports_start + (uint64_t)query * pool->query_stride;
 }
 
-static uint64_t
+uint64_t
 nvk_query_report_addr(struct nvk_query_pool *pool, uint32_t query)
 {
    return pool->mem->va->addr + nvk_query_report_offset_B(pool, query);
@@ -372,21 +394,33 @@ nvk_sync_queries_from_gpu(struct nvk_query_pool *pool,
 }
 
 /**
- * Goes through a series of consecutive query indices in the given pool,
- * setting all element values to 0 and emitting them as available.
+ * Release availability only after preceding report writes complete.
  */
-static void
-emit_zero_queries(struct nvk_cmd_buffer *cmd, struct nvk_query_pool *pool,
-                  uint32_t first_index, uint32_t num_queries)
+void
+nvk_cmd_mark_queries_available(struct nvk_cmd_buffer *cmd, struct nvk_query_pool *pool,
+                               uint32_t first_index, uint32_t num_queries)
 {
-   switch (pool->vk.query_type) {
-   case VK_QUERY_TYPE_OCCLUSION:
-   case VK_QUERY_TYPE_TIMESTAMP:
-   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
-      for (uint32_t i = 0; i < num_queries; i++) {
-         uint64_t addr = nvk_query_available_addr(pool, first_index + i);
-
+   /* Release on the engine that produced the report. Pipelined AS size
+    * copies require a DMA drain before a waiter can observe availability.
+    * A graphics release alone does not order these copy-engine writes. */
+   bool dma = nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90B5;
+   for (uint32_t i = 0; i < num_queries; i++) {
+      uint64_t addr = nvk_query_available_addr(pool, first_index + i);
+      if (dma) {
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
+         P_MTHD(p, NV90B5, SET_SEMAPHORE_A);
+         P_NV90B5_SET_SEMAPHORE_A(p, addr >> 32);
+         P_NV90B5_SET_SEMAPHORE_B(p, addr);
+         P_NV90B5_SET_SEMAPHORE_PAYLOAD(p, 1);
+         P_MTHD(p, NV90B5, LINE_LENGTH_IN);
+         P_NV90B5_LINE_LENGTH_IN(p, 0);
+         P_NV90B5_LINE_COUNT(p, 0);
+         P_IMMD(p, NV90B5, LAUNCH_DMA, {
+            .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
+            .semaphore_type = SEMAPHORE_TYPE_RELEASE_ONE_WORD_SEMAPHORE,
+            .flush_enable = FLUSH_ENABLE_TRUE,
+         });
+      } else {
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 5);
          P_MTHD(p, NV9097, SET_REPORT_SEMAPHORE_A);
          P_NV9097_SET_REPORT_SEMAPHORE_A(p, addr >> 32);
@@ -399,10 +433,6 @@ emit_zero_queries(struct nvk_cmd_buffer *cmd, struct nvk_query_pool *pool,
             .structure_size = STRUCTURE_SIZE_ONE_WORD,
          });
       }
-      break;
-   }
-   default:
-      UNREACHABLE("Unsupported query type");
    }
 }
 
@@ -593,7 +623,7 @@ nvk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       const uint32_t num_queries =
          util_bitcount(cmd->state.gfx.render.view_mask);
       if (num_queries > 1)
-         emit_zero_queries(cmd, pool, query + 1, num_queries - 1);
+         nvk_cmd_mark_queries_available(cmd, pool, query + 1, num_queries - 1);
    }
 }
 
@@ -1001,7 +1031,7 @@ nvk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
       const uint32_t num_queries =
          util_bitcount(cmd->state.gfx.render.view_mask);
       if (num_queries > 1)
-         emit_zero_queries(cmd, pool, query + 1, num_queries - 1);
+         nvk_cmd_mark_queries_available(cmd, pool, query + 1, num_queries - 1);
    }
 }
 

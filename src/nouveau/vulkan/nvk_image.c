@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "nvk_image.h"
+#include "nvk_optical_flow.h"
 
 #include "nvk_device.h"
 #include "nvk_instance.h"
@@ -133,8 +134,22 @@ nvk_get_image_format_features(const struct nvk_physical_device *pdev,
    const struct vk_format_ycbcr_info *ycbcr_info =
          vk_format_get_ycbcr_info(vk_format);
    if (ycbcr_info == NULL) {
-      return nvk_get_image_plane_format_features(pdev, vk_format, tiling,
-                                                 drm_format_mod);
+      VkFormatFeatureFlags2 features =
+         nvk_get_image_plane_format_features(pdev, vk_format, tiling, drm_format_mod);
+      if (pdev->vk.supported_extensions.table.NV_optical_flow &&
+          tiling == VK_IMAGE_TILING_OPTIMAL) {
+         const VkOpticalFlowUsageFlagsNV usage = nvk_optical_flow_usage(vk_format);
+         if ((usage & VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV) &&
+             (features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+            features |= VK_FORMAT_FEATURE_2_OPTICAL_FLOW_IMAGE_BIT_NV;
+         if ((usage & VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV) &&
+             (features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
+            features |= VK_FORMAT_FEATURE_2_OPTICAL_FLOW_VECTOR_BIT_NV;
+         if ((usage & VK_OPTICAL_FLOW_USAGE_COST_BIT_NV) &&
+             (features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
+            features |= VK_FORMAT_FEATURE_2_OPTICAL_FLOW_COST_BIT_NV;
+      }
+      return features;
    }
 
    /* For multi-plane, we get the feature flags of each plane separately,
@@ -186,12 +201,17 @@ nvk_get_image_format_features(const struct nvk_physical_device *pdev,
    if (cosited_chroma)
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
 
-   /* At least advertise support for NV12. This is incomplete. */
-   const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
-   if (vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
-       nvk_video_enabled(instance, &pdev->info)) {
+   const struct vk_device_extension_table *ext = &pdev->vk.supported_extensions;
+   const bool nv12 = vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+   const bool p010 = vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+   if ((nv12 && ext->KHR_video_decode_queue) ||
+       (p010 && (ext->KHR_video_decode_h265 || ext->KHR_video_decode_av1))) {
       features |= VK_FORMAT_FEATURE_VIDEO_DECODE_OUTPUT_BIT_KHR;
       features |= VK_FORMAT_FEATURE_VIDEO_DECODE_DPB_BIT_KHR;
+   }
+   if ((nv12 || p010) && ext->KHR_video_encode_queue) {
+      features |= VK_FORMAT_FEATURE_VIDEO_ENCODE_INPUT_BIT_KHR;
+      features |= VK_FORMAT_FEATURE_VIDEO_ENCODE_DPB_BIT_KHR;
    }
 
    return features;
@@ -397,6 +417,15 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
             pdev, plane_format, pImageFormatInfo->tiling, drm_format_mod);
       }
    }
+
+   const VkOpticalFlowImageFormatInfoNV *flow =
+      vk_find_struct_const(pImageFormatInfo->pNext, OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV);
+   if (flow && flow->usage &&
+       (!pdev->vk.supported_extensions.table.NV_optical_flow ||
+        pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
+        pImageFormatInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
+        (flow->usage & ~nvk_optical_flow_usage(pImageFormatInfo->format))))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -872,6 +901,17 @@ nvk_image_init(struct nvk_device *dev,
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   /* Optical flow usage is supplied separately from VkImageUsageFlags.
+    * Request descriptors even for images created only for this operation. */
+   const VkOpticalFlowImageFormatInfoNV *flow =
+      vk_find_struct_const(pCreateInfo->pNext, OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV);
+   if (flow && flow->usage) {
+      if (flow->usage & VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV)
+         image->vk.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+      else
+         image->vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+   }
 
    nil_image_usage_flags usage = 0;
    if (image->vk.tiling == VK_IMAGE_TILING_LINEAR)

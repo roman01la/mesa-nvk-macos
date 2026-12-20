@@ -60,6 +60,7 @@ enum nvk_experimental {
 
    /* Enable video support */
    NVK_EXPERIMENTAL_VIDEO = 1ull << 2,
+   NVK_EXPERIMENTAL_LOW_LATENCY = 1ull << 3,
 };
 
 #endif /* NVK_DEBUG_H */

@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "nvk_omm.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer Bytes {
+   uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+   uint v[];
+};
+layout(push_constant, std430) uniform Args {
+   uint64_t src, dst, capacity, table, stride;
+   uint mode, count, geometry, index_size, base_triangle, pad;
+   uvec4 driver_uuid;
+   uvec4 compat_uuid;
+} pc;
+layout(local_size_x = 64) in;
+
+uint read_uint(uint64_t address, uint bytes)
+{
+   uint value = 0u;
+   for (uint i = 0u; i < bytes; i++)
+      value |= uint(Bytes(address).v[i]) << (8u * i);
+   return value;
+}
+
+// Header, then one canonical {offset, level | format << 16} per triangle,
+// then individually aligned variable-size blocks. Source blocks can be shared,
+// non-contiguous or in a different order from the triangle array.
+void gather_block(uint i)
+{
+   uint64_t desc = pc.table + i * pc.stride;
+   uint packed_desc = read_uint(desc + 4u, 4u);
+   uint level = packed_desc & 0xffffu;
+   uint format = packed_desc >> 16;
+   if (level > 12u || (format != 1u && format != 2u))
+      return;
+   uint bytes = ((1u << (2u * level)) * format + 7u) / 8u;
+   uint padded = (bytes + 7u) & ~7u;
+   Words dst = Words(pc.dst);
+   uint offset = atomicAdd(dst.v[8], padded);
+   if (uint64_t(offset) + padded > pc.capacity)
+      return;
+
+   dst.v[16 + i * 2] = offset;
+   dst.v[17 + i * 2] = packed_desc;
+   Bytes src = Bytes(pc.src + read_uint(desc, 4u));
+   Bytes payload = Bytes(pc.dst + offset);
+   for (uint j = 0; j < bytes; j++)
+      payload.v[j] = src.v[j];
+   for (uint j = bytes; j < padded; j++)
+      payload.v[j] = uint8_t(0);
+}
+
+// Only level-zero attachment is supported. Do not classify mixed subtriangles
+// by sampling a word of their compressed data.
+void apply_block(uint i)
+{
+   Words dst = Words(pc.dst);
+   uint base = dst.v[9] / 4u + i * 12u;
+   uint flags = dst.v[base + 11u];
+   if ((flags & 0xffffffu) != pc.geometry)
+      return;
+
+   uint prim = dst.v[base + 10u];
+   uint index = prim;
+   if (pc.index_size != 0u) {
+      index = read_uint(pc.table + prim * pc.stride, pc.index_size);
+      if (pc.index_size == 2u && index >= 0xfffcu)
+         index |= 0xffff0000u;
+   }
+   uint state;
+   if (index >= 0xfffffffcu) {
+      state = ~index;
+   } else {
+      Words mm = Words(pc.src);
+      if (pc.src == 0ul || mm.v[0] != NVK_OMM_MAGIC ||
+          index + pc.base_triangle < index || index + pc.base_triangle >= mm.v[6])
+         return;
+      uint slot = 16u + 2u * (pc.base_triangle + index);
+      uint desc = mm.v[slot + 1u];
+      uint offset = mm.v[slot];
+      if ((desc & 0xffffu) != 0u || offset >= mm.v[2])
+         return;
+      state = uint(Bytes(pc.src + offset).v[0]) & (desc == 0x10000u ? 1u : 3u);
+   }
+   flags &= ~((1u << 27u) | (1u << 31u));
+   if (state == 0u)
+      flags |= 1u << 27u;
+   if (state == 1u)
+      flags |= 1u << 31u;
+   dst.v[base + 11u] = flags;
+}
+
+void restore(uint first, uint step)
+{
+   Words src = Words(pc.src);
+   uint bytes = src.v[10];
+   for (uint i = 0; i < 4; i++)
+      if (src.v[i] != pc.driver_uuid[i] || src.v[i + 4] != pc.compat_uuid[i])
+         return;
+   if (src.v[11] != 0u || bytes < NVK_OMM_HEADER_SIZE || bytes > pc.capacity ||
+       bytes % 8u != 0u || src.v[8] != bytes + NVK_OMM_SERIAL_HEADER_SIZE ||
+       src.v[9] != 0u || src.v[12] != NVK_OMM_MAGIC)
+      return;
+   Words dst = Words(pc.dst);
+   for (uint i = first; i < bytes / 4u; i += step)
+      dst.v[i] = src.v[12 + i];
+}
+
+void main()
+{
+   uint step = gl_NumWorkGroups.x * 64u;
+   uint first = gl_GlobalInvocationID.x;
+   if (pc.mode == NVK_OMM_DESERIALIZE) {
+      restore(first, step);
+      return;
+   }
+   for (uint i = first; i < pc.count; i += step) {
+      if (pc.mode == NVK_OMM_BUILD)
+         gather_block(i);
+      else
+         apply_block(i);
+   }
+}

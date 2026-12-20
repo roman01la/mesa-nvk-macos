@@ -17,39 +17,40 @@ alloc_heap_addr(struct nvkmd_nvgpu_dev *dev,
                 uint64_t fixed_addr, uint64_t *addr_out)
 {
    VkResult result = VK_SUCCESS;
-   simple_mtx_lock(&dev->heap_mutex);
+   simple_mtx_lock(&dev->domain->heap_mutex);
 
    if (flags & NVKMD_VA_ALLOC_FIXED) {
       assert(flags & NVKMD_VA_REPLAY);
-      if (fixed_addr < dev->replay_start ||
-          fixed_addr >= dev->replay_end) {
+      if (fixed_addr < dev->domain->replay_start ||
+          fixed_addr >= dev->domain->replay_end ||
+          size_B > dev->domain->replay_end - fixed_addr) {
          result = vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
                             "Capture address 0x%" PRIx64 " outside replay heap",
                             fixed_addr);
       } else if (fixed_addr & (align_B - 1)) {
          result = vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
                             "Unaligned capture address 0x%" PRIx64, fixed_addr);
-      } else if (!util_vma_heap_alloc_addr(&dev->replay_heap, fixed_addr, size_B)) {
+      } else if (!util_vma_heap_alloc_addr(&dev->domain->replay_heap, fixed_addr, size_B)) {
          result = vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
                             "Replay address collision 0x%" PRIx64, fixed_addr);
       } else {
          *addr_out = fixed_addr;
       }
    } else if (flags & NVKMD_VA_REPLAY) {
-      *addr_out = util_vma_heap_alloc(&dev->replay_heap, size_B, align_B);
+      *addr_out = util_vma_heap_alloc(&dev->domain->replay_heap, size_B, align_B);
       if (*addr_out == 0) {
          fprintf(stderr, "[nvk-va] replay_heap OOM (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
          result = vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
    } else {
-      *addr_out = util_vma_heap_alloc(&dev->heap, size_B, align_B);
+      *addr_out = util_vma_heap_alloc(&dev->domain->heap, size_B, align_B);
       if (*addr_out == 0) {
          fprintf(stderr, "[nvk-va] main heap OOM (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
          result = vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
    }
 
-   simple_mtx_unlock(&dev->heap_mutex);
+   simple_mtx_unlock(&dev->domain->heap_mutex);
    return result;
 }
 
@@ -58,12 +59,12 @@ free_heap_addr(struct nvkmd_nvgpu_dev *dev,
                enum nvkmd_va_flags flags,
                uint64_t addr, uint64_t size_B)
 {
-   simple_mtx_lock(&dev->heap_mutex);
+   simple_mtx_lock(&dev->domain->heap_mutex);
    if (flags & NVKMD_VA_REPLAY)
-      util_vma_heap_free(&dev->replay_heap, addr, size_B);
+      util_vma_heap_free(&dev->domain->replay_heap, addr, size_B);
    else
-      util_vma_heap_free(&dev->heap, addr, size_B);
-   simple_mtx_unlock(&dev->heap_mutex);
+      util_vma_heap_free(&dev->domain->heap, addr, size_B);
+   simple_mtx_unlock(&dev->domain->heap_mutex);
 }
 
 VkResult

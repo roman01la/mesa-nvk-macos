@@ -13,6 +13,7 @@
 #include "vk_device.h"
 #include "vk_physical_device.h"
 #include "vk_queue.h"
+#include "vk_util.h"
 
 #define MAX_FRAMES      8
 #define MAX_SUBMISSIONS 256
@@ -79,9 +80,10 @@ vk_frame_pacer_calibrate(struct vk_frame_pacer *frame_pacer)
     * is taken after the device timestamp and only once.
     */
    VkResult result = vk_device_get_timestamp(device, VK_TIME_DOMAIN_DEVICE_KHR, &device_ts);
-   vk_device_get_timestamp(device, device->calibrate_time_domain, &host_ts);
+   if (vk_device_get_timestamp(device, device->calibrate_time_domain, &host_ts) != VK_SUCCESS)
+      return;
 
-   if (result == VK_SUCCESS) {
+   if (result == VK_SUCCESS && device_ts) {
       /* In order to avoid variance, instead of simply using the new device_ts,
        * we take a moving average over the predicted new device_ts and the
        * measured device_ts.
@@ -120,6 +122,19 @@ union_length(struct gpu_interval *intervals, unsigned count)
    return length;
 }
 
+static uint64_t
+frame_pacer_host_ns(const struct vk_frame_pacer *pacer, uint64_t gpu_ts)
+{
+   /* A completed frame may predate the last calibration. Keep the offset
+    * signed before scaling it by the device timestamp period. */
+   const int64_t ticks = (int64_t)(gpu_ts - pacer->calibration.base_device_ts);
+   const double offset = (double)ticks * pacer->calibration.timestamp_period;
+   if (!(offset > -(double)pacer->calibration.base_host_ts &&
+         offset < (double)INT64_MAX))
+      return 0;
+   return pacer->calibration.base_host_ts + (int64_t)offset;
+}
+
 static bool
 evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *frame,
                uint64_t timeout)
@@ -133,12 +148,17 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
    hash_table_foreach(&frame_pacer->queues, entry) {
       queue_context *queue_ctx = entry->data;
 
+      /* A failed submission rolls back its query reservation and signal
+       * while holding this queue's lock. Wait only for committed work. */
+      ringbuffer_lock(queue_ctx->queries);
+      const uint64_t value = queue_ctx->signal_value[frame_idx];
+      ringbuffer_unlock(queue_ctx->queries);
       /* Wait for the timeline semaphore of the frame to be signaled. */
       struct VkSemaphoreWaitInfo wait_info = {
          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
          .semaphoreCount = 1,
          .pSemaphores = &queue_ctx->semaphore,
-         .pValues = &queue_ctx->signal_value[frame_idx],
+         .pValues = &value,
       };
       VkResult res = device->dispatch_table.WaitSemaphores(_device, &wait_info, timeout);
 
@@ -146,7 +166,8 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
          return false;
    }
 
-   uint64_t cpu_start_time = UINT64_MAX;
+   uint64_t gpu_start_time = UINT64_MAX;
+   bool measurements_valid = true;
    uint64_t gpu_end_time = 0;
    unsigned num_intervals = 0;
    int64_t min_delay = INT64_MAX;
@@ -167,18 +188,21 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
          /* Retrieve timestamp results from this queue. */
          VkResult res = device->dispatch_table.GetQueryPoolResults(
             _device, queue_ctx->queryPool, query_idx, num_timestamps,
-            sizeof(struct query) * num_timestamps, &query_begin->gpu_ts, sizeof(struct query),
+            sizeof(struct query) * (num_timestamps - 1) + sizeof(query_begin->gpu_ts),
+            &query_begin->gpu_ts, sizeof(struct query),
             VK_QUERY_RESULT_64_BIT);
-         assert(res == VK_SUCCESS);
-
-         cpu_start_time = MIN2(cpu_start_time, query_begin->submit_ts);
+         if (res != VK_SUCCESS)
+            measurements_valid = false;
 
          for (unsigned i = 0; i < num_timestamps; i += 2) {
-            /* Calibrate GPU begin timestamp. */
-            uint64_t begin_gpu_ts =
-               frame_pacer->calibration.base_host_ts +
-               (uint64_t)((double)(query_begin->gpu_ts - frame_pacer->calibration.base_device_ts) *
-                          (double)frame_pacer->calibration.timestamp_period);
+            struct query *query_end = ringbuffer_next(queue_ctx->queries, query_begin);
+            if (!measurements_valid || query_end->gpu_ts < query_begin->gpu_ts) {
+               measurements_valid = false;
+               query_begin = ringbuffer_next(queue_ctx->queries, query_end);
+               continue;
+            }
+            uint64_t begin_gpu_ts = frame_pacer_host_ns(frame_pacer, query_begin->gpu_ts);
+            gpu_start_time = MIN2(gpu_start_time, begin_gpu_ts);
 
             /* This value might be negative due to timestamp inaccuracies. */
             int64_t submission_delay = begin_gpu_ts - query_begin->submit_ts;
@@ -187,7 +211,6 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
                min_delay = MIN2(min_delay, submission_delay);
 
             /* Even timestamps mark the begin and odd timestamps mark the end of each submission. */
-            struct query *query_end = ringbuffer_next(queue_ctx->queries, query_begin);
             frame_pacer->intervals[num_intervals++] = (struct gpu_interval){
                .begin = query_begin->gpu_ts,
                .end = query_end->gpu_ts,
@@ -214,17 +237,19 @@ evaluate_frame(struct vk_frame_pacer *frame_pacer, struct vk_frame_time_info *fr
 
             ringbuffer_free_n(queue_ctx->queries, num_timestamps);
          }
+         queue_ctx->num_submits[frame_idx] -= num_timestamps / 2;
          ringbuffer_unlock(queue_ctx->queries);
 
          /* Process the remaining timestamps if any. */
-         queue_ctx->num_submits[frame_idx] -= num_timestamps / 2;
          num_timestamps = queue_ctx->num_submits[frame_idx] * 2;
       }
       assert(queue_ctx->num_submits[frame_idx] == 0);
    }
 
    /* Populate vk_frame_time_info. */
-   if (gpu_end_time) {
+   if (measurements_valid && gpu_end_time && gpu_start_time) {
+      frame->gpu_start_ns = gpu_start_time;
+      frame->gpu_end_ns = frame_pacer_host_ns(frame_pacer, gpu_end_time);
       frame->frame_time = (double)union_length(frame_pacer->intervals, num_intervals) *
                           (double)frame_pacer->calibration.timestamp_period;
       /* Cap the measured frame time at 10 FPS, in order to keep the application
@@ -307,7 +332,9 @@ get_timestamp_queries(struct vk_frame_pacer *frame_pacer, struct queue_context *
                       VkCommandBuffer timestamps[2], VkSemaphoreSubmitInfo *semaphore_info)
 {
    uint64_t now;
-   vk_device_get_timestamp(frame_pacer->device, frame_pacer->device->calibrate_time_domain, &now);
+   if (vk_device_get_timestamp(frame_pacer->device, frame_pacer->device->calibrate_time_domain,
+                               &now) != VK_SUCCESS)
+      return false;
 
    uint32_t frame_idx = ringbuffer_index(frame_pacer->frames, frame_pacer->active_frame);
    struct query *query = NULL;
@@ -488,6 +515,7 @@ frame_pacer_QueueSubmit2(VkQueue _queue, uint32_t submitCount, const VkSubmitInf
 
    /* Get timestamp commandbuffers. */
    VkCommandBuffer timestamps[2];
+   const uint64_t old_signal = queue_ctx->signal_value[frame_idx];
    VkSemaphoreSubmitInfo semaphore_info;
    if (!need_query || !get_timestamp_queries(frame_pacer, queue_ctx, timestamps, &semaphore_info)) {
       ringbuffer_unlock(queue_ctx->queries);
@@ -495,25 +523,18 @@ frame_pacer_QueueSubmit2(VkQueue _queue, uint32_t submitCount, const VkSubmitInf
       return frame_pacer->queue_submit2(_queue, submitCount, pSubmits, fence);
    }
 
-   /* End critical section for externally synchronized queues:
-    * As we incremented the timeline semaphore value, we know for sure that the frame_pacer
-    * won't be disabled until this submission completed and got signalled. Thus, it's safe
-    * to use the semaphore without synchronization.
-    */
-   if (!(queue->flags & VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR))
-      ringbuffer_unlock(queue_ctx->queries);
+   /* Hold just the per-queue lock through submission. Otherwise the frame
+    * evaluator could wait forever for a signal from a failed submit. */
    ringbuffer_unlock(frame_pacer->frames);
-
-   /* Submit with added timestamp query commandbuffers. */
    VkResult res = frame_pacer_submit(frame_pacer, _queue, submitCount, pSubmits, fence,
                                      early_submit, first, timestamps, &semaphore_info);
-
-   /* For internally synchronized queues, make sure that the submissions are kept
-    * in-order, so that the semaphore can't get destroyed before the submission
-    * completed.
-    */
-   if (queue->flags & VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR)
-      ringbuffer_unlock(queue_ctx->queries);
+   if (res != VK_SUCCESS) {
+      queue_ctx->signal_value[frame_idx] = old_signal;
+      queue_ctx->num_submits[frame_idx]--;
+      queue_ctx->queries.head = (queue_ctx->queries.head + MAX_QUERIES - 2) % MAX_QUERIES;
+      queue_ctx->queries.size -= 2;
+   }
+   ringbuffer_unlock(queue_ctx->queries);
 
    return res;
 }
@@ -540,13 +561,22 @@ frame_pacer_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo
          if (entry)
             p_atomic_set(&((queue_context *)entry->data)->latency_sensitive, true);
 
+         struct vk_frame_time_info *completed = frame_pacer->active_frame;
+         if (completed && pPresentInfo->swapchainCount == 1) {
+            const VkPresentIdKHR *ids = vk_find_struct_const(pPresentInfo->pNext, PRESENT_ID_KHR);
+            const VkPresentId2KHR *ids2 = vk_find_struct_const(pPresentInfo->pNext, PRESENT_ID_2_KHR);
+            completed->swapchain = pPresentInfo->pSwapchains[0];
+            if (ids2 && ids2->swapchainCount && ids2->pPresentIds)
+               completed->present_id = ids2->pPresentIds[0];
+            else if (ids && ids->swapchainCount && ids->pPresentIds)
+               completed->present_id = ids->pPresentIds[0];
+         }
+
          /* Initialize new frame. */
          if (p_atomic_read(&frame_pacer->enabled)) {
             struct vk_frame_time_info *frame = ringbuffer_alloc(frame_pacer->frames);
-            if (frame) {
-               frame->frame_time = 0;
-               frame->min_delay = 0;
-            }
+            if (frame)
+               *frame = (struct vk_frame_time_info){0};
             frame_pacer->active_frame = frame;
          }
       }
@@ -689,14 +719,27 @@ finish_queue_context(struct hash_entry *entry)
 }
 
 void
+vk_frame_pacer_mark_latency_queue(struct vk_frame_pacer *frame_pacer, VkQueue target)
+{
+   unsigned idx = 0;
+   list_for_each_entry(struct vk_queue, queue, &frame_pacer->device->queues, link) {
+      if (queue == vk_queue_from_handle(target)) {
+         p_atomic_set(&frame_pacer->queue_ctx_data[idx].latency_sensitive, true);
+         return;
+      }
+      idx++;
+   }
+}
+
+VkResult
 vk_frame_pacer_enable(struct vk_frame_pacer *frame_pacer)
 {
    if (p_atomic_read(&frame_pacer->enabled))
-      return;
+      return VK_SUCCESS;
 
    if (frame_pacer->queues.entries) {
       p_atomic_set(&frame_pacer->enabled, true);
-      return;
+      return VK_SUCCESS;
    }
 
    /* Check Queue properties. */
@@ -712,28 +755,36 @@ vk_frame_pacer_enable(struct vk_frame_pacer *frame_pacer)
    unsigned idx = 0;
    list_for_each_entry(struct vk_queue, queue, &device->queues, link) {
       /* Only consider graphics and compute queues. */
+      queue_context *ctx = &frame_pacer->queue_ctx_data[idx++];
       unsigned index = queue->queue_family_index;
       if (index >= max_queue_family_count)
          continue;
       if (!(queue_properties[index].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
          continue;
 
-      assert(queue_properties[index].timestampValidBits == 64);
-      result = init_queue_context(device, &frame_pacer->queue_ctx_data[idx], index);
+      if (queue_properties[index].timestampValidBits != 64)
+         continue;
+      result = init_queue_context(device, ctx, index);
       if (result != VK_SUCCESS) {
          _mesa_hash_table_clear(&frame_pacer->queues, finish_queue_context);
-         return;
+         return result;
       }
-      _mesa_hash_table_insert(&frame_pacer->queues, queue, &frame_pacer->queue_ctx_data[idx++]);
+      _mesa_hash_table_insert(&frame_pacer->queues, queue, ctx);
    }
 
    /* Get calibrated timestamps. */
    result = vk_device_get_timestamp(device, VK_TIME_DOMAIN_DEVICE_KHR,
                                     &frame_pacer->calibration.base_device_ts);
-   vk_device_get_timestamp(device, device->calibrate_time_domain,
-                           &frame_pacer->calibration.base_host_ts);
-
+   if (result == VK_SUCCESS)
+      result = vk_device_get_timestamp(device, device->calibrate_time_domain,
+                                       &frame_pacer->calibration.base_host_ts);
+   if (result == VK_SUCCESS && (!frame_pacer->queues.entries ||
+                                !frame_pacer->calibration.base_device_ts))
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
+   if (result != VK_SUCCESS)
+      _mesa_hash_table_clear(&frame_pacer->queues, finish_queue_context);
    p_atomic_set(&frame_pacer->enabled, result == VK_SUCCESS);
+   return result;
 }
 
 void

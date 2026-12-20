@@ -10,6 +10,7 @@
  */
 
 #include "nvk_shader.h"
+#include "nvk_ttu_nir.h"
 #include "bvh/nvk_bvh_defines.h"
 
 #include "compiler/nir/nir_builder.h"
@@ -495,8 +496,106 @@ nvk_build_pop_stack(nir_builder *b, const struct nvk_ray_traversal_args *args)
    return nir_load_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr));
 }
 
+/* For dense opaque scenes traverse the entire TLAS on the TTU. For mixed or
+ * large scenes the existing software TLAS can still skip traversal of an
+ * eligible BLAS by issuing one object-space TTU query against its wrapper.
+ * Both paths consume a whole subtree and resume at the existing stack.
+ */
+static void
+nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
+            const struct nvk_ray_flags *flags, nir_def *base, nir_def *node)
+{
+   const uint32_t allowed = SpvRayFlagsOpaqueKHRMask |
+      SpvRayFlagsTerminateOnFirstHitKHRMask | SpvRayFlagsSkipClosestHitShaderKHRMask |
+      SpvRayFlagsCullNoOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask;
+   nir_def *eligible = nir_iand(b, nir_ieq_imm(b, node, NVK_BVH_ROOT_NODE),
+                                  nir_ieq_imm(b, nir_iand_imm(b, args->flags, ~allowed), 0));
+   nir_push_if(b, nir_iand(b, eligible, nir_ine_imm(b, args->cull_mask, 0)));
+   {
+      nir_def *top = nir_ieq(b, base, args->root_bvh_base);
+      nir_def *inst_flags = nir_load_deref(b, args->vars.sbt_offset_and_flags);
+      nir_def *opaque = nir_bcsel(b, top, nir_imm_true(b),
+         nir_ior(b, flags->force_opaque,
+                 nir_test_mask(b, inst_flags, NVK_INSTANCE_NO_FORCE_NOT_OPAQUE)));
+      nir_def *root = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, ttu_root));
+      nir_def *size = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, compacted_size));
+      nir_def *valid = nir_ine_imm(b, root, 0);
+      valid = nir_iand(b, valid, nir_ieq_imm(b, nvk_load_node_data(b, base, NULL,
+                          offsetof(struct nvk_bvh_header, ttu_invalid)), 0));
+
+      nir_push_if(b, nir_iand(b, valid, opaque));
+      {
+         nir_def *off = nir_bcsel(b, top, root, nir_iadd_imm(b, size,
+            (int)NVK_TTU_WRAPPER_ROOT - (int)NVK_TTU_WRAPPER_SIZE));
+         nir_def *ptr = nir_iadd(b, base, nir_u2u64(b, off));
+         nir_def *tmax = nir_load_deref(b, args->vars.tmax);
+         const struct nvk_ttu_hit hit = nvk_ttu_trace(
+            b, ptr, nir_load_deref(b, args->vars.origin),
+            nir_load_deref(b, args->vars.dir), args->tmin, tmax);
+         nir_push_if(b, nir_inot(b, hit.hit));
+         nir_jump(b, nir_jump_continue);
+         nir_pop_if(b, NULL);
+
+         /* Bounds-check hardware IDs before deriving any global addresses.
+          * If the record or interval cannot be interpreted, replay this
+          * subtree using its original software root. */
+         nir_def *count = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, instance_count));
+         nir_def *ok = nir_ult(b, hit.instance, nir_bcsel(b, top, count, nir_imm_int(b, 1)));
+         ok = nir_iand(b, ok, hit.direct);
+         ok = nir_iand(b, ok, nir_flt(b, args->tmin, hit.t));
+         ok = nir_iand(b, ok, nir_flt(b, hit.t, tmax));
+         nir_push_if(b, ok);
+         {
+            nir_def *start = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, leaf_nodes_offset));
+            nir_def *rel = nir_iadd(b, start, nir_imul_imm(b, hit.instance, sizeof(struct nvk_bvh_instance_node)));
+            nir_def *inst = nir_bcsel(b, top, nir_iadd(b, base, nir_u2u64(b, rel)),
+                                      nir_load_deref(b, args->vars.instance_addr));
+            nir_def *blas = nir_load_global(b, 1, 64, inst, .align_mul = 8);
+            nir_def *n = nvk_load_node_data(b, blas, NULL, offsetof(struct nvk_bvh_header, ttu_leaf_count));
+            nir_push_if(b, nir_ult(b, hit.prim, n));
+            {
+               nir_def *leaves = nvk_load_node_data(b, blas, NULL, offsetof(struct nvk_bvh_header, leaf_nodes_offset));
+               nir_def *pos = nir_iadd(b, leaves, nir_imul_imm(b, hit.prim, sizeof(struct nvk_bvh_triangle_node)));
+               nir_def *tri = nir_iadd(b, blas, nir_u2u64(b, pos));
+               nir_def *sbt = nvk_load_node_data(b, inst, NULL, offsetof(struct nvk_bvh_instance_node, sbt_offset_and_flags));
+               nir_store_deref(b, args->vars.instance_addr, inst, 1);
+               nir_store_deref(b, args->vars.sbt_offset_and_flags, sbt, 1);
+
+               /* Reconstruct facing in object space. The distance's high
+                * bit has no verified Vulkan-facing convention on GB205. */
+               nir_def *matrix[3];
+               nvk_load_wto_matrix(b, inst, NULL, matrix);
+               nir_def *direction = nvk_mul_vec3_mat(b, args->dir, matrix, false);
+               nir_def *a = nvk_load_vertex_position(b, tri, 0);
+               nir_def *u = nir_fsub(b, nvk_load_vertex_position(b, tri, 1), a);
+               nir_def *v = nir_fsub(b, nvk_load_vertex_position(b, tri, 2), a);
+               nir_def *facing = nir_flt_imm(b, nir_fdot3(b, nir_cross3(b, u, v), direction), 0.0f);
+               struct nvk_triangle_intersection result = {
+                  .base = {
+                     .node_addr = tri,
+                     .primitive_id = nvk_load_node_data(b, tri, NULL, offsetof(struct nvk_bvh_triangle_node, primitive_id)),
+                     .geometry_id_and_flags = nvk_load_node_data(b, tri, NULL, offsetof(struct nvk_bvh_triangle_node, geometry_id_and_flags)),
+                     .opaque = nir_imm_true(b),
+                  },
+                  .t = hit.t,
+                  .barycentrics = hit.bary,
+                  .frontface = nir_ixor(b, facing, nir_test_mask(b, sbt, NVK_INSTANCE_TRIANGLE_FLIP_FACING)),
+               };
+               args->triangle_cb(b, &result, args, flags);
+               nir_jump(b, nir_jump_continue);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+}
+
 static nir_def *
-nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args)
+nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args,
+                        bool gb205_ttu)
 {
    nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "rq_incomplete");
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
@@ -553,7 +652,11 @@ nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *arg
       nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
       nir_store_deref(b, args->vars.current_node, nir_imm_int(b, NVK_BVH_INVALID_NODE), 0x1);
 
-      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base),
+      nir_def *base = nir_load_deref(b, args->vars.bvh_base);
+      if (gb205_ttu)
+         nvk_try_ttu(b, args, &ray_flags, base, bvh_node);
+
+      nir_def *node_addr = nir_iadd(b, base,
                                     nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
 
       nir_def *node_data[NVK_BVH_NODE_PREFETCH_SIZE / 4];
@@ -1045,7 +1148,8 @@ handle_candidate_triangle(nir_builder *b, struct nvk_triangle_intersection *inte
 }
 
 static nir_def *
-lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+                 bool gb205_ttu)
 {
    nir_variable *inv_dir =
       nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "rq_inv_dir");
@@ -1085,7 +1189,7 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 
    nir_push_if(b, rq_load_var(b, index, vars->incomplete));
    {
-      nir_def *incomplete = nvk_build_ray_traversal(b, &args);
+      nir_def *incomplete = nvk_build_ray_traversal(b, &args, gb205_ttu);
       rq_store_var(b, index, vars->incomplete,
                    nir_iand(b, rq_load_var(b, index, vars->incomplete), incomplete), 1);
    }
@@ -1095,7 +1199,7 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 }
 
 bool
-nvk_nir_lower_ray_queries(nir_shader *shader)
+nvk_nir_lower_ray_queries(nir_shader *shader, bool gb205_ttu)
 {
    bool progress = false;
    struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
@@ -1159,7 +1263,7 @@ nvk_nir_lower_ray_queries(nir_shader *shader)
                new_dest = lower_rq_load(&builder, index, intrinsic, vars);
                break;
             case nir_intrinsic_rq_proceed:
-               new_dest = lower_rq_proceed(&builder, index, vars);
+               new_dest = lower_rq_proceed(&builder, index, vars, gb205_ttu);
                break;
             case nir_intrinsic_rq_terminate:
                rq_store_var(&builder, index, vars->incomplete, nir_imm_false(&builder), 0x1);

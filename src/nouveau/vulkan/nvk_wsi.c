@@ -48,7 +48,8 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
    pdev->vk.wsi_device = &pdev->wsi_device;
 
 #ifdef __APPLE__
-   nvk_wsi_display_init(pdev);
+   if (pdev->vk.instance->enabled_extensions.KHR_display)
+      nvk_wsi_display_init(pdev);
 #endif
 
    return result;
@@ -58,7 +59,8 @@ void
 nvk_finish_wsi(struct nvk_physical_device *pdev)
 {
 #ifdef __APPLE__
-   nvk_wsi_display_finish(pdev);
+   if (pdev->vk.instance->enabled_extensions.KHR_display)
+      nvk_wsi_display_finish(pdev);
 #endif
    pdev->vk.wsi_device = NULL;
    wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);

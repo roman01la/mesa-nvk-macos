@@ -66,7 +66,7 @@ struct nvk_bvh_box_node {
 
 #define NVK_BVH_NODE_PREFETCH_SIZE 56u
 
-/* 40 bytes */
+/* 56 bytes, including the optional GB205 hardware layout descriptor. */
 struct nvk_bvh_header {
    vk_aabb bounds;
 
@@ -74,14 +74,43 @@ struct nvk_bvh_header {
    uint32_t serialization_size;
    uint32_t instance_count;
    uint32_t leaf_nodes_offset;
+
+   /* All offsets are relative to this header. A zero root selects the
+    * portable traversal, including when copying a relocated structure. */
+   uint32_t ttu_offset;
+   uint32_t ttu_root;
+   uint32_t ttu_invalid;
+   uint32_t ttu_leaf_count;
 };
 
-#define NVK_BVH_ROOT_NODE_OFFSET 40u
+/* For >12 leaves we have room for 12 counters and N-1 classification
+ * words in one retired 2*N word sort buffer. */
+#define NVK_TTU_LEVELS 11u
+#define NVK_TTU_CLASSIFY 0xffffffffu
+#define NVK_TTU_NODE_CAPACITY(n) ((n) <= 12u ? 1u : (((n) + 3u) / 4u + 12u))
+
+struct nvk_ttu_args {
+   VOID_REF bvh;
+   VOID_REF scratch;
+   uint32_t leaf_count;
+   uint32_t is_tlas;
+   uint32_t level;
+   uint32_t levels;
+};
+
+/* One identity TLAS enclosing each BLAS for hybrid traversal. */
+#define NVK_TTU_WRAPPER_SIZE 0x780u
+#define NVK_TTU_WRAPPER_ROOT 0x700u
+
+#define NVK_BVH_ROOT_NODE_OFFSET 56u
 #define NVK_BVH_ROOT_NODE        (NVK_BVH_ROOT_NODE_OFFSET | nvk_bvh_node_internal)
 #define NVK_BVH_INVALID_NODE     0xFFFFFFFFu
 
-#define NVK_MAX_TLAS_DEPTH 32u
-#define NVK_MAX_BLAS_DEPTH 32u
+/* LBVH splits on the 32-bit Morton key and, for duplicate keys, on
+ * the sorted leaf index. Both instance and primitive counts fit in 24
+ * bits. Traversal can have deferred siblings in both trees at once. */
+#define NVK_MAX_TLAS_DEPTH (32u + 24u)
+#define NVK_MAX_BLAS_DEPTH (32u + 24u)
 
 struct nvk_bvh_encode_args {
    VOID_REF intermediate_bvh;
@@ -90,7 +119,7 @@ struct nvk_bvh_encode_args {
    uint32_t output_bvh_size;
    uint32_t leaf_node_count;
    uint32_t geometry_type;
-   uint32_t pad;
+   uint32_t ttu_offset;
 };
 
 #ifdef VULKAN

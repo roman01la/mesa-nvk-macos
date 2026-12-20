@@ -9,6 +9,7 @@
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
 #include "vk_alloc.h"
+#include "util/os_time.h"
 
 #include "nv_push.h"
 #include "nv_push_cl90b5.h"
@@ -60,6 +61,9 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
                               uint64_t *time_point_out)
 {
    VkResult result;
+
+   if (vk_device_is_lost(&dev->vk))
+      return VK_ERROR_DEVICE_LOST;
 
    if (time_point_out != NULL)
       *time_point_out = queue->last_time_point;
@@ -114,8 +118,27 @@ nvk_upload_queue_sync_locked(struct nvk_device *dev,
    if (queue->last_time_point == 0)
       return VK_SUCCESS;
 
+#ifdef __APPLE__
+   /* The private upload channel never waits for an application signal.
+    * Give a slow batch a bounded channel drain before declaring loss.
+    * A completed drain alone does not prove the original signal landed. */
+   const uint64_t deadline = os_time_get_absolute_timeout(5000000000ull);
+   result = vk_sync_wait(&dev->vk, queue->stream.sync, queue->last_time_point,
+                         VK_SYNC_WAIT_COMPLETE, deadline);
+   if (result != VK_TIMEOUT)
+      return result;
+
+   if (nvkmd_ctx_sync(queue->ctx, &dev->vk.base) == VK_SUCCESS &&
+       vk_sync_wait(&dev->vk, queue->stream.sync, queue->last_time_point,
+                    VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS)
+      return VK_SUCCESS;
+
+   return vk_device_set_lost(&dev->vk, "upload timeline stalled at target %llu",
+                             (unsigned long long)queue->last_time_point);
+#else
    return vk_sync_wait(&dev->vk, queue->stream.sync, queue->last_time_point,
                        VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+#endif
 }
 
 VkResult
@@ -138,6 +161,9 @@ nvk_upload_queue_upload_locked(struct nvk_device *dev,
                                const void *src, size_t size)
 {
    VkResult result;
+
+   if (vk_device_is_lost(&dev->vk))
+      return VK_ERROR_DEVICE_LOST;
 
    assert(dst_addr % 4 == 0);
    assert(size % 4 == 0);
@@ -212,6 +238,9 @@ nvk_upload_queue_fill_locked(struct nvk_device *dev,
 {
    VkResult result;
 
+   if (vk_device_is_lost(&dev->vk))
+      return VK_ERROR_DEVICE_LOST;
+
    assert(dst_addr % 4 == 0);
    assert(size % 4 == 0);
 
@@ -233,7 +262,8 @@ nvk_upload_queue_fill_locked(struct nvk_device *dev,
          width_B = size;
          height = 1;
       }
-      assert(width_B * height <= size);
+      const uint64_t fill_B = (uint64_t)width_B * height;
+      assert(fill_B <= size);
 
       P_MTHD(p, NV90B5, OFFSET_OUT_UPPER);
       P_NV90B5_OFFSET_OUT_UPPER(p, dst_addr >> 32);
@@ -263,8 +293,8 @@ nvk_upload_queue_fill_locked(struct nvk_device *dev,
          .remap_enable = REMAP_ENABLE_TRUE,
       });
 
-      dst_addr += width_B * height;
-      size -= width_B * height;
+      dst_addr += fill_B;
+      size -= fill_B;
    }
 
    return VK_SUCCESS;

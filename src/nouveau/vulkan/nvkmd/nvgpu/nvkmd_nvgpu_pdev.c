@@ -21,7 +21,7 @@ nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
    if (nvgpu_vk_probe(&hw) != 0)
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
-   if (hw.pci_vendor_id != NVIDIA_VENDOR_ID)
+   if (hw.pci_vendor_id != NVIDIA_VENDOR_ID || hw.pci_device_id != 0x2f04)
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    struct nvkmd_nvgpu_pdev *pdev = CALLOC_STRUCT(nvkmd_nvgpu_pdev);
@@ -144,6 +144,12 @@ nvkmd_nvgpu_pdev_get_gart_budget(struct nvkmd_pdev *_pdev)
    return nvgpu_vk_get_gart_budget_active();
 }
 
+static uint64_t
+nvkmd_nvgpu_pdev_get_gart_available(struct nvkmd_pdev *pdev)
+{
+   return nvgpu_vk_get_gart_available_active();
+}
+
 static int
 nvkmd_nvgpu_pdev_get_drm_primary_fd(struct nvkmd_pdev *_pdev)
 {
@@ -156,6 +162,7 @@ const struct nvkmd_pdev_ops nvkmd_nvgpu_pdev_ops = {
    .get_vram_used = nvkmd_nvgpu_pdev_get_vram_used,
    .get_gart_used = nvkmd_nvgpu_pdev_get_gart_used,
    .get_gart_budget = nvkmd_nvgpu_pdev_get_gart_budget,
+   .get_gart_available = nvkmd_nvgpu_pdev_get_gart_available,
    .get_drm_primary_fd = nvkmd_nvgpu_pdev_get_drm_primary_fd,
    .create_dev = nvkmd_nvgpu_create_dev,
 };

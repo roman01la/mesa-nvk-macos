@@ -25,8 +25,9 @@ nvk_copy_queries(uint64_t pool_addr, uint available_stride,
 
    uint64_t dst_offset = dst_stride * (uint64_t)i;
 
-   for (uint r = 0; r < report_count; ++r) {
-      vk_write_query(dst_addr + dst_offset, r, flags, report[r * 2]);
+   if (write_results) {
+      for (uint r = 0; r < report_count; ++r)
+         vk_write_query(dst_addr + dst_offset, r, flags, report[r * 2]);
    }
 
    if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {

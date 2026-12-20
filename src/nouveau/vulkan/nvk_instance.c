@@ -57,10 +57,7 @@ static const struct vk_instance_extension_table instance_extensions = {
 #ifdef VK_USE_PLATFORM_METAL_EXT
    .EXT_metal_surface = true,
 #endif
-#ifdef __APPLE__
-   .KHR_display = true,
-   .KHR_get_display_properties2 = true,
-#endif
+   /* Direct macOS scanout needs a hardware flip and completion fence. */
 #ifndef VK_USE_PLATFORM_WIN32_KHR
    .EXT_headless_surface = true,
 #endif
@@ -113,6 +110,7 @@ nvk_init_experimental_flags(struct nvk_instance *instance)
       { "dlss", NVK_EXPERIMENTAL_DLSS },
       { "dlss_backwards_compat", NVK_EXPERIMENTAL_DLSS_BACK_COMPAT },
       { "video", NVK_EXPERIMENTAL_VIDEO },
+      { "low_latency", NVK_EXPERIMENTAL_LOW_LATENCY },
       { NULL, 0 },
    };
 

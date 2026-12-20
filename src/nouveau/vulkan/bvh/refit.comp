@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+#version 460
+
+#include "nvk_bvh_defines.h"
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform RefitArgs {
+   VOID_REF src;
+   VOID_REF ir;
+   REF(vk_ir_header) header;
+   uint leaf_count;
+   uint ir_stride;
+   uint src_stride;
+   uint pass;
+} pc;
+
+/* encode.comp reverses the order of the internal nodes. Use the inverse
+ * mapping here to preserve every packed child ID, even across many updates.
+ * NVK doesn't consume bvh_offset or flags, so use those scratch fields for
+ * a parent link and an arrival count respectively. */
+uint box_offset(uint index, uint count)
+{
+   return pc.leaf_count * pc.ir_stride + (count - 1u - index) * SIZEOF(vk_ir_box_node);
+}
+
+void unpack_box(uint index, uint count, uint leaves)
+{
+   REF(nvk_bvh_box_node) src = REF(nvk_bvh_box_node)(
+      OFFSET(pc.src, NVK_BVH_ROOT_NODE_OFFSET + index * SIZEOF(nvk_bvh_box_node)));
+   uint offset = box_offset(index, count);
+   REF(vk_ir_box_node) dst = REF(vk_ir_box_node)(OFFSET(pc.ir, offset));
+   uint ready = 2u;
+   for (uint c = 0u; c < 2u; ++c) {
+      uint child = DEREF(src).children[c];
+      uint addr = child & ~3u;
+      uint type = child & 3u;
+      uint id = VK_BVH_INVALID_NODE;
+      if (child != NVK_BVH_INVALID_NODE) {
+         if (type == nvk_bvh_node_internal) {
+            uint idx = (addr - NVK_BVH_ROOT_NODE_OFFSET) / SIZEOF(nvk_bvh_box_node);
+            uint next = box_offset(idx, count);
+            DEREF(REF(vk_ir_box_node)(OFFSET(pc.ir, next))).bvh_offset = offset;
+            id = next | vk_ir_node_internal;
+            --ready;
+         } else {
+            id = ((addr - leaves) / pc.src_stride * pc.ir_stride) | type;
+         }
+      }
+      DEREF(dst).children[c] = id;
+   }
+   DEREF(dst).flags = ready;
+   if (index == 0u) {
+      DEREF(dst).bvh_offset = VK_BVH_INVALID_NODE;
+      DEREF(pc.header).ir_internal_node_count = count;
+   }
+}
+
+void refit(uint offset)
+{
+   while (offset != VK_BVH_INVALID_NODE) {
+      REF(vk_ir_box_node) box = REF(vk_ir_box_node)(OFFSET(pc.ir, offset));
+      /* One arrival from this node's invocation and one per internal
+       * child. Only the final arrival merges the bounds and ascends. */
+      uint prev = atomicAdd(DEREF(box).flags, 1u, gl_ScopeQueueFamily,
+                            gl_StorageSemanticsBuffer,
+                            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                            gl_SemanticsMakeVisible);
+      if (prev != 2u)
+         break;
+
+      vk_aabb bounds;
+      bounds.min = vec3(INFINITY);
+      bounds.max = vec3(-INFINITY);
+      for (uint c = 0u; c < 2u; ++c) {
+         uint id = DEREF(box).children[c];
+         if (id == VK_BVH_INVALID_NODE)
+            continue;
+         vk_aabb child = DEREF(REF(vk_ir_node)(OFFSET(pc.ir, (id & ~3u)))).aabb;
+         bounds.min = min(bounds.min, child.min);
+         bounds.max = max(bounds.max, child.max);
+      }
+      DEREF(box).base.aabb = bounds;
+      offset = DEREF(box).bvh_offset;
+   }
+}
+
+void main()
+{
+   uint index = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+   uint leaves = DEREF(REF(nvk_bvh_header)(pc.src)).leaf_nodes_offset;
+   uint count = (leaves - NVK_BVH_ROOT_NODE_OFFSET) / SIZEOF(nvk_bvh_box_node);
+   if (index >= count)
+      return;
+
+   if (pc.pass == 0u)
+      unpack_box(index, count, leaves);
+   else
+      refit(box_offset(index, count));
+}

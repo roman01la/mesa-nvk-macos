@@ -132,6 +132,7 @@ struct nvkmd_pdev_ops {
    uint64_t (*get_vram_used)(struct nvkmd_pdev *pdev);
    uint64_t (*get_gart_used)(struct nvkmd_pdev *pdev);
    uint64_t (*get_gart_budget)(struct nvkmd_pdev *pdev);
+   uint64_t (*get_gart_available)(struct nvkmd_pdev *pdev);
 
    int (*get_drm_primary_fd)(struct nvkmd_pdev *pdev);
 

@@ -51,6 +51,7 @@ struct nvk_rt_stage_ctx {
    nir_shader *dst_nir;
 
    uint32_t depth;
+   uint32_t callable_depth;
    uint32_t max_depth;
    uint32_t scratch_base;
    uint32_t caller_payload_off;
@@ -133,30 +134,16 @@ nvk_rt_emit_stage_switch(nir_builder *b, const struct nvk_rt_pipeline *pipeline,
                          mesa_shader_stage kind, nir_def *stage_id_def,
                          const struct nvk_rt_stage_ctx *base_ctx)
 {
-   uint32_t matches[256];
-   uint32_t match_count = 0;
+   /* Stage IDs are unique. A flat sequence avoids both the fixed stage
+    * cap and a control-flow nesting level per SBT candidate. */
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
-      if (pipeline->stages[i].stage == kind && match_count < ARRAY_SIZE(matches))
-         matches[match_count++] = i;
-   }
-   if (match_count == 0)
-      return;
-
-   /* Build nested if/else chain so each branch is cleanly structured NIR CF. */
-   uint32_t open_ifs = 0;
-   for (uint32_t m = 0; m < match_count; m++) {
-      const struct nvk_rt_stage *st = &pipeline->stages[matches[m]];
+      const struct nvk_rt_stage *st = &pipeline->stages[i];
+      if (st->stage != kind)
+         continue;
       nir_push_if(b, nir_ieq_imm(b, stage_id_def, st->stage_id));
       nvk_rt_inline_stage(b, st, base_ctx);
-      if (m + 1 < match_count) {
-         nir_push_else(b, NULL);
-         open_ifs++;
-      } else {
-         nir_pop_if(b, NULL);
-      }
-   }
-   while (open_ifs-- > 0)
       nir_pop_if(b, NULL);
+   }
 }
 
 static void
@@ -164,7 +151,9 @@ nvk_rt_lower_execute_callable(nir_builder *b, nir_intrinsic_instr *intr,
                               const struct nvk_rt_stage_ctx *caller_ctx,
                               uint32_t next_scratch_base)
 {
-   if (caller_ctx->depth >= caller_ctx->max_depth)
+   /* Callable invocations are not traceRay invocations and may be reached
+    * at the final trace depth. Bound cyclic inlining independently. */
+   if (caller_ctx->callable_depth >= NVK_RT_MAX_RECURSION)
       return;
    if (!nvk_rt_has_stage_kind(caller_ctx->pipeline, MESA_SHADER_CALLABLE))
       return;
@@ -186,7 +175,7 @@ nvk_rt_lower_execute_callable(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *rec_ptr = nir_iadd_imm(b, rec_addr, NVK_RT_HANDLE_SIZE);
 
       struct nvk_rt_stage_ctx cctx = *caller_ctx;
-      cctx.depth = caller_ctx->depth + 1;
+      cctx.callable_depth = caller_ctx->callable_depth + 1;
       cctx.scratch_base = next_scratch_base;
       cctx.caller_payload_off = cdata_off;
       cctx.shader_record_ptr = rec_ptr;
@@ -340,6 +329,7 @@ nvk_rt_lower_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
                      .pipeline = pipeline,
                      .dst_nir = caller_ctx->dst_nir,
                      .depth = caller_ctx->depth + 1,
+                     .callable_depth = caller_ctx->callable_depth,
                      .max_depth = caller_ctx->max_depth,
                      .scratch_base = child_scratch_base,
                      .caller_payload_off = payload_off,
@@ -411,6 +401,7 @@ nvk_rt_lower_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
                      .pipeline = pipeline,
                      .dst_nir = caller_ctx->dst_nir,
                      .depth = caller_ctx->depth + 1,
+                     .callable_depth = caller_ctx->callable_depth,
                      .max_depth = caller_ctx->max_depth,
                      .scratch_base = child_scratch_base,
                      .caller_payload_off = payload_off,
@@ -469,6 +460,7 @@ nvk_rt_lower_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
                .pipeline = pipeline,
                .dst_nir = caller_ctx->dst_nir,
                .depth = caller_ctx->depth + 1,
+               .callable_depth = caller_ctx->callable_depth,
                .max_depth = caller_ctx->max_depth,
                .scratch_base = child_scratch_base,
                .caller_payload_off = payload_off,
@@ -541,6 +533,7 @@ nvk_rt_lower_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
                .pipeline = pipeline,
                .dst_nir = caller_ctx->dst_nir,
                .depth = caller_ctx->depth + 1,
+               .callable_depth = caller_ctx->callable_depth,
                .max_depth = caller_ctx->max_depth,
                .scratch_base = child_scratch_base,
                .caller_payload_off = payload_off,
@@ -946,13 +939,11 @@ nvk_rt_compile_monolithic(struct nvk_device *dev,
          nir_def *rgen_id = nir_load_global(&b, 1, 32, raygen_addr, .align_mul = 4);
          nir_def *rgen_rec_ptr = nir_iadd_imm(&b, raygen_addr, NVK_RT_HANDLE_SIZE);
 
-         uint32_t max_depth = MIN2(pipeline->max_recursion_depth,
-                                   NVK_RT_MAX_RECURSION);
          struct nvk_rt_stage_ctx rctx = {
             .pipeline = pipeline,
             .dst_nir = b.shader,
             .depth = 0,
-            .max_depth = max_depth,
+            .max_depth = pipeline->max_recursion_depth,
             .scratch_base = 0,
             .caller_payload_off = 0,
             .hit_attrib_off = 0,
@@ -987,7 +978,9 @@ nvk_rt_compile_monolithic(struct nvk_device *dev,
    if (result != VK_SUCCESS)
       return result;
 
-   pipeline->default_stack_size = MAX2(pipeline->shader->info.slm_size, 256u);
+   /* All calls are inlined into one compute shader. Its actual local
+    * memory allocation covers the complete path, including hit scratch. */
+   pipeline->default_stack_size = pipeline->shader->info.slm_size;
    return VK_SUCCESS;
 }
 
@@ -1020,8 +1013,8 @@ nvk_rt_pipeline_cmd_bind(struct vk_command_buffer *vk_cmd,
       container_of(vk_pipeline, struct nvk_rt_pipeline, base);
 
    cmd->state.rt.pipeline = pipeline;
-   if (cmd->state.rt.stack_size == 0)
-      cmd->state.rt.stack_size = pipeline->default_stack_size;
+   /* Stack space is allocated at compile time as compute local memory.
+    * Leave dynamic state intact across pipeline binds. */
 }
 
 static const struct vk_pipeline_ops nvk_rt_pipeline_ops = {
@@ -1042,6 +1035,9 @@ nvk_create_rt_pipeline(struct nvk_device *dev,
       vk_rt_pipeline_create_flags(pCreateInfo);
    const bool is_library =
       (pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+
+   if (pCreateInfo->maxPipelineRayRecursionDepth > NVK_RT_MAX_RECURSION)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
 
    struct nvk_rt_pipeline *pipeline =
       vk_pipeline_zalloc(&dev->vk, &nvk_rt_pipeline_ops,
@@ -1064,6 +1060,11 @@ nvk_create_rt_pipeline(struct nvk_device *dev,
       for (uint32_t i = 0; i < pCreateInfo->pLibraryInfo->libraryCount; i++) {
          VK_FROM_HANDLE(nvk_rt_pipeline, lib,
                         pCreateInfo->pLibraryInfo->pLibraries[i]);
+         if (lib->stage_count > UINT32_MAX - total_stages ||
+             lib->group_count > UINT32_MAX - total_groups) {
+            nvk_rt_pipeline_destroy(&dev->vk, &pipeline->base, pAllocator);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          total_stages += lib->stage_count;
          total_groups += lib->group_count;
          pipeline->max_recursion_depth = MAX2(pipeline->max_recursion_depth,
@@ -1136,7 +1137,6 @@ nvk_create_rt_pipeline(struct nvk_device *dev,
       const VkRayTracingShaderGroupCreateInfoKHR *ginfo = &pCreateInfo->pGroups[i];
       struct nvk_rt_group *g = &pipeline->groups[pipeline->group_count++];
       g->type = ginfo->type;
-      g->stack_size = 256;
       g->handle.group_id = pipeline->group_count;
 
       if (ginfo->type == VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR) {
@@ -1170,10 +1170,22 @@ nvk_create_rt_pipeline(struct nvk_device *dev,
          VK_FROM_HANDLE(nvk_rt_pipeline, lib,
                         pCreateInfo->pLibraryInfo->pLibraries[i]);
          for (uint32_t s = 0; s < lib->stage_count; s++) {
+            /* Two libraries may share a dependency. Preserve every SBT
+             * group below, but emit a given stage ID exactly once. */
+            bool seen = false;
+            for (uint32_t j = 0; j < pipeline->stage_count && !seen; j++)
+               seen = pipeline->stages[j].stage_id == lib->stages[s].stage_id;
+            if (seen)
+               continue;
+            nir_shader *nir = nir_shader_clone(NULL, lib->stages[s].nir);
+            if (!nir) {
+               nvk_rt_pipeline_destroy(&dev->vk, &pipeline->base, pAllocator);
+               return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
             pipeline->stages[pipeline->stage_count++] = (struct nvk_rt_stage) {
                .stage = lib->stages[s].stage,
                .stage_id = lib->stages[s].stage_id,
-               .nir = nir_shader_clone(NULL, lib->stages[s].nir),
+               .nir = nir,
             };
          }
          for (uint32_t g = 0; g < lib->group_count; g++) {
@@ -1237,8 +1249,9 @@ nvk_GetRayTracingShaderGroupHandlesKHR(
 {
    VK_FROM_HANDLE(nvk_rt_pipeline, pipeline, _pipeline);
 
-   if (firstGroup + groupCount > pipeline->group_count ||
-       dataSize < groupCount * NVK_RT_HANDLE_SIZE)
+   if (firstGroup > pipeline->group_count ||
+       groupCount > pipeline->group_count - firstGroup ||
+       dataSize < (size_t)groupCount * NVK_RT_HANDLE_SIZE)
       return VK_ERROR_UNKNOWN;
 
    uint8_t *dst = pData;
@@ -1272,9 +1285,26 @@ nvk_GetRayTracingShaderGroupStackSizeKHR(
    VkShaderGroupShaderKHR groupShader)
 {
    VK_FROM_HANDLE(nvk_rt_pipeline, pipeline, _pipeline);
-   if (group < pipeline->group_count)
-      return pipeline->groups[group].stack_size;
-   return 256;
+   if (group >= pipeline->group_count)
+      return 0;
+
+   const struct nvk_rt_group_handle *h = &pipeline->groups[group].handle;
+   uint32_t id;
+   switch (groupShader) {
+   case VK_SHADER_GROUP_SHADER_GENERAL_KHR:
+   case VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR: id = h->general_or_chit; break;
+   case VK_SHADER_GROUP_SHADER_ANY_HIT_KHR: id = h->any_hit; break;
+   case VK_SHADER_GROUP_SHADER_INTERSECTION_KHR: id = h->intersection; break;
+   default: return 0;
+   }
+   if (!id)
+      return 0;
+   if (pipeline->shader)
+      return pipeline->default_stack_size;
+   for (unsigned i = 0; i < pipeline->stage_count; i++)
+      if (pipeline->stages[i].stage_id == id)
+         return pipeline->stages[i].nir->scratch_size;
+   return 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL

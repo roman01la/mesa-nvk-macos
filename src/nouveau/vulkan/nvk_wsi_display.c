@@ -5,8 +5,8 @@
  * Direct RTX 5070 HDMI / DisplayPort WSI (VK_KHR_display +
  * VK_KHR_get_display_properties2) wired to nvgpu_display.c via GSP-RM.
  *
- * Swapchain images live 100% in DEVICE_LOCAL GDDR7 VRAM (zero USB4 readback)
- * and present directly to NV_DISPLAY via nvgpu_vk_disp_scanout().
+ * The RM helper cannot yet perform a flip. Keep the interface disabled
+ * until modesetting, image layout and completion fences are implemented.
  */
 
 #ifdef __APPLE__
@@ -45,7 +45,7 @@ struct nvk_wsi_display_connector {
    uint32_t display_id;
    uint32_t display_type;
    uint32_t connector_type;
-   bool connected;
+   VkExtent2D dimensions;
    char name[64];
    uint32_t mode_count;
    struct nvk_wsi_display_mode modes[NVK_MAX_DISP_MODES];
@@ -72,6 +72,7 @@ struct nvk_display_swapchain {
    uint32_t display_id;
    uint32_t width;
    uint32_t height;
+   bool hdr_failed;
    struct nvk_display_image images[];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_display_swapchain, base.base, VkSwapchainKHR,
@@ -97,7 +98,6 @@ nvk_wsi_display_ensure_probed(struct nvk_physical_device *pdev,
 {
    if (st->probed)
       return;
-   st->probed = true;
 
    NVGPUDisplayInfo info;
    memset(&info, 0, sizeof(info));
@@ -105,12 +105,13 @@ nvk_wsi_display_ensure_probed(struct nvk_physical_device *pdev,
       return;
 
    st->hw_info = info;
-   const bool expose_all = (getenv("NVGPU_DISPLAY_EXPOSE_ALL") != NULL);
+   st->probed = true;
 
    st->num_connectors = 0;
    for (uint32_t i = 0; i < info.num_outputs && st->num_connectors < NVGPU_DISP_MAX_OUTPUTS; i++) {
       const NVGPUDisplayOutput *out = &info.outputs[i];
-      if (!out->connected && !expose_all)
+      if (!out->connected || !out->edid_valid || !out->pref_width ||
+          !out->pref_height || !out->pref_refresh_hz)
          continue;
 
       struct nvk_wsi_display_connector *c = &st->connectors[st->num_connectors++];
@@ -119,37 +120,17 @@ nvk_wsi_display_ensure_probed(struct nvk_physical_device *pdev,
       c->display_id = out->display_id;
       c->display_type = out->display_type;
       c->connector_type = out->connector_type;
-      c->connected = out->connected;
-      snprintf(c->name, sizeof(c->name), "RTX5070-%s-%u (id=0x%x%s)",
-               connector_type_str(out->connector_type), i, out->display_id,
-               out->connected ? "" : ", unconnected");
+      if (out->edid[21] && out->edid[22])
+         c->dimensions = (VkExtent2D){ out->edid[21] * 10U, out->edid[22] * 10U };
+      snprintf(c->name, sizeof(c->name), "RTX5070-%s-%u (id=0x%x)",
+               connector_type_str(out->connector_type), i, out->display_id);
 
-      /* Populate preferred EDID mode (if valid) + standard desktop modes */
-      uint32_t mc = 0;
-      if (out->edid_valid && out->pref_width > 0 && out->pref_height > 0) {
-         struct nvk_wsi_display_mode *m = &c->modes[mc++];
-         vk_object_base_init(NULL, &m->base, VK_OBJECT_TYPE_DISPLAY_MODE_KHR);
-         m->display_id = out->display_id;
-         m->visible_region = (VkExtent2D){ out->pref_width, out->pref_height };
-         m->refresh_rate_mhz = (out->pref_refresh_hz ? out->pref_refresh_hz : 60U) * 1000U;
-      }
-      static const struct { uint32_t w, h, hz; } std_modes[] = {
-         { 3840, 2160, 60 },
-         { 2560, 1440, 60 },
-         { 1920, 1080, 60 },
-      };
-      for (size_t k = 0; k < ARRAY_SIZE(std_modes) && mc < NVK_MAX_DISP_MODES; k++) {
-         if (mc > 0 &&
-             c->modes[0].visible_region.width == std_modes[k].w &&
-             c->modes[0].visible_region.height == std_modes[k].h)
-            continue;
-         struct nvk_wsi_display_mode *m = &c->modes[mc++];
-         vk_object_base_init(NULL, &m->base, VK_OBJECT_TYPE_DISPLAY_MODE_KHR);
-         m->display_id = out->display_id;
-         m->visible_region = (VkExtent2D){ std_modes[k].w, std_modes[k].h };
-         m->refresh_rate_mhz = std_modes[k].hz * 1000U;
-      }
-      c->mode_count = mc;
+      struct nvk_wsi_display_mode *m = &c->modes[0];
+      vk_object_base_init(NULL, &m->base, VK_OBJECT_TYPE_DISPLAY_MODE_KHR);
+      m->display_id = out->display_id;
+      m->visible_region = (VkExtent2D){ out->pref_width, out->pref_height };
+      m->refresh_rate_mhz = out->pref_refresh_hz * 1000U;
+      c->mode_count = 1;
    }
 }
 
@@ -169,7 +150,7 @@ nvk_display_surface_get_support(VkIcdSurfaceBase *surface,
                                 uint32_t queueFamilyIndex,
                                 VkBool32 *pSupported)
 {
-   *pSupported = VK_TRUE;
+   *pSupported = VK_FALSE; /* no modeset/flip support */
    return VK_SUCCESS;
 }
 
@@ -182,7 +163,7 @@ nvk_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
    VkIcdSurfaceDisplay *surf = (VkIcdSurfaceDisplay *)icd_surface;
    VkExtent2D ext = surf->imageExtent;
    if (ext.width == 0 || ext.height == 0)
-      ext = (VkExtent2D){ 1920, 1080 };
+      return VK_ERROR_SURFACE_LOST_KHR;
 
    caps->surfaceCapabilities = (VkSurfaceCapabilitiesKHR) {
       .minImageCount = 2,
@@ -330,17 +311,16 @@ nvk_display_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    VK_FROM_HANDLE(nvk_device, dev, chain->base.device);
    VK_FROM_HANDLE(nvk_device_memory, mem, chain->images[image_index].base.memory);
 
-   if (dev && mem && mem->mem && chain->display_id != 0) {
-      struct nvkmd_nvgpu_dev *nvdev = nvkmd_nvgpu_dev(dev->nvkmd);
-      struct nvkmd_nvgpu_mem *nvmem = nvkmd_nvgpu_mem(mem->mem);
-      if (nvdev && nvmem && !nvmem->is_gart && nvmem->phys_or_iova != 0) {
-         /* Direct GDDR7 VRAM physical address scanout to NV_DISPLAY (0% USB4 readback) */
-         (void)nvgpu_vk_disp_scanout(nvdev->nvgpu, chain->display_id,
-                                     nvmem->phys_or_iova,
-                                     chain->width, chain->height,
-                                     chain->width * 4U);
-      }
-   }
+   if (chain->hdr_failed || !dev || !mem || !mem->mem || !chain->display_id)
+      return VK_ERROR_SURFACE_LOST_KHR;
+
+   struct nvkmd_nvgpu_dev *nvdev = nvkmd_nvgpu_dev(dev->nvkmd);
+   struct nvkmd_nvgpu_mem *nvmem = nvkmd_nvgpu_mem(mem->mem);
+   if (!nvdev || !nvmem || nvmem->is_gart || !nvmem->phys_or_iova ||
+       nvgpu_vk_disp_scanout(nvdev->nvgpu, chain->display_id,
+                             nvmem->phys_or_iova, chain->width, chain->height,
+                             chain->width * 4U) != 0)
+      return VK_ERROR_SURFACE_LOST_KHR;
 
    chain->images[image_index].busy_on_host = false;
    return VK_SUCCESS;
@@ -388,11 +368,13 @@ nvk_display_swapchain_set_hdr_metadata(struct wsi_swapchain *wsi_chain,
       .white_y = metadata->whitePoint.y,
       .max_mastering_lum = metadata->maxLuminance,
       .min_mastering_lum = metadata->minLuminance,
-      .max_cll = (uint16_t)metadata->maxContentLightLevel,
-      .max_fall = (uint16_t)metadata->maxFrameAverageLightLevel,
+      .max_cll = (uint16_t)CLAMP(metadata->maxContentLightLevel, 0, UINT16_MAX),
+      .max_fall = (uint16_t)CLAMP(metadata->maxFrameAverageLightLevel, 0, UINT16_MAX),
       .bt2020 = true,
    };
-   (void)nvgpu_vk_disp_set_hdr10_metadata(ndev->nvgpu, &hw);
+   /* vkSetHdrMetadataEXT has no return value. Surface failure is observable
+    * at the next queue present, unless the caller supplies a valid update. */
+   chain->hdr_failed = nvgpu_vk_disp_set_hdr10_metadata(ndev->nvgpu, &hw) != 0;
 }
 
 static VkResult
@@ -511,8 +493,8 @@ nvk_GetPhysicalDeviceDisplayPropertiesKHR(VkPhysicalDevice physicalDevice,
          *prop = (VkDisplayPropertiesKHR) {
             .display = nvk_wsi_display_connector_to_handle(c),
             .displayName = c->name,
-            .physicalDimensions = { 600, 340 },
-            .physicalResolution = c->mode_count ? c->modes[0].visible_region : (VkExtent2D){ 1920, 1080 },
+            .physicalDimensions = c->dimensions,
+            .physicalResolution = c->modes[0].visible_region,
             .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
             .planeReorderPossible = VK_FALSE,
             .persistentContent = VK_FALSE,
@@ -542,8 +524,8 @@ nvk_GetPhysicalDeviceDisplayProperties2KHR(VkPhysicalDevice physicalDevice,
          prop->displayProperties = (VkDisplayPropertiesKHR) {
             .display = nvk_wsi_display_connector_to_handle(c),
             .displayName = c->name,
-            .physicalDimensions = { 600, 340 },
-            .physicalResolution = c->mode_count ? c->modes[0].visible_region : (VkExtent2D){ 1920, 1080 },
+            .physicalDimensions = c->dimensions,
+            .physicalResolution = c->modes[0].visible_region,
             .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
             .planeReorderPossible = VK_FALSE,
             .persistentContent = VK_FALSE,
@@ -566,7 +548,7 @@ nvk_GetPhysicalDeviceDisplayPlanePropertiesKHR(VkPhysicalDevice physicalDevice,
    }
    nvk_wsi_display_ensure_probed(pdev, st);
 
-   uint32_t planes = st->hw_info.num_heads ? st->hw_info.num_heads : st->num_connectors;
+   uint32_t planes = st->hw_info.num_heads;
    VK_OUTARRAY_MAKE_TYPED(VkDisplayPlanePropertiesKHR, out, pProperties, pPropertyCount);
    for (uint32_t i = 0; i < planes; i++) {
       vk_outarray_append_typed(VkDisplayPlanePropertiesKHR, &out, prop) {
@@ -592,7 +574,7 @@ nvk_GetPhysicalDeviceDisplayPlaneProperties2KHR(VkPhysicalDevice physicalDevice,
    }
    nvk_wsi_display_ensure_probed(pdev, st);
 
-   uint32_t planes = st->hw_info.num_heads ? st->hw_info.num_heads : st->num_connectors;
+   uint32_t planes = st->hw_info.num_heads;
    VK_OUTARRAY_MAKE_TYPED(VkDisplayPlaneProperties2KHR, out, pProperties, pPropertyCount);
    for (uint32_t i = 0; i < planes; i++) {
       vk_outarray_append_typed(VkDisplayPlaneProperties2KHR, &out, prop) {
@@ -674,15 +656,13 @@ nvk_CreateDisplayModeKHR(VkPhysicalDevice physicalDevice,
    VK_FROM_HANDLE(nvk_wsi_display_connector, c, display);
    for (uint32_t i = 0; i < c->mode_count; i++) {
       if (c->modes[i].visible_region.width == pCreateInfo->parameters.visibleRegion.width &&
-          c->modes[i].visible_region.height == pCreateInfo->parameters.visibleRegion.height) {
+          c->modes[i].visible_region.height == pCreateInfo->parameters.visibleRegion.height &&
+          c->modes[i].refresh_rate_mhz == pCreateInfo->parameters.refreshRate) {
          *pMode = nvk_wsi_display_mode_to_handle(&c->modes[i]);
          return VK_SUCCESS;
       }
    }
-   if (c->mode_count > 0) {
-      *pMode = nvk_wsi_display_mode_to_handle(&c->modes[0]);
-      return VK_SUCCESS;
-   }
+   *pMode = VK_NULL_HANDLE;
    return VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -724,24 +704,8 @@ nvk_CreateDisplayPlaneSurfaceKHR(VkInstance _instance,
                                  const VkAllocationCallbacks *pAllocator,
                                  VkSurfaceKHR *pSurface)
 {
-   VK_FROM_HANDLE(vk_instance, instance, _instance);
-   VkIcdSurfaceDisplay *surf =
-      vk_zalloc2(&instance->alloc, pAllocator, sizeof(*surf), 8,
-                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!surf)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   surf->base.platform = VK_ICD_WSI_PLATFORM_DISPLAY;
-   surf->displayMode = pCreateInfo->displayMode;
-   surf->planeIndex = pCreateInfo->planeIndex;
-   surf->planeStackIndex = pCreateInfo->planeStackIndex;
-   surf->transform = pCreateInfo->transform;
-   surf->globalAlpha = pCreateInfo->globalAlpha;
-   surf->alphaMode = pCreateInfo->alphaMode;
-   surf->imageExtent = pCreateInfo->imageExtent;
-
-   *pSurface = VkIcdSurfaceBase_to_handle(&surf->base);
-   return VK_SUCCESS;
+   *pSurface = VK_NULL_HANDLE;
+   return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
 #endif /* __APPLE__ */

@@ -23,49 +23,123 @@
 #define NV_NVENC_DRV_MAGIC_VALUE 0xC9B70006U
 #endif
 
-static void
-nvk_video_get_plane_vas(const VkVideoPictureResourceInfoKHR *res,
-                        uint64_t *luma_va, uint64_t *chroma_va,
-                        uint32_t *luma_pitch, uint32_t *chroma_pitch)
+/* Every surface and bitstream offset method carries address bits 8..39.
+ * Never substitute a setup or status allocation for a missing buffer. */
+static bool
+video_address(uint64_t va, uint64_t size)
 {
-   *luma_va = 0;
-   *chroma_va = 0;
-   *luma_pitch = 0;
-   *chroma_pitch = 0;
-   if (!res || !res->imageViewBinding)
-      return;
-   VK_FROM_HANDLE(nvk_image_view, iv, res->imageViewBinding);
-   if (!iv || !iv->vk.image)
-      return;
-   const struct nvk_image *img = container_of(iv->vk.image, struct nvk_image, vk);
-   *luma_va = nvk_image_base_address(img, 0);
-   *luma_pitch = img->planes[0].nil.levels[0].row_stride_B
-                 ? img->planes[0].nil.levels[0].row_stride_B
-                 : (uint32_t)align(res->codedExtent.width, 64);
-   if (img->plane_count > 1) {
-      *chroma_va = nvk_image_base_address(img, 1);
-      *chroma_pitch = img->planes[1].nil.levels[0].row_stride_B
-                      ? img->planes[1].nil.levels[0].row_stride_B
-                      : *luma_pitch;
-   } else {
-      *chroma_va = *luma_va + (uint64_t)(*luma_pitch) * align(res->codedExtent.height, 16);
-      *chroma_pitch = *luma_pitch;
-   }
+   return va && !(va & 255) && va < (1ull << 40) && size &&
+          size <= (1ull << 40) - va;
 }
+
+static bool
+video_bitstream(VkBuffer handle, uint64_t offset, uint64_t size, uint64_t *va)
+{
+   VK_FROM_HANDLE(nvk_buffer, buf, handle);
+   if (!buf || !buf->vk.device_address || offset > buf->vk.size ||
+       size > buf->vk.size - offset || size > UINT32_MAX - 256 ||
+       offset > UINT64_MAX - buf->vk.device_address)
+      return false;
+   *va = buf->vk.device_address + offset;
+   return video_address(*va, size);
+}
+
+static bool
+video_upload(struct nvk_cmd_buffer *cmd, uint32_t size, uint64_t *va, void **map)
+{
+   VkResult result = nvk_cmd_buffer_upload_alloc(cmd, size, 256, va, map);
+   if (result != VK_SUCCESS || !*map || !video_address(*va, size)) {
+      vk_command_buffer_set_error(&cmd->vk, result == VK_SUCCESS ?
+                                  VK_ERROR_OUT_OF_DEVICE_MEMORY : result);
+      return false;
+   }
+   memset(*map, 0, size);
+   return true;
+}
+
+struct video_surface {
+   uint64_t y, uv;
+   uint32_t pitch, cpitch;
+   uint32_t gob_height;
+   VkExtent2D extent;
+};
+
+static bool
+video_surface(const struct nvk_video_session *vid,
+              const VkVideoPictureResourceInfoKHR *res,
+              struct video_surface *surface)
+{
+   /* A non-zero origin in a block-linear image is not a linear byte offset. */
+   if (!res || !res->imageViewBinding || res->codedOffset.x || res->codedOffset.y ||
+       !res->codedExtent.width || !res->codedExtent.height ||
+       res->codedExtent.width > vid->vk.max_coded.width ||
+       res->codedExtent.height > vid->vk.max_coded.height)
+      return false;
+   VK_FROM_HANDLE(nvk_image_view, iv, res->imageViewBinding);
+   if (!iv || !iv->vk.image || iv->vk.base_mip_level != 0 ||
+       res->baseArrayLayer >= iv->vk.layer_count)
+      return false;
+   const struct nvk_image *img = container_of(iv->vk.image, struct nvk_image, vk);
+   if (img->vk.format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM || img->plane_count != 2 ||
+       res->codedExtent.width > img->vk.extent.width ||
+       res->codedExtent.height > img->vk.extent.height)
+      return false;
+   const uint64_t layer = (uint64_t)iv->vk.base_array_layer + res->baseArrayLayer;
+   if (layer >= img->vk.array_layers)
+      return false;
+   uint64_t vas[2];
+   for (unsigned i = 0; i < 2; i++) {
+      uint64_t base = nvk_image_base_address(img, i);
+      uint64_t stride = img->planes[i].nil.array_stride_B;
+      if (!base || !stride || layer > (UINT64_MAX - base) / stride)
+         return false;
+      vas[i] = base + layer * stride;
+      if (!video_address(vas[i], stride))
+         return false;
+   }
+   *surface = (struct video_surface){
+      .y = vas[0], .uv = vas[1], .extent = res->codedExtent,
+      .gob_height = img->planes[0].nil.levels[0].tiling.y_log2 - 1,
+      .pitch = img->planes[0].nil.levels[0].row_stride_B,
+      .cpitch = img->planes[1].nil.levels[0].row_stride_B,
+   };
+   return surface->gob_height <= 4 && surface->pitch >= res->codedExtent.width &&
+          surface->cpitch >= res->codedExtent.width &&
+          surface->pitch <= UINT16_MAX && surface->cpitch <= UINT16_MAX;
+}
+
+#define VIDEO_REQUIRE(cond) do { \
+   if (unlikely(!(cond))) { \
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT); \
+      return; \
+   } \
+} while (0)
 
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdBeginVideoCodingKHR(VkCommandBuffer commandBuffer,
                            const VkVideoBeginCodingInfoKHR *pBeginInfo)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   VIDEO_REQUIRE(pBeginInfo && pBeginInfo->videoSession);
    VK_FROM_HANDLE(nvk_video_session, vid, pBeginInfo->videoSession);
    VK_FROM_HANDLE(vk_video_session_parameters, params,
                   pBeginInfo->videoSessionParameters);
-
+   for (unsigned i = 0; i < ARRAY_SIZE(vid->mems); i++) {
+      if (vid->mems[i].size_B)
+         VIDEO_REQUIRE(video_address(vid->mems[i].addr, vid->mems[i].size_B));
+   }
+   VIDEO_REQUIRE(!pBeginInfo->referenceSlotCount || pBeginInfo->pReferenceSlots);
+   for (unsigned i = 0; i < pBeginInfo->referenceSlotCount; i++) {
+      const VkVideoReferenceSlotInfoKHR *slot = &pBeginInfo->pReferenceSlots[i];
+      struct video_surface surface;
+      if (slot->pPictureResource)
+         VIDEO_REQUIRE(video_surface(vid, slot->pPictureResource, &surface));
+   }
    cmd->state.video.vid = vid;
    cmd->state.video.params = params;
 
-   if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR && vid->rust) {
+   if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) {
+      VIDEO_REQUIRE(vid->rust);
       VkResult result = nvk_video_cmd_begin_video_coding_khr(cmd, pBeginInfo);
       if (unlikely(result != VK_SUCCESS))
          vk_command_buffer_set_error(&cmd->vk, result);
@@ -76,12 +150,50 @@ VKAPI_ATTR void VKAPI_CALL
 nvk_CmdControlVideoCodingKHR(VkCommandBuffer commandBuffer,
                              const VkVideoCodingControlInfoKHR *pCodingControlInfo)
 {
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   struct nvk_video_session *vid = cmd->state.video.vid;
+   VIDEO_REQUIRE(vid && pCodingControlInfo);
+   const VkVideoCodingControlFlagsKHR flags = pCodingControlInfo->flags;
+   VIDEO_REQUIRE(!(flags & ~(VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR |
+                             VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR |
+                             VK_VIDEO_CODING_CONTROL_ENCODE_QUALITY_LEVEL_BIT_KHR)));
+   if (flags & VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR) {
+      const VkVideoEncodeRateControlInfoKHR *rate =
+         vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_RATE_CONTROL_INFO_KHR);
+      VIDEO_REQUIRE(rate && rate->rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DEFAULT_KHR &&
+                    rate->layerCount == 0);
+   }
+   if (flags & VK_VIDEO_CODING_CONTROL_ENCODE_QUALITY_LEVEL_BIT_KHR) {
+      const VkVideoEncodeQualityLevelInfoKHR *quality =
+         vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_QUALITY_LEVEL_INFO_KHR);
+      VIDEO_REQUIRE(quality && quality->qualityLevel == 0);
+   }
+   if ((flags & VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR) && vid->rust) {
+      VkResult result = nvk_video_cmd_reset_video_coding_khr(cmd);
+      if (result != VK_SUCCESS)
+         vk_command_buffer_set_error(&cmd->vk, result);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdEndVideoCodingKHR(VkCommandBuffer commandBuffer,
                          const VkVideoEndCodingInfoKHR *pEndCodingInfo)
 {
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.video.vid = NULL;
+   cmd->state.video.params = NULL;
+}
+
+static bool
+valid_slices(uint32_t count, const uint32_t *offsets, uint64_t size)
+{
+   if (!offsets || count == 0 || count >= 4096)
+      return false;
+   for (unsigned i = 0; i < count; i++) {
+      if (offsets[i] >= size || (i && offsets[i] <= offsets[i - 1]))
+         return false;
+   }
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -90,37 +202,68 @@ nvk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_video_session *vid = cmd->state.video.vid;
+   const struct vk_video_session_parameters *params = cmd->state.video.params;
+   VIDEO_REQUIRE(vid && params && frame_info);
+   uint64_t src_addr;
+   VIDEO_REQUIRE(video_bitstream(frame_info->srcBuffer, frame_info->srcBufferOffset,
+                                 frame_info->srcBufferRange, &src_addr));
 
-   if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR && vid->rust) {
+   struct video_surface dst, surfaces[17] = {0};
+   VIDEO_REQUIRE(video_surface(vid, &frame_info->dstPictureResource, &dst));
+   VIDEO_REQUIRE(frame_info->referenceSlotCount <= vid->vk.max_active_ref_pics &&
+                 (!frame_info->referenceSlotCount || frame_info->pReferenceSlots));
+   uint32_t occupied = 0;
+   for (unsigned i = 0; i < frame_info->referenceSlotCount; i++) {
+      const VkVideoReferenceSlotInfoKHR *slot = &frame_info->pReferenceSlots[i];
+      uint32_t idx = slot->slotIndex;
+      VIDEO_REQUIRE(idx < vid->vk.max_dpb_slots && idx < ARRAY_SIZE(surfaces) &&
+                    !(occupied & BITFIELD_BIT(idx)) &&
+                    video_surface(vid, slot->pPictureResource, &surfaces[idx]));
+      occupied |= BITFIELD_BIT(idx);
+      if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) {
+         const VkVideoDecodeH264DpbSlotInfoKHR *ref =
+            vk_find_struct_const(slot->pNext, VIDEO_DECODE_H264_DPB_SLOT_INFO_KHR);
+         VIDEO_REQUIRE(ref && ref->pStdReferenceInfo);
+      }
+   }
+   uint32_t curr = ffs(~occupied) - 1;
+   if (frame_info->pSetupReferenceSlot) {
+      struct video_surface setup;
+      curr = frame_info->pSetupReferenceSlot->slotIndex;
+      VIDEO_REQUIRE(curr < vid->vk.max_dpb_slots &&
+                    video_surface(vid, frame_info->pSetupReferenceSlot->pPictureResource, &setup) &&
+                    setup.y == dst.y && setup.uv == dst.uv);
+   }
+   VIDEO_REQUIRE(curr < ARRAY_SIZE(surfaces) && !(occupied & BITFIELD_BIT(curr)));
+   surfaces[curr] = dst;
+
+   if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) {
+      const VkVideoDecodeH264PictureInfoKHR *pic =
+         vk_find_struct_const(frame_info->pNext, VIDEO_DECODE_H264_PICTURE_INFO_KHR);
+      VIDEO_REQUIRE(vid->rust && pic && pic->pStdPictureInfo &&
+                    valid_slices(pic->sliceCount, pic->pSliceOffsets, frame_info->srcBufferRange));
       VkResult result = nvk_video_cmd_decode_video_khr(cmd, frame_info);
       if (unlikely(result != VK_SUCCESS))
          vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
 
-   /* Blackwell NVDEC0 (0xCFB0) HEVC / AV1 decode pushbuffer (clc9b0 offsets) */
-   VK_FROM_HANDLE(nvk_buffer, src_buf, frame_info->srcBuffer);
-   uint64_t src_addr = src_buf ? (src_buf->vk.device_address + frame_info->srcBufferOffset) : 0ULL;
+   const bool av1 = vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+   VIDEO_REQUIRE(av1 || vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR);
    uint64_t pic_va = 0, status_va = 0;
    void *pic_map = NULL, *status_map = NULL;
-   uint32_t pic_sz = (vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
-                     ? (uint32_t)align(sizeof(nvdec_av1_pic_s), 256)
-                     : (uint32_t)align(sizeof(nvdec_hevc_pic_s), 256);
-   pic_sz = MAX2(pic_sz, 4096U);
-   if (nvk_cmd_buffer_upload_alloc(cmd, pic_sz, 256, &pic_va, &pic_map) == VK_SUCCESS && pic_map)
-      memset(pic_map, 0, pic_sz);
-   if (nvk_cmd_buffer_upload_alloc(cmd, 4096, 256, &status_va, &status_map) == VK_SUCCESS && status_map)
-      memset(status_map, 0, 4096);
-   if (!src_addr)
-      src_addr = pic_va;
+   uint32_t pic_sz = MAX2(4096, align(av1 ? sizeof(nvdec_av1_pic_s) :
+                                            sizeof(nvdec_hevc_pic_s), 256));
+   if (!video_upload(cmd, pic_sz, &pic_va, &pic_map) ||
+       !video_upload(cmd, 4096, &status_va, &status_map))
+      return;
 
-   uint64_t dst_luma = 0, dst_chroma = 0;
-   uint32_t luma_pitch = 0, chroma_pitch = 0;
-   nvk_video_get_plane_vas(&frame_info->dstPictureResource,
-                           &dst_luma, &dst_chroma, &luma_pitch, &chroma_pitch);
-   const struct vk_video_session_parameters *params = cmd->state.video.params;
-
-   if (pic_map && vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR) {
+   uint32_t luma_pitch = dst.pitch, chroma_pitch = dst.cpitch;
+   uint32_t picture_index;
+   uint64_t tiles_va = 0, extra_va = 0;
+   uint32_t primary = curr;
+   void *tiles = NULL, *extra = NULL;
+   if (!av1) {
       nvdec_hevc_pic_s *h = (nvdec_hevc_pic_s *)pic_map;
       h->stream_len = (uint32_t)frame_info->srcBufferRange;
       h->sw_start_code_e = 1;
@@ -135,14 +278,22 @@ nvk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
 
       const VkVideoDecodeH265PictureInfoKHR *h265_pic =
          vk_find_struct_const(frame_info->pNext, VIDEO_DECODE_H265_PICTURE_INFO_KHR);
-      if (h265_pic && h265_pic->pStdPictureInfo) {
+      VIDEO_REQUIRE(h265_pic && h265_pic->pStdPictureInfo && curr < 16 &&
+                    valid_slices(h265_pic->sliceSegmentCount, h265_pic->pSliceSegmentOffsets,
+                                 frame_info->srcBufferRange));
+      {
          const StdVideoDecodeH265PictureInfo *pi = h265_pic->pStdPictureInfo;
          h->IDR_picture_flag = pi->flags.IdrPicFlag ? 1 : 0;
          h->RAP_picture_flag = pi->flags.IrapPicFlag ? 1 : 0;
          if (params) {
             const StdVideoH265SequenceParameterSet *sps =
                vk_video_find_h265_dec_std_sps(params, pi->pps_seq_parameter_set_id);
-            if (sps) {
+            VIDEO_REQUIRE(sps && sps->pic_width_in_luma_samples <= dst.extent.width &&
+                          sps->pic_height_in_luma_samples <= dst.extent.height &&
+                          !sps->bit_depth_luma_minus8 && !sps->bit_depth_chroma_minus8 &&
+                          sps->chroma_format_idc == STD_VIDEO_H265_CHROMA_FORMAT_IDC_420 &&
+                          !sps->flags.scaling_list_enabled_flag);
+            {
                h->pic_width_in_luma_samples = sps->pic_width_in_luma_samples;
                h->pic_height_in_luma_samples = sps->pic_height_in_luma_samples;
                h->chroma_format_idc = sps->chroma_format_idc;
@@ -171,7 +322,8 @@ nvk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
             }
             const StdVideoH265PictureParameterSet *pps =
                vk_video_find_h265_dec_std_pps(params, pi->pps_pic_parameter_set_id);
-            if (pps) {
+            VIDEO_REQUIRE(pps && !pps->flags.tiles_enabled_flag);
+            {
                h->dependent_slice_segments_enabled_flag = pps->flags.dependent_slice_segments_enabled_flag;
                h->output_flag_present_flag = pps->flags.output_flag_present_flag;
                h->num_extra_slice_header_bits = pps->num_extra_slice_header_bits;
@@ -206,18 +358,64 @@ nvk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
                h->slice_segment_header_extension_present_flag = pps->flags.slice_segment_header_extension_present_flag;
             }
          }
-         h->num_ref_frames = (unsigned char)MIN2(frame_info->referenceSlotCount, 15U);
-         for (uint32_t r = 0; r < h->num_ref_frames; r++) {
+         picture_index = pi->PicOrderCntVal;
+         h->gptimer_timeout_value = 81000000;
+         h->pattern_id = 2;
+         h->curr_pic_idx = curr;
+         h->num_bits_short_term_ref_pics_in_slice = pi->NumBitsForSTRefPicSetInSlice;
+         h->num_delta_pocs_of_rps_idx = pi->NumDeltaPocsOfRefRpsIdx;
+         h->tileformat = 1;
+         h->gob_height = dst.gob_height;
+         const uint32_t aw = align(vid->vk.max_coded.width, 64);
+         const uint32_t ah = align(vid->vk.max_coded.height, 64);
+         h->colMvBuffersize = (aw * ah / 16) >> 8;
+         h->HevcSaoBufferOffset = (480 * ah) >> 8;
+         h->HevcBsdCtrlOffset = ((480 + 3840) * ah) >> 8;
+         if (!video_upload(cmd, 0x900, &tiles_va, &tiles) ||
+             !video_upload(cmd, 0x400, &extra_va, &extra))
+            return;
+         VIDEO_REQUIRE(h->log2_max_luma_coding_block_size <= 6);
+         const uint32_t ctb = 1u << h->log2_max_luma_coding_block_size;
+         ((uint16_t *)tiles)[0] = DIV_ROUND_UP(h->pic_width_in_luma_samples, ctb);
+         ((uint16_t *)tiles)[1] = DIV_ROUND_UP(h->pic_height_in_luma_samples, ctb);
+
+         for (unsigned r = 0; r < frame_info->referenceSlotCount; r++) {
+            const VkVideoReferenceSlotInfoKHR *slot = &frame_info->pReferenceSlots[r];
             const VkVideoDecodeH265DpbSlotInfoKHR *rs =
-               vk_find_struct_const(frame_info->pReferenceSlots[r].pNext,
-                                    VIDEO_DECODE_H265_DPB_SLOT_INFO_KHR);
-            if (rs && rs->pStdReferenceInfo) {
-               h->RefDiffPicOrderCnts[r] =
-                  (short)(pi->PicOrderCntVal - rs->pStdReferenceInfo->PicOrderCntVal);
+               vk_find_struct_const(slot->pNext, VIDEO_DECODE_H265_DPB_SLOT_INFO_KHR);
+            const unsigned idx = slot->slotIndex;
+            VIDEO_REQUIRE(rs && rs->pStdReferenceInfo && idx < 16 &&
+                          surfaces[idx].pitch == dst.pitch &&
+                          surfaces[idx].cpitch == dst.cpitch);
+            const StdVideoDecodeH265ReferenceInfo *ref = rs->pStdReferenceInfo;
+            int64_t diff = (int64_t)pi->PicOrderCntVal - ref->PicOrderCntVal;
+            h->RefDiffPicOrderCnts[idx] = CLAMP(diff, -128, 127);
+            if (ref->flags.used_for_long_term_reference)
+               h->longtermflag |= BITFIELD_BIT(15 - idx);
+         }
+
+         /* Slot indices, not positions in pReferenceSlots, are the keys.
+          * L1 interchanges the two short-term sets before appending LT. */
+         const uint8_t *sets[] = {pi->RefPicSetStCurrBefore,
+                                  pi->RefPicSetStCurrAfter, pi->RefPicSetLtCurr};
+         for (unsigned list = 0; list < 2; list++) {
+            uint8_t *refs = list ? h->initreflistidxl1 : h->initreflistidxl0;
+            unsigned n = 0;
+            for (unsigned j = 0; j < 3; j++) {
+               const uint8_t *set = sets[j < 2 ? j ^ list : j];
+               for (unsigned k = 0; k < STD_VIDEO_DECODE_H265_REF_PIC_SET_LIST_SIZE; k++) {
+                  if (set[k] == 0xff)
+                     break;
+                  VIDEO_REQUIRE(set[k] < 16 && (occupied & BITFIELD_BIT(set[k])) && n < 16);
+                  refs[n++] = set[k];
+               }
             }
+            h->num_ref_frames = n;
+            for (unsigned k = n; n && k < 16; k++)
+               refs[k] = refs[k % n];
          }
       }
-   } else if (pic_map && vid->vk.op == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR) {
+   } else {
       nvdec_av1_pic_s *a = (nvdec_av1_pic_s *)pic_map;
       a->stream_len = (uint32_t)frame_info->srcBufferRange;
       a->bit_depth = 8;
@@ -246,8 +444,74 @@ nvk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
       }
       const VkVideoDecodeAV1PictureInfoKHR *av1_pic =
          vk_find_struct_const(frame_info->pNext, VIDEO_DECODE_AV1_PICTURE_INFO_KHR);
-      if (av1_pic && av1_pic->pStdPictureInfo) {
+      VIDEO_REQUIRE(av1_pic && av1_pic->pStdPictureInfo && curr < 8);
+      {
          const StdVideoDecodeAV1PictureInfo *pi = av1_pic->pStdPictureInfo;
+         picture_index = pi->OrderHint;
+         const StdVideoAV1TileInfo *ti = pi->pTileInfo;
+         VIDEO_REQUIRE(a->bit_depth == 8 && a->chroma_format == 1 &&
+                       !pi->flags.apply_grain && !pi->flags.use_superres &&
+                       !pi->flags.use_ref_frame_mvs &&
+                       ti && ti->TileCols && ti->TileRows &&
+                       av1_pic->tileCount == ti->TileCols * ti->TileRows &&
+                       av1_pic->tileCount <= AV1_MAX_TILES &&
+                       ti->context_update_tile_id < av1_pic->tileCount &&
+                       av1_pic->pTileOffsets && av1_pic->pTileSizes &&
+                       ti->pMiColStarts && ti->pMiRowStarts &&
+                       !ti->pMiColStarts[0] && !ti->pMiRowStarts[0]);
+         if (!video_upload(cmd, AV1_TILEINFO_BUF_SIZE, &tiles_va, &tiles) ||
+             !video_upload(cmd, AV1_TILESTREAMINFO_BUF_SIZE, &extra_va, &extra))
+            return;
+         AV1TileInfo *tile = tiles;
+         AV1TileStreamInfo *stream = extra;
+         const unsigned mi = a->use_128x128_superblock ? 32 : 16;
+         unsigned end = 0;
+         for (unsigned i = 0; i < av1_pic->tileCount; i++) {
+            const unsigned x = i % ti->TileCols, y = i / ti->TileCols;
+            const unsigned start = av1_pic->pTileOffsets[i], size = av1_pic->pTileSizes[i];
+            VIDEO_REQUIRE(start >= end && size && start <= a->stream_len &&
+                          size <= a->stream_len - start &&
+                          ti->pMiColStarts[x + 1] > ti->pMiColStarts[x] &&
+                          ti->pMiRowStarts[y + 1] > ti->pMiRowStarts[y]);
+            end = start + size;
+            stream[i].tile_start = start;
+            stream[i].tile_end = end;
+            unsigned w = ti->pMiColStarts[x + 1] - ti->pMiColStarts[x];
+            unsigned h = ti->pMiRowStarts[y + 1] - ti->pMiRowStarts[y];
+            VIDEO_REQUIRE(w <= 255 * mi && h <= 255 * mi);
+            tile[i].width_in_sb = DIV_ROUND_UP(w, mi);
+            tile[i].height_in_sb = DIV_ROUND_UP(h, mi);
+         }
+         a->gptimer_timeout_value = 81000000;
+         a->tileformat = 1;
+         a->gob_height = dst.gob_height;
+         a->current_frame = (frame_info_t){
+            .width = dst.extent.width, .height = dst.extent.height,
+            .stride = {dst.pitch / 16, dst.cpitch / 16}, .frame_buffer_idx = curr,
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(a->ref_frame); i++) {
+            int idx = av1_pic->referenceNameSlotIndices[i];
+            if (idx < 0)
+               continue;
+            VIDEO_REQUIRE(idx < 8 && (occupied & BITFIELD_BIT(idx)));
+            const struct video_surface *ref = &surfaces[idx];
+            VIDEO_REQUIRE(ref->extent.width == dst.extent.width &&
+                          ref->extent.height == dst.extent.height);
+            a->ref_frame[i].info = (frame_info_t){
+               .width = ref->extent.width, .height = ref->extent.height,
+               .stride = {ref->pitch / 16, ref->cpitch / 16}, .frame_buffer_idx = idx,
+            };
+            a->ref_frame[i].sf.x_scale_fp = 1 << 14;
+            a->ref_frame[i].sf.y_scale_fp = 1 << 14;
+            if (i == pi->primary_ref_frame)
+               primary = idx;
+         }
+         const uint32_t w = vid->vk.max_coded.width, h = vid->vk.max_coded.height;
+         a->Av1FltVertOffset = AV1_DBLK_TOP_BUF_SIZE(w) >> 8;
+         a->Av1CdefVertOffset = a->Av1FltVertOffset + (AV1_DBLK_LEFT_BUF_SIZE(h) >> 8);
+         a->Av1LrVertOffset = a->Av1CdefVertOffset + (AV1_CDEF_LEFT_BUF_SIZE(h) >> 8);
+         a->Av1HusVertOffset = a->Av1LrVertOffset + (AV1_LR_LEFT_BUF_SIZE(h) >> 8);
+         a->Av1FgsVertOffset = a->Av1HusVertOffset + (AV1_HUS_LEFT_BUF_SIZE(h) >> 8);
          a->frame_type = (unsigned int)pi->frame_type;
          a->disable_cdf_update = pi->flags.disable_cdf_update;
          a->allow_screen_content_tools = pi->flags.allow_screen_content_tools;
@@ -296,7 +560,7 @@ nvk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
                          ? NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_AV1
                          : NVC9B0_SET_CONTROL_PARAMS_CODEC_TYPE_HEVC;
 
-   struct nv_push *p = nvk_cmd_buffer_push(cmd, 36);
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 112);
    P_MTHD(p, NVC9B0, SET_APPLICATION_ID);
    P_INLINE_DATA(p, app_id);
    P_MTHD(p, NVC9B0, SET_CONTROL_PARAMS);
@@ -306,27 +570,50 @@ nvk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
    P_MTHD(p, NVC9B0, SET_IN_BUF_BASE_OFFSET);
    P_INLINE_DATA(p, (uint32_t)(src_addr >> 8));
    P_MTHD(p, NVC9B0, SET_PICTURE_INDEX);
-   P_INLINE_DATA(p, vid->frame_num++);
+   P_INLINE_DATA(p, picture_index);
    P_MTHD(p, NVC9B0, SET_NVDEC_STATUS_OFFSET);
    P_INLINE_DATA(p, (uint32_t)(status_va >> 8));
-   if (dst_luma) {
-      P_MTHD(p, NVC9B0, SET_DISPLAY_BUF_LUMA_OFFSET);
-      P_INLINE_DATA(p, (uint32_t)(dst_luma >> 8));
-      P_MTHD(p, NVC9B0, SET_PICTURE_LUMA_OFFSET0);
-      P_INLINE_DATA(p, (uint32_t)(dst_luma >> 8));
+   P_MTHD(p, NVC9B0, SET_PICTURE_LUMA_OFFSET0);
+   for (unsigned i = 0; i < ARRAY_SIZE(surfaces); i++)
+      P_INLINE_DATA(p, (uint32_t)(surfaces[i].y >> 8));
+   P_MTHD(p, NVC9B0, SET_PICTURE_CHROMA_OFFSET0);
+   for (unsigned i = 0; i < ARRAY_SIZE(surfaces); i++)
+      P_INLINE_DATA(p, (uint32_t)(surfaces[i].uv >> 8));
+
+#define NVDEC_ADDR(method, va) do { \
+   P_MTHD(p, NVC9B0, method); \
+   P_INLINE_DATA(p, (uint32_t)((va) >> 8)); \
+} while (0)
+   NVDEC_ADDR(SET_DISPLAY_BUF_LUMA_OFFSET, dst.y);
+   NVDEC_ADDR(SET_DISPLAY_BUF_CHROMA_OFFSET, dst.uv);
+   NVDEC_ADDR(SET_TILE_SIZE_BUF_OFFSET, tiles_va);
+   if (av1) {
+      uint64_t mv = vid->mems[0].size_B / 8;
+      uint64_t seg = vid->mems[1].size_B / 8;
+      NVDEC_ADDR(SET_COLOC_DATA_OFFSET, vid->mems[0].addr + curr * mv);
+      NVDEC_ADDR(SET_FILTER_BUFFER_OFFSET, vid->mems[3].addr);
+      NVDEC_ADDR(SET_INTRA_TOP_BUF_OFFSET, vid->mems[5].addr);
+      NVDEC_ADDR(SET_PIC_SCRATCH_BUF_OFFSET, vid->mems[6].addr);
+      NVDEC_ADDR(AV1_SET_PROB_TAB_READ_BUF_OFFSET, vid->mems[2].addr + primary * 65536);
+      NVDEC_ADDR(AV1_SET_PROB_TAB_WRITE_BUF_OFFSET, vid->mems[2].addr + curr * 65536);
+      NVDEC_ADDR(AV1_SET_SEGMENT_READ_BUF_OFFSET, vid->mems[1].addr + primary * seg);
+      NVDEC_ADDR(AV1_SET_SEGMENT_WRITE_BUF_OFFSET, vid->mems[1].addr + curr * seg);
+      NVDEC_ADDR(AV1_SET_COL_MVWRITE_BUF_OFFSET, vid->mems[0].addr + curr * mv);
+      NVDEC_ADDR(AV1_SET_GLOBAL_MODEL_BUF_OFFSET, vid->mems[4].addr);
+      NVDEC_ADDR(AV1_SET_FILM_GRAIN_BUF_OFFSET, vid->mems[4].addr + AV1_GLOBAL_MOTION_BUF_SIZE);
+      NVDEC_ADDR(AV1_SET_TILE_STREAM_INFO_BUF_OFFSET, extra_va);
+      NVDEC_ADDR(AV1_SET_SUB_STREAM_ENTRY_BUF_OFFSET, vid->mems[7].addr);
+   } else {
+      NVDEC_ADDR(SET_COLOC_DATA_OFFSET, vid->mems[0].addr);
+      NVDEC_ADDR(SET_FILTER_BUFFER_OFFSET, vid->mems[1].addr);
+      NVDEC_ADDR(SET_PIC_SCRATCH_BUF_OFFSET, vid->mems[3].addr);
+      NVDEC_ADDR(SET_INTRA_TOP_BUF_OFFSET, vid->mems[4].addr);
+      NVDEC_ADDR(HEVC_SET_SCALING_LIST_OFFSET, extra_va);
+      NVDEC_ADDR(HEVC_SET_TILE_SIZES_OFFSET, tiles_va);
+      NVDEC_ADDR(HEVC_SET_FILTER_BUFFER_OFFSET, vid->mems[1].addr);
+      NVDEC_ADDR(HEVC_SET_SAO_BUFFER_OFFSET, vid->mems[2].addr);
    }
-   if (dst_chroma) {
-      P_MTHD(p, NVC9B0, SET_DISPLAY_BUF_CHROMA_OFFSET);
-      P_INLINE_DATA(p, (uint32_t)(dst_chroma >> 8));
-   }
-   if (vid->mems[0].addr) {
-      P_MTHD(p, NVC9B0, SET_COLOC_DATA_OFFSET);
-      P_INLINE_DATA(p, (uint32_t)(vid->mems[0].addr >> 8));
-   }
-   if (vid->mems[3].addr) {
-      P_MTHD(p, NVC9B0, SET_HISTORY_OFFSET);
-      P_INLINE_DATA(p, (uint32_t)(vid->mems[3].addr >> 8));
-   }
+#undef NVDEC_ADDR
    P_MTHD(p, NVC9B0, EXECUTE);
    P_INLINE_DATA(p, 0);
 }
@@ -337,30 +624,26 @@ nvk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_video_session *vid = cmd->state.video.vid;
-   if (!vid || !pEncodeInfo)
+   VIDEO_REQUIRE(vid && pEncodeInfo && !pEncodeInfo->referenceSlotCount &&
+                 !pEncodeInfo->pSetupReferenceSlot && !pEncodeInfo->precedingExternallyEncodedBytes);
+   uint64_t dst_addr;
+   VIDEO_REQUIRE(video_bitstream(pEncodeInfo->dstBuffer, pEncodeInfo->dstBufferOffset,
+                                 pEncodeInfo->dstBufferRange, &dst_addr));
+   struct video_surface src;
+   VIDEO_REQUIRE(video_surface(vid, &pEncodeInfo->srcPictureResource, &src));
+   uint64_t setup_va = 0, status_va = 0;
+   void *setup_map = NULL, *status_map = NULL;
+   uint32_t setup_size = MAX2(sizeof(nvenc_h264_drv_pic_setup_s),
+                              MAX2(sizeof(nvenc_h265_drv_pic_setup_s),
+                                   sizeof(nvenc_av1_drv_pic_setup_s)));
+   if (!video_upload(cmd, MAX2(4096, align(setup_size, 256)), &setup_va, &setup_map) ||
+       !video_upload(cmd, 4096, &status_va, &status_map))
       return;
-
-   /* 9th-Gen NVENC0 (0xCFB7) H.264 / H.265 / AV1 encode pushbuffer (clc9b7 offsets) */
-   VK_FROM_HANDLE(nvk_buffer, dst_buf, pEncodeInfo->dstBuffer);
-   uint64_t dst_addr = dst_buf ? (dst_buf->vk.device_address + pEncodeInfo->dstBufferOffset) : 0ULL;
-   uint64_t setup_va = 0, status_va = vid->mems[2].addr;
-   void *setup_map = NULL, *tmp_map = NULL;
-   if (nvk_cmd_buffer_upload_alloc(cmd, 4096, 256, &setup_va, &setup_map) == VK_SUCCESS && setup_map)
-      memset(setup_map, 0, 4096);
-   if (!status_va && nvk_cmd_buffer_upload_alloc(cmd, 4096, 256, &status_va, &tmp_map) == VK_SUCCESS && tmp_map)
-      memset(tmp_map, 0, 4096);
-   if (!dst_addr)
-      dst_addr = status_va;
-
-   uint64_t src_luma = 0, src_chroma = 0;
-   uint32_t src_pitch = 0, src_cpitch = 0;
-   nvk_video_get_plane_vas(&pEncodeInfo->srcPictureResource,
-                           &src_luma, &src_chroma, &src_pitch, &src_cpitch);
-   uint32_t w = pEncodeInfo->srcPictureResource.codedExtent.width;
-   uint32_t h = pEncodeInfo->srcPictureResource.codedExtent.height;
-   uint32_t pitch_y = src_pitch ? src_pitch : align(w, 64);
-   uint32_t pitch_uv = src_cpitch ? src_cpitch : pitch_y;
+   uint64_t src_luma = src.y, src_chroma = src.uv;
+   uint32_t w = src.extent.width, h = src.extent.height;
+   uint32_t pitch_y = src.pitch, pitch_uv = src.cpitch;
    uint32_t bs_size = (uint32_t)pEncodeInfo->dstBufferRange;
+   uint32_t picture_index;
 
    uint32_t app_id = NVC9B7_SET_APPLICATION_ID_ID_NVENC_H264;
    if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR && setup_map) {
@@ -373,17 +656,12 @@ nvk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
       ps->outputpic_cfg = ps->input_cfg;
       ps->refpic_cfg = ps->input_cfg;
       ps->pic_control.bitstream_buf_size = bs_size;
-      ps->pic_control.pic_type = (vid->frame_num == 0) ? 3 : 0; /* IDR / P */
       const VkVideoEncodeH264PictureInfoKHR *h264_pi =
          vk_find_struct_const(pEncodeInfo->pNext, VIDEO_ENCODE_H264_PICTURE_INFO_KHR);
-      if (h264_pi && h264_pi->pStdPictureInfo) {
-         switch (h264_pi->pStdPictureInfo->primary_pic_type) {
-         case STD_VIDEO_H264_PICTURE_TYPE_IDR: ps->pic_control.pic_type = 3; break;
-         case STD_VIDEO_H264_PICTURE_TYPE_I:   ps->pic_control.pic_type = 2; break;
-         case STD_VIDEO_H264_PICTURE_TYPE_B:   ps->pic_control.pic_type = 1; break;
-         default:                              ps->pic_control.pic_type = 0; break;
-         }
-      }
+      VIDEO_REQUIRE(h264_pi && h264_pi->pStdPictureInfo &&
+                    h264_pi->pStdPictureInfo->primary_pic_type == STD_VIDEO_H264_PICTURE_TYPE_IDR);
+      picture_index = h264_pi->pStdPictureInfo->frame_num;
+      ps->pic_control.pic_type = 3;
    } else if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR && setup_map) {
       app_id = NVC9B7_SET_APPLICATION_ID_ID_NVENC_H265;
       nvenc_h265_drv_pic_setup_s *ps = (nvenc_h265_drv_pic_setup_s *)setup_map;
@@ -395,17 +673,12 @@ nvk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
       ps->outputpic_cfg = ps->input_cfg;
       ps->refpic_cfg = ps->input_cfg;
       ps->pic_control.bitstream_buf_size = bs_size;
-      ps->pic_control.pic_type = (vid->frame_num == 0) ? 3 : 0;
       const VkVideoEncodeH265PictureInfoKHR *h265_pi =
          vk_find_struct_const(pEncodeInfo->pNext, VIDEO_ENCODE_H265_PICTURE_INFO_KHR);
-      if (h265_pi && h265_pi->pStdPictureInfo) {
-         switch (h265_pi->pStdPictureInfo->pic_type) {
-         case STD_VIDEO_H265_PICTURE_TYPE_IDR: ps->pic_control.pic_type = 3; break;
-         case STD_VIDEO_H265_PICTURE_TYPE_I:   ps->pic_control.pic_type = 2; break;
-         case STD_VIDEO_H265_PICTURE_TYPE_B:   ps->pic_control.pic_type = 1; break;
-         default:                              ps->pic_control.pic_type = 0; break;
-         }
-      }
+      VIDEO_REQUIRE(h265_pi && h265_pi->pStdPictureInfo &&
+                    h265_pi->pStdPictureInfo->pic_type == STD_VIDEO_H265_PICTURE_TYPE_IDR);
+      picture_index = h265_pi->pStdPictureInfo->PicOrderCntVal;
+      ps->pic_control.pic_type = 3;
    } else if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR && setup_map) {
       app_id = NVC9B7_SET_APPLICATION_ID_ID_NVENC_AV1;
       nvenc_av1_drv_pic_setup_s *ps = (nvenc_av1_drv_pic_setup_s *)setup_map;
@@ -417,15 +690,16 @@ nvk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
       ps->outputpic_cfg = ps->input_cfg;
       ps->refpic_cfg = ps->input_cfg;
       ps->pic_control.bitstream_buf_size = bs_size;
-      ps->pic_control.pic_type = (vid->frame_num == 0) ? 3 : 0;
-      ps->framehdr_data.frame_type = (vid->frame_num == 0) ? 0 : 1;
       const VkVideoEncodeAV1PictureInfoKHR *av1_pi =
          vk_find_struct_const(pEncodeInfo->pNext, VIDEO_ENCODE_AV1_PICTURE_INFO_KHR);
-      if (av1_pi && av1_pi->pStdPictureInfo) {
-         ps->framehdr_data.frame_type = (unsigned int)av1_pi->pStdPictureInfo->frame_type;
-         ps->pic_control.pic_type =
-            (av1_pi->pStdPictureInfo->frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY) ? 3 : 0;
-      }
+      VIDEO_REQUIRE(av1_pi && av1_pi->pStdPictureInfo &&
+                    av1_pi->pStdPictureInfo->frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY);
+      picture_index = av1_pi->pStdPictureInfo->order_hint;
+      ps->pic_control.pic_type = 3;
+      ps->framehdr_data.frame_type = STD_VIDEO_AV1_FRAME_TYPE_KEY;
+   } else {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
    }
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 30);
@@ -434,7 +708,7 @@ nvk_CmdEncodeVideoKHR(VkCommandBuffer commandBuffer,
    P_MTHD(p, NVC9B7, SET_CONTROL_PARAMS);
    P_INLINE_DATA(p, 0);
    P_MTHD(p, NVC9B7, SET_PICTURE_INDEX);
-   P_INLINE_DATA(p, vid->frame_num++);
+   P_INLINE_DATA(p, picture_index);
    P_MTHD(p, NVC9B7, SET_IN_DRV_PIC_SETUP);
    P_INLINE_DATA(p, (uint32_t)(setup_va >> 8));
    P_MTHD(p, NVC9B7, SET_OUT_ENC_STATUS);

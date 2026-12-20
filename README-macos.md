@@ -10,18 +10,19 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `sm_120`, 12 GB GDD
 
 * **macOS NVGPU KMD Backend (`src/nouveau/vulkan/nvkmd/nvgpu/`):**
   * Bridges NVK directly to `libnvgpu_compute.dylib` (and `nvgpu-brokerd` for multi-process Vulkan sharing) without Linux DRM/libdrm.
-  * Supports 57-bit MMU v3 virtual memory, 1 GB DART-pinned GART, 256 MB Write-Combining BAR1 (`DEVICE_LOCAL | HOST_VISIBLE`), GDDR7 color compression, timeline semaphores, and MSI-X non-stall interrupts.
+  * Live GART accounting includes a contiguous range estimate. The backing cap is 1,856 MiB and the NVK host heap cap is 1,536 MiB. The 256 MiB BAR1 aperture has a 176 MiB pool. Remote BAR1 requires `NVGPU_REMOTE_BAR1=1`. An auxiliary client crash can reset the shared GPU.
 * **Window System Integration:**
-  * Zero-copy 16 KB `CAMetalLayer` WSI (`VK_EXT_metal_surface` / `VK_MVK_macos_surface`).
-  * Direct GPU HDMI/DisplayPort output via `VK_KHR_display` + `VK_KHR_get_display_properties2` (`nvk_wsi_display.c` → `NV_DISPLAY`).
+  * Metal WSI shares a host buffer and blits into the Metal drawable. Frame submission rates do not measure scanout.
+  * HDMI/DisplayPort probing is diagnostic only. Direct scanout and VRR are unavailable. The macOS ICD omits both KHR display instance extensions.
 * **Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_ray_tracing_pipeline`):**
-  * Complete BVH build/encode (`src/nouveau/vulkan/bvh/`), ray-query lowering (`nvk_nir_lower_ray_queries.c`), and monolithic SBT ray-tracing pipeline compiler (`nvk_rt_pipeline.c`) with RayGen, ClosestHit, AnyHit, Miss, Intersection, Callable, `shaderRecordEXT`, `VK_KHR_pipeline_library`, and `vkCmdTraceRaysIndirectKHR`.
-  * Exposes `VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR` (enabling **DX12 RaytracingTier 1.1 / DXR 1.1** under VKD3D-Proton 3.2).
-  * Adds **Opacity Micromap** (`VK_EXT_opacity_micromap`) and **Shader Execution Reordering** (`VK_NV_ray_tracing_invocation_reorder`).
+  * NVK uses shader traversal and a monolithic ray pipeline. Recursion is capped at four levels. Serialization, relocation, property queries and hit/miss dispatch have live regression coverage. Updates can rebuild. Compact copies may retain full size and stack storage is compiler allocated.
+  * The DX12 fixture queries the reported ray tracing tier. DXR workloads require separate validation.
+  * Opacity micromaps and invocation reordering are withheld. Mixed subdivision traversal, preserved hit objects and hardware reordering remain incomplete.
 * **Modern Gaming, ML & Latency Extensions:**
-  * **Low Latency 2** (`VK_NV_low_latency2`), **DLSS / Cubin binary import** (`VK_NVX_binary_import`), **Optical Flow** (`VK_NV_optical_flow`, compute path with `OFA0` broker channel), **FP8** (`VK_EXT_shader_float8`), and **Cooperative Matrix 2**.
+  * Optical flow uses compute with external hints, cost output and quality presets. Scalar FP8 is separate from cooperative matrices. FP8 matrix shapes and incomplete operations are withheld.
+  * `NVK_EXPERIMENTAL=low_latency` enables experimental present-ID correlated queue timestamps. Boost is unsupported. NVX cubin import alone cannot validate DLSS.
 * **Hardware Video (`NVDEC0`):**
-  * Vulkan Video H.264 / HEVC / AV1 (`-Dvideo-codecs=all`) wired through Blackwell NVDEC0 (`0xCFB0`).
+  * H.264 is the default. `NVK_EXPERIMENTAL=video` adds experimental HEVC decode. AV1 decode and all encode codecs are withheld on macOS pending successful output validation. `-Dvideo-codecs=all` controls compilation only.
 * **Universal (`arm64` + `x86_64`) Binary Support:**
   * Cross-compiles both `arm64` (native macOS Vulkan apps) and `x86_64` (Rosetta 2 Wine / DXVK / VKD3D-Proton) slices into a single Universal `libvulkan_nouveau.dylib`.
 
@@ -81,6 +82,20 @@ Point the Vulkan loader at the generated ICD JSON:
 ```bash
 export VK_ICD_FILENAMES="$PWD/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json"
 vulkaninfo --summary
+```
+
+## Verification
+
+Vulkan 1.4 is the API target. The macOS backend reports a zero conformance version pending CTS validation. Rebuild clients and broker together for protocol v3.
+
+```sh
+for dir in build-macos build-macos-x86_64; do
+  python3 src/nouveau/compiler/tests/run_nak_fp8.py "$dir"
+  python3 src/nouveau/vulkan/tests/run_flow_latency_test.py "$dir" --shader
+  python3 src/nouveau/vulkan/tests/run_video_record_test.py "$dir"
+done
+make -C ../nvgpu-apple-kext/compute verify-build verify-host
+../nvgpu-apple-kext/compute/tests/run_vulkan.sh
 ```
 
 ## License

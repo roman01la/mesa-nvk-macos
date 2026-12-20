@@ -158,10 +158,19 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 
    AccelerationStructureInstance instance = DEREF(REF(AccelerationStructureInstance)(src_ptr));
 
-   /* An inactive instance is one whose acceleration structure handle is VK_NULL_HANDLE. Since the active terminology is
-    * only relevant for BVH updates, which we do not implement, we can also skip instances with mask == 0.
-    */
-   if (instance.accelerationStructureReference == 0 || instance.custom_instance_and_mask < (1u << 24u))
+   /* A non-null instance may change masks on UPDATE. It needs a stable
+    * slot even when the original mask was zero. Never follow a null BLAS. */
+   if (instance.accelerationStructureReference == 0) {
+      if (VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE) {
+         DEREF(node).base_ptr = uint64_t(0);
+         DEREF(node).otw_matrix = mat3x4(1.0);
+         DEREF(node).custom_instance_and_mask = 0;
+         DEREF(node).sbt_offset_and_flags = 0;
+         DEREF(node).instance_id = global_id;
+      }
+      return false;
+   }
+   if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE && instance.custom_instance_and_mask < (1u << 24u))
       return false;
 
    DEREF(node).base_ptr = instance.accelerationStructureReference;
@@ -190,8 +199,12 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(instance.accelerationStructureReference, mat3x4(transform));
 #endif
 
-   if (any(isnan(bounds.min)) || any(isnan(bounds.max)))
-      return false;
+   if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
+      if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
+         return false;
+      /* A non-null, empty BLAS may be replaced on UPDATE. */
+      bounds.min = bounds.max = vec3(0);
+   }
 
    DEREF(node).base.aabb = bounds;
    DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
@@ -250,7 +263,7 @@ main(void)
       is_active = build_instance(bounds, src_ptr, dst_ptr, global_id);
    }
 
-   if (VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
+   if (VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE && node_type != vk_ir_node_instance)
       is_active = true;
 
    uint32_t id = is_active ? pack_ir_node_id(dst_offset, node_type) : VK_BVH_INVALID_NODE;

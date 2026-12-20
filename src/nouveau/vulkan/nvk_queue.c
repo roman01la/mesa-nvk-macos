@@ -10,6 +10,8 @@
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
 #include "nvk_rust.h"
+#include "vk_sync.h"
+#include "util/u_memory.h"
 #include "nv_push.h"
 
 #include "nv_push_cl9039.h"
@@ -197,6 +199,31 @@ nvk_queue_heap_state_bind_dev_heaps(struct nvk_queue *queue,
    return VK_SUCCESS;
 }
 
+/* macOS unmaps a BO immediately at its last unref. Keep the previous
+ * scratch allocation mapped until this queue has executed its replacement
+ * state. Independent queues can switch at different points in time. */
+struct nvk_retired_slm {
+   struct nvk_retired_slm *next;
+   struct nvkmd_mem *mem;
+   uint64_t point;
+};
+
+static void
+nvk_queue_slm_reap(struct nvk_queue_slm_state *qss, uint64_t completed)
+{
+   struct nvk_retired_slm **link = &qss->retired;
+   while (*link) {
+      struct nvk_retired_slm *old = *link;
+      if (old->point > completed) {
+         link = &old->next;
+         continue;
+      }
+      *link = old->next;
+      nvkmd_mem_unref(old->mem);
+      FREE(old);
+   }
+}
+
 static void
 nvk_queue_slm_state_init(struct nvk_queue_slm_state *qss)
 {
@@ -211,6 +238,7 @@ static void
 nvk_queue_slm_state_finish(struct nvk_device *dev,
                            struct nvk_queue_slm_state *qss)
 {
+   nvk_queue_slm_reap(qss, UINT64_MAX);
    if (qss->mem)
       nvkmd_mem_unref(qss->mem);
 }
@@ -224,6 +252,14 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
 
    struct nvkmd_mem *mem;
    uint32_t bytes_per_warp, bytes_per_tpc;
+   if (qss->retired) {
+      uint64_t completed;
+      VkResult result = vk_sync_get_value(&dev->vk, queue->push_stream.sync, &completed);
+      if (result != VK_SUCCESS)
+         return result;
+      nvk_queue_slm_reap(qss, completed);
+   }
+
    mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
    if (qss->mem == mem &&
        qss->bytes_per_warp == bytes_per_warp &&
@@ -234,8 +270,26 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
       return VK_SUCCESS;
    }
 
-   if (qss->mem)
+   if (qss->mem) {
+#ifdef __APPLE__
+      struct nvk_retired_slm *old = CALLOC_STRUCT(nvk_retired_slm);
+      if (!old) {
+         if (mem)
+            nvkmd_mem_unref(mem);
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      old->mem = qss->mem;
+      old->point = queue->push_stream.next_time_point;
+      old->next = qss->retired;
+      qss->retired = old;
+      if (getenv("NVGPU_TRACE_SLM"))
+         fprintf(stderr, "[slm] queue=%u replace=%llu size=%llu point=%llu\n",
+                 queue->vk.queue_family_index, (unsigned long long)qss->mem->size_B,
+                 (unsigned long long)(mem ? mem->size_B : 0), (unsigned long long)old->point);
+#else
       nvkmd_mem_unref(qss->mem);
+#endif
+   }
    qss->mem = mem;
    qss->bytes_per_warp = bytes_per_warp;
    qss->bytes_per_tpc = bytes_per_tpc;

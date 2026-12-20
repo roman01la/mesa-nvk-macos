@@ -14,6 +14,8 @@
 
 #include "nvk_cmd_buffer.h"
 #include "nvk_device.h"
+#include "nvk_descriptor_set.h"
+#include "nv_push_cl90c0.h"
 #include "nvk_entrypoints.h"
 #include "nvk_image_view.h"
 #include "nvk_physical_device.h"
@@ -30,7 +32,8 @@ struct nvk_of_push {
    uint32_t flow_w;
    uint32_t flow_h;
    int32_t  search_radius;
-   uint32_t pad;
+   uint32_t has_hint;
+   uint32_t monochrome;
 };
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -47,34 +50,15 @@ nvk_GetPhysicalDeviceOpticalFlowImageFormatsNV(
    VkOpticalFlowUsageFlagsNV usage = pOpticalFlowImageFormatInfo
                                      ? pOpticalFlowImageFormatInfo->usage : 0;
 
-   if (usage & (VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV | VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV)) {
-      if (usage & VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV) {
-         static const VkFormat in_fmts[] = {
-            VK_FORMAT_B8G8R8A8_UNORM,
-            VK_FORMAT_R8G8B8A8_UNORM,
-            VK_FORMAT_R8_UNORM,
-            VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-         };
-         for (size_t i = 0; i < ARRAY_SIZE(in_fmts); i++) {
-            vk_outarray_append_typed(VkOpticalFlowImageFormatPropertiesNV, &out, p) {
-               p->format = in_fmts[i];
-            }
-         }
-      }
-      if (usage & VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV) {
-         vk_outarray_append_typed(VkOpticalFlowImageFormatPropertiesNV, &out, p) {
-            p->format = VK_FORMAT_R16G16_SINT;
-         }
-      }
-   }
-   if (usage & VK_OPTICAL_FLOW_USAGE_HINT_BIT_NV) {
+   static const VkFormat formats[] = {
+      VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8_UNORM,
+      VK_FORMAT_R16G16_SINT, VK_FORMAT_R8_UINT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+      if (!usage || (usage & ~nvk_optical_flow_usage(formats[i])))
+         continue;
       vk_outarray_append_typed(VkOpticalFlowImageFormatPropertiesNV, &out, p) {
-         p->format = VK_FORMAT_R16G16_SINT;
-      }
-   }
-   if (usage & VK_OPTICAL_FLOW_USAGE_COST_BIT_NV) {
-      vk_outarray_append_typed(VkOpticalFlowImageFormatPropertiesNV, &out, p) {
-         p->format = VK_FORMAT_R8_UINT;
+         p->format = formats[i];
       }
    }
 
@@ -88,8 +72,34 @@ nvk_CreateOpticalFlowSessionNV(VkDevice _device,
                                VkOpticalFlowSessionNV *pSession)
 {
    VK_FROM_HANDLE(nvk_device, dev, _device);
-   if (!pCreateInfo || pCreateInfo->width < 1 || pCreateInfo->height < 1)
-      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   *pSession = VK_NULL_HANDLE;
+   if (!pCreateInfo || pCreateInfo->width < 32 || pCreateInfo->height < 32 ||
+       pCreateInfo->width > 4096 || pCreateInfo->height > 4096)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+
+   const VkOpticalFlowSessionCreateFlagsNV flags = pCreateInfo->flags;
+   if ((flags & ~(VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_HINT_BIT_NV |
+                  VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_COST_BIT_NV)) ||
+       (pCreateInfo->outputGridSize != VK_OPTICAL_FLOW_GRID_SIZE_1X1_BIT_NV &&
+        pCreateInfo->outputGridSize != VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV &&
+        pCreateInfo->outputGridSize != VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV) ||
+       ((flags & VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_HINT_BIT_NV) &&
+        pCreateInfo->hintGridSize != VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV))
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (!(nvk_optical_flow_usage(pCreateInfo->imageFormat) & VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV) ||
+       pCreateInfo->flowVectorFormat != VK_FORMAT_R16G16_SINT ||
+       ((flags & VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_COST_BIT_NV) &&
+        pCreateInfo->costFormat != VK_FORMAT_R8_UINT))
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   uint32_t radius;
+   switch (pCreateInfo->performanceLevel) {
+   case VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_FAST_NV: radius = 4; break;
+   case VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_UNKNOWN_NV:
+   case VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_MEDIUM_NV: radius = 8; break;
+   case VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_SLOW_NV: radius = 16; break;
+   default: return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
 
    struct nvk_optical_flow_session *sess =
       vk_object_zalloc(&dev->vk, pAllocator, sizeof(*sess),
@@ -100,11 +110,10 @@ nvk_CreateOpticalFlowSessionNV(VkDevice _device,
    sess->width = pCreateInfo->width;
    sess->height = pCreateInfo->height;
    sess->image_format = pCreateInfo->imageFormat;
-   sess->output_grid_size = pCreateInfo->outputGridSize
-                            ? pCreateInfo->outputGridSize
-                            : VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV;
-   sess->hint_grid_size = pCreateInfo->hintGridSize;
-   sess->flags = pCreateInfo->flags;
+   /* The 1x1, 2x2 and 4x4 grid bit values equal their pixel spacing. */
+   sess->grid = pCreateInfo->outputGridSize;
+   sess->radius = radius;
+   sess->flags = flags;
 
    *pSession = nvk_optical_flow_session_to_handle(sess);
    return VK_SUCCESS;
@@ -131,35 +140,50 @@ nvk_BindOpticalFlowSessionImageNV(VkDevice _device,
 {
    VK_FROM_HANDLE(nvk_device, dev, _device);
    VK_FROM_HANDLE(nvk_optical_flow_session, sess, session);
-   (void)layout;
    if (!sess)
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
 
+   unsigned binding;
+   VkFormat format = VK_FORMAT_R16G16_SINT;
+   uint32_t grid = sess->grid;
    switch (bindingPoint) {
    case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_INPUT_NV:
-      sess->view_input = view;
-      break;
    case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_REFERENCE_NV:
-      sess->view_ref = view;
-      break;
-   case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_HINT_NV:
-      sess->view_hint = view;
+      binding = bindingPoint == VK_OPTICAL_FLOW_SESSION_BINDING_POINT_INPUT_NV ? 0 : 1;
+      format = sess->image_format;
+      grid = 1;
       break;
    case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_FLOW_VECTOR_NV:
-      sess->view_flow = view;
-      break;
-   case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_BACKWARD_FLOW_VECTOR_NV:
-      sess->view_flow_backward = view;
+      binding = 2;
       break;
    case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_COST_NV:
-      sess->view_cost = view;
+      if (!(sess->flags & VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_COST_BIT_NV))
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      binding = 3;
+      format = VK_FORMAT_R8_UINT;
       break;
-   case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_BACKWARD_COST_NV:
-      sess->view_cost_backward = view;
+   case VK_OPTICAL_FLOW_SESSION_BINDING_POINT_HINT_NV:
+      if (!(sess->flags & VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_HINT_BIT_NV))
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      binding = 4;
+      grid = 4;
       break;
    default:
-      break;
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
    }
+
+   VK_FROM_HANDLE(nvk_image_view, iv, view);
+   if (iv && (iv->vk.format != format || iv->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
+              iv->vk.extent.width != DIV_ROUND_UP(sess->width, grid) ||
+              iv->vk.extent.height != DIV_ROUND_UP(sess->height, grid) ||
+              iv->vk.image->samples != VK_SAMPLE_COUNT_1_BIT ||
+              !(iv->vk.usage & (binding < 2 ? VK_IMAGE_USAGE_SAMPLED_BIT :
+                                               VK_IMAGE_USAGE_STORAGE_BIT))))
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   sess->bindings[binding] = (VkDescriptorImageInfo) {
+      .imageView = view, .imageLayout = layout,
+   };
    return VK_SUCCESS;
 }
 
@@ -175,16 +199,17 @@ nvk_of_get_pipeline(struct nvk_device *dev,
    static const uint64_t key_pipe    = 0x4E564F4650495031ULL;
    static const uint64_t key_sampler = 0x4E564F46534D5031ULL;
 
-   const VkDescriptorSetLayoutBinding bindings[4] = {
+   const VkDescriptorSetLayoutBinding bindings[5] = {
       { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
       { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
       { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
       { 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
    };
    const VkDescriptorSetLayoutCreateInfo dsl_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
       .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-      .bindingCount = 4,
+      .bindingCount = ARRAY_SIZE(bindings),
       .pBindings = bindings,
    };
    VkResult res = vk_meta_create_descriptor_set_layout(&dev->vk, &dev->meta, &dsl_info,
@@ -211,8 +236,8 @@ nvk_of_get_pipeline(struct nvk_device *dev,
 
    const VkSamplerCreateInfo samp_info = {
       .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-      .magFilter = VK_FILTER_NEAREST,
-      .minFilter = VK_FILTER_NEAREST,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
       .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -254,54 +279,77 @@ nvk_CmdOpticalFlowExecuteNV(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(nvk_optical_flow_session, sess, session);
-   (void)pExecuteInfo;
-   if (!sess || !sess->view_input || !sess->view_ref || !sess->view_flow)
+   /* This search has no hidden temporal state, so DISABLE_TEMPORAL_HINTS
+    * is always respected. Explicit external hint images remain independent. */
+   if (!sess || !pExecuteInfo || pExecuteInfo->regionCount ||
+       (pExecuteInfo->flags & ~VK_OPTICAL_FLOW_EXECUTE_DISABLE_TEMPORAL_HINTS_BIT_NV)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
+   }
+   bool cost = sess->flags & VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_COST_BIT_NV;
+   bool hint = sess->flags & VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_HINT_BIT_NV;
+   if (!sess->bindings[0].imageView || !sess->bindings[1].imageView ||
+       !sess->bindings[2].imageView || (cost && !sess->bindings[3].imageView) ||
+       (hint && !sess->bindings[4].imageView)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_INITIALIZATION_FAILED);
+      return;
+   }
 
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
    VkPipelineLayout layout = VK_NULL_HANDLE;
    VkPipeline pipe = VK_NULL_HANDLE;
    VkSampler sampler = VK_NULL_HANDLE;
-   if (nvk_of_get_pipeline(dev, &dsl, &layout, &pipe, &sampler) != VK_SUCCESS)
+   VkResult result = nvk_of_get_pipeline(dev, &dsl, &layout, &pipe, &sampler);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
       return;
-
-   uint32_t grid = 4;
-   if (sess->output_grid_size == VK_OPTICAL_FLOW_GRID_SIZE_1X1_BIT_NV) grid = 1;
-   else if (sess->output_grid_size == VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV) grid = 2;
+   }
 
    struct nvk_of_push pc = {
       .width = sess->width,
       .height = sess->height,
-      .grid_size = grid,
-      .has_cost = sess->view_cost ? 1u : 0u,
-      .flow_w = DIV_ROUND_UP(sess->width, grid),
-      .flow_h = DIV_ROUND_UP(sess->height, grid),
-      .search_radius = 8,
+      .grid_size = sess->grid,
+      .has_cost = cost,
+      .flow_w = DIV_ROUND_UP(sess->width, sess->grid),
+      .flow_h = DIV_ROUND_UP(sess->height, sess->grid),
+      .search_radius = sess->radius,
+      .has_hint = hint,
+      .monochrome = sess->image_format == VK_FORMAT_R8_UNORM,
    };
 
-   const VkDescriptorImageInfo di_in   = { sampler, sess->view_input, VK_IMAGE_LAYOUT_GENERAL };
-   const VkDescriptorImageInfo di_ref  = { sampler, sess->view_ref,   VK_IMAGE_LAYOUT_GENERAL };
-   const VkDescriptorImageInfo di_flow = { VK_NULL_HANDLE, sess->view_flow, VK_IMAGE_LAYOUT_GENERAL };
-   const VkDescriptorImageInfo di_cost = { VK_NULL_HANDLE, sess->view_cost ? sess->view_cost : sess->view_flow, VK_IMAGE_LAYOUT_GENERAL };
+   VkDescriptorImageInfo descriptors[5];
+   memcpy(descriptors, sess->bindings, sizeof(descriptors));
+   descriptors[0].sampler = descriptors[1].sampler = sampler;
+   VkWriteDescriptorSet writes[ARRAY_SIZE(descriptors)];
+   for (unsigned i = 0; i < ARRAY_SIZE(writes); i++) {
+      writes[i] = (VkWriteDescriptorSet) {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = i,
+         .descriptorCount = 1,
+         .descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+                                   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &descriptors[i],
+      };
+   }
 
-   const VkWriteDescriptorSet writes[4] = {
-      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_in },
-      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ref },
-      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_flow },
-      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_cost },
-   };
-
+   /* Preserve the application's compute pipeline and descriptor state as
+    * for the other NVK meta dispatches. */
+   assert(cmd->state.cs.descriptors.flush_root == NULL);
+   struct nvk_compute_state saved = cmd->state.cs;
+   nvk_cmd_invalidate_compute_state(cmd);
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
+   P_IMMD_WORD(p, NV90C0, SET_RENDER_ENABLE_OVERRIDE, MODE_ALWAYS_RENDER);
    dev->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
    dev->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                                  layout, 0, 4, writes);
+                                                  layout, 0, ARRAY_SIZE(writes), writes);
    dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                            0, sizeof(pc), &pc);
    dev->vk.dispatch_table.CmdDispatch(commandBuffer,
                                       DIV_ROUND_UP(pc.flow_w, 8u),
                                       DIV_ROUND_UP(pc.flow_h, 8u), 1);
+   p = nvk_cmd_buffer_push(cmd, 1);
+   P_IMMD_WORD(p, NV90C0, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
+   nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+   cmd->state.cs = saved;
 }

@@ -41,6 +41,7 @@ struct nvk_physical_device {
    struct nv_device_info info;
    enum nvk_debug debug_flags;
    bool ssbo_align_4b;
+   bool gb205_ttu;
 
    struct nvkmd_pdev *nvkmd;
 

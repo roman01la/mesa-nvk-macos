@@ -26,8 +26,6 @@ struct nvk_video_session {
     * from codec parameters.
     */
    struct nvk_vid_mem mems[8];
-   /** Frame sequence counter for H.265/AV1 decode and NVENC encode */
-   uint32_t frame_num;
    /** Opaque pointer to data managed by the Rust side (H.264 decode only). */
    void *rust;
 };

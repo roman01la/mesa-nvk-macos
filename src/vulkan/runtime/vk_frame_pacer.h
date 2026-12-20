@@ -65,6 +65,13 @@ struct vk_frame_time_info {
     * execution of the submission on the GPU.
     */
    int64_t min_delay;
+   /* GPU submission envelope in the host calibration domain. A presentation
+    * with no unique swapchain and present ID cannot be attributed to a report.
+    */
+   uint64_t gpu_start_ns;
+   uint64_t gpu_end_ns;
+   VkSwapchainKHR swapchain;
+   uint64_t present_id;
 };
 
 /*
@@ -110,7 +117,10 @@ void vk_frame_pacer_finish(struct vk_device *device);
  *
  * Note: This function is not thread-safe against concurrent calls.
  */
-void vk_frame_pacer_enable(struct vk_frame_pacer *frame_pacer);
+VkResult vk_frame_pacer_enable(struct vk_frame_pacer *frame_pacer);
+
+/* Mark an extra queue as latency sensitive. Serialize with enable/disable. */
+void vk_frame_pacer_mark_latency_queue(struct vk_frame_pacer *frame_pacer, VkQueue queue);
 
 /*
  * Disable frame pacer.

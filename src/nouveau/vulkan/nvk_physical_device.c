@@ -13,6 +13,7 @@
 #include "nvk_image_view.h"
 #include "nvk_instance.h"
 #include "nvk_sampler.h"
+#include "nvk_rt_pipeline.h"
 #include "nvk_shader.h"
 #include "nvk_wsi.h"
 #include "nvkmd/nvkmd.h"
@@ -90,21 +91,28 @@ nvk_get_vk_version(const struct nv_device_info *info)
 }
 
 static bool
-nvk_is_conformant(const struct nv_device_info *info)
+nvk_class_supported(const struct nv_device_info *info)
 {
    /* Tegra is not currently supported */
    if (info->type != NV_DEVICE_TYPE_DIS)
       return false;
 
-   /* Everything Kepler through Ada is conformant */
+   /* Supported class ranges do not establish platform conformance. */
    if (info->cls_eng3d >= KEPLER_A && info->cls_eng3d <= ADA_A)
       return true;
 
-   /* And also Blackwell B */
-   if (info->cls_eng3d == BLACKWELL_B)
-      return true;
+   return info->cls_eng3d == BLACKWELL_B;
+}
 
+static bool
+nvk_is_conformant(const struct nv_device_info *info)
+{
+#ifdef __APPLE__
+   /* The NVGPU memory manager and Metal WSI have no macOS CTS result. */
    return false;
+#else
+   return nvk_class_supported(info);
+#endif
 }
 
 static bool
@@ -121,16 +129,27 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
                           struct vk_device_extension_table *ext)
 {
    const bool h264dec = nvk_video_enabled(instance, info);
-   const bool h265dec = info->has_video && VIDEO_CODEC_H265DEC;
-   const bool av1dec  = info->has_video && VIDEO_CODEC_AV1DEC;
-   const bool h264enc = info->has_video && VIDEO_CODEC_H264ENC;
-   const bool h265enc = info->has_video && VIDEO_CODEC_H265ENC;
-   const bool av1enc  = info->has_video && VIDEO_CODEC_AV1ENC;
+   /* The separate Rust H.264 decoder is available by default on macOS.
+    * The new C paths require an explicit opt-in until DPB and feedback
+    * handling are validated with real multi-frame streams. */
+   const bool extra_video = info->has_video &&
+      (instance->experimental_flags & NVK_EXPERIMENTAL_VIDEO);
+   const bool h265dec = extra_video && VIDEO_CODEC_H265DEC;
+#ifdef __APPLE__
+   /* Do not enable the unvalidated AV1 and encode paths via the general
+    * video switch. Native media probes still report firmware failures. */
+   const bool av1dec = false;
+   const bool h264enc = false, h265enc = false, av1enc = false;
+#else
+   const bool av1dec  = extra_video && VIDEO_CODEC_AV1DEC;
+   const bool h264enc = extra_video && VIDEO_CODEC_H264ENC;
+   const bool h265enc = extra_video && VIDEO_CODEC_H265ENC;
+   const bool av1enc  = extra_video && VIDEO_CODEC_AV1ENC;
+#endif
    const bool video_dec = h264dec || h265dec || av1dec;
    const bool video_enc = h264enc || h265enc || av1enc;
    const bool video = video_dec || video_enc;
    const bool has_cmat = info->cls_eng3d >= TURING_A && info->chipset != 0x167 && info->chipset != 0x168;
-   const bool has_rt = info->cls_eng3d >= TURING_A;
    const bool has_dma_buf = kmd_info->has_dma_buf;
    const bool has_tiled_bos = kmd_info->has_alloc_tiled;
 
@@ -268,8 +287,8 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_video_encode_h264 = h264enc,
       .KHR_video_encode_h265 = h265enc,
       .KHR_video_encode_av1 = av1enc,
-      .KHR_video_maintenance1 = video,
-      .KHR_video_maintenance2 = video,
+      .KHR_video_maintenance1 = false,
+      .KHR_video_maintenance2 = false,
       .KHR_vulkan_memory_model = info->cls_eng3d >= MAXWELL_A,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
@@ -342,7 +361,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_nested_command_buffer = true,
       .EXT_cooperative_matrix_maintenance1 = has_cmat,
       .EXT_shader_float8 = has_cmat,
-      .EXT_opacity_micromap = has_rt,
+      .EXT_opacity_micromap = false,
       .EXT_non_seamless_cube_map = true,
       .EXT_pci_bus_info = info->type == NV_DEVICE_TYPE_DIS,
       .EXT_pipeline_creation_cache_control = true,
@@ -404,9 +423,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .MESA_image_alignment_control = true,
       .NV_compute_shader_derivatives = info->cls_eng3d >= TURING_A,
       .NV_cooperative_matrix2 = has_cmat,
-      .NV_low_latency2 = true,
-      .NV_optical_flow = info->sm >= 120,
-      .NV_ray_tracing_invocation_reorder = has_rt,
+      .NV_low_latency2 = (instance->experimental_flags & NVK_EXPERIMENTAL_LOW_LATENCY) != 0,
+      .NV_optical_flow = info->sm >= 120 && !getenv("NVGPU_NO_ASYNC_COMPUTE"),
+      .NV_ray_tracing_invocation_reorder = false,
       .NV_shader_atomic_float16_vector = info->cls_eng3d >= TURING_A,
       .NV_shader_sm_builtins = true,
       .NVX_image_view_handle = info->cls_eng3d >= MAXWELL_A, /* needs true bindless descriptors */
@@ -598,30 +617,30 @@ nvk_get_device_features(const struct nv_device_info *info,
 
       /* VK_EXT_shader_float8 */
       .shaderFloat8 = info->cls_eng3d >= TURING_A && !is_tu11x,
-      .shaderFloat8CooperativeMatrix = info->cls_eng3d >= TURING_A && !is_tu11x,
+      .shaderFloat8CooperativeMatrix = false,
 
       /* VK_NV_cooperative_matrix2 */
       .cooperativeMatrixWorkgroupScope = false,
       .cooperativeMatrixFlexibleDimensions = info->cls_eng3d >= TURING_A && !is_tu11x,
-      .cooperativeMatrixReductions = info->cls_eng3d >= TURING_A && !is_tu11x,
-      .cooperativeMatrixConversions = info->cls_eng3d >= TURING_A && !is_tu11x,
-      .cooperativeMatrixPerElementOperations = info->cls_eng3d >= TURING_A && !is_tu11x,
+      .cooperativeMatrixReductions = false,
+      .cooperativeMatrixConversions = false,
+      .cooperativeMatrixPerElementOperations = false,
       .cooperativeMatrixTensorAddressing = false,
       .cooperativeMatrixBlockLoads = false,
 
       /* VK_EXT_opacity_micromap */
-      .micromapEXT = info->cls_eng3d >= TURING_A,
+      .micromapEXT = supported_extensions->EXT_opacity_micromap,
       .micromapCaptureReplay = false,
       .micromapHostCommands = false,
 
       /* VK_NV_ray_tracing_invocation_reorder */
-      .rayTracingInvocationReorderNV = info->cls_eng3d >= TURING_A,
+      .rayTracingInvocationReorderNV = supported_extensions->NV_ray_tracing_invocation_reorder,
 
       /* VK_NV_optical_flow */
-      .opticalFlow = info->sm >= 120,
+      .opticalFlow = supported_extensions->NV_optical_flow,
 
       /* VK_KHR_video_encode_av1 */
-      .videoEncodeAV1 = info->has_video && VIDEO_CODEC_AV1ENC,
+      .videoEncodeAV1 = supported_extensions->KHR_video_encode_av1,
 
       /* VK_KHR_compute_shader_derivatives */
       .computeDerivativeGroupQuads = info->cls_eng3d >= TURING_A,
@@ -691,13 +710,13 @@ nvk_get_device_features(const struct nv_device_info *info,
 
       /* VK_KHR_unified_image_layouts */
       .unifiedImageLayouts = true,
-      .unifiedImageLayoutsVideo = true,
+      .unifiedImageLayoutsVideo = false,
 
       /* VK_KHR_video_maintenance1 */
-      .videoMaintenance1 = true,
+      .videoMaintenance1 = false,
 
       /* VK_KHR_video_maintenance2 */
-      .videoMaintenance2 = true,
+      .videoMaintenance2 = false,
 
       /* VK_KHR_workgroup_memory_explicit_layout */
       .workgroupMemoryExplicitLayout = true,
@@ -1359,7 +1378,7 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       /* VK_KHR_acceleration_structure */
       .maxGeometryCount = (1u << 24) - 1,
       .maxInstanceCount = (1u << 24) - 1,
-      .maxPrimitiveCount = (1u << 29) - 1,
+      .maxPrimitiveCount = (1u << 24) - 1,
       .maxPerStageDescriptorAccelerationStructures = 1048576,
       .maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 1048576,
       .maxDescriptorSetAccelerationStructures = 1048576,
@@ -1368,7 +1387,7 @@ nvk_get_device_properties(const struct nvk_instance *instance,
 
       /* VK_KHR_ray_tracing_pipeline */
       .shaderGroupHandleSize = 32,
-      .maxRayRecursionDepth = 8,
+      .maxRayRecursionDepth = NVK_RT_MAX_RECURSION,
       .maxShaderGroupStride = 4096,
       .shaderGroupBaseAlignment = 64,
       .shaderGroupHandleCaptureReplaySize = 32,
@@ -1720,6 +1739,11 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
                                 ? MAX2(eff_budget - gart_used, 4ULL << 20)
                                 : (4ULL << 20);
       sysmem_size_B = MIN2(sysmem_size_B, gart_avail);
+      /* A collection of small holes cannot satisfy a large allocation. */
+      if (pdev->nvkmd->ops->get_gart_available) {
+         const uint64_t contiguous = pdev->nvkmd->ops->get_gart_available(pdev->nvkmd);
+         sysmem_size_B = MIN2(sysmem_size_B, MAX2(contiguous, 4ULL << 20));
+      }
    } else {
       sysmem_size_B = MIN2(sysmem_size_B, 1536ULL << 20);
    }
@@ -1750,7 +1774,7 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
       goto fail_nvkmd;
    }
 
-   if (!nvk_is_conformant(&nvkmd->dev_info) &&
+   if (!nvk_class_supported(&nvkmd->dev_info) &&
        !debug_get_bool_option("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", false)) {
 #ifdef NDEBUG
       result = VK_ERROR_INCOMPATIBLE_DRIVER;
@@ -1818,6 +1842,12 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
 
    pdev->nvkmd = nvkmd;
    pdev->info = nvkmd->dev_info;
+   pdev->gb205_ttu = false;
+#ifdef __APPLE__
+   const char *ttu = getenv("NVK_GB205_TTU");
+   pdev->gb205_ttu = pdev->info.device_id == 0x2f04 &&
+                     pdev->info.sm == 120 && ttu && strcmp(ttu, "1") == 0;
+#endif
    pdev->debug_flags = instance->debug_flags;
 
    pdev->nak = nak_compiler_create(&pdev->info);
@@ -1921,7 +1951,7 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
 #ifdef __APPLE__
       /* Place 256 MB WC BAR1 (DEVICE_LOCAL|HOST_VISIBLE) AFTER cached GART
        * sysmem so generic HOST_VISIBLE|HOST_COHERENT staging/readback/placed-map
-       * requests use cached Normal RAM (1 GB DART GART), while apps explicitly
+       * requests use cached Normal RAM (DART GART), while apps explicitly
        * requesting DEVICE_LOCAL|HOST_VISIBLE get direct WC BAR1 VRAM. */
       if (pdev->info.vram_size_B > 0 && pdev->info.bar_size_B > 0 &&
           pdev->info.cls_eng3d >= MAXWELL_A) {
@@ -1968,19 +1998,19 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
          .queue_count = 2,
       };
    }
-   if (nvk_video_enabled(instance, &pdev->info)) {
+   if (supported_extensions.KHR_video_decode_queue) {
       pdev->queue_families[pdev->queue_family_count++] = (struct nvk_queue_family) {
          .queue_flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR |
                         VK_QUEUE_SPARSE_BINDING_BIT,
          .queue_count = 1,
       };
-      if (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC || VIDEO_CODEC_AV1ENC) {
-         pdev->queue_families[pdev->queue_family_count++] = (struct nvk_queue_family) {
-            .queue_flags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR |
-                           VK_QUEUE_SPARSE_BINDING_BIT,
-            .queue_count = 1,
-         };
-      }
+   }
+   if (supported_extensions.KHR_video_encode_queue) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct nvk_queue_family) {
+         .queue_flags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR |
+                        VK_QUEUE_SPARSE_BINDING_BIT,
+         .queue_count = 1,
+      };
    }
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
@@ -2197,19 +2227,19 @@ nvk_GetPhysicalDeviceQueueFamilyProperties2(
                VkQueueFamilyVideoPropertiesKHR *p = (void *)ext;
                p->videoCodecOperations = 0;
                if (queue_family->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
-                  if (VIDEO_CODEC_H264DEC)
+                  if (pdev->vk.supported_extensions.table.KHR_video_decode_h264)
                      p->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
-                  if (VIDEO_CODEC_H265DEC)
+                  if (pdev->vk.supported_extensions.table.KHR_video_decode_h265)
                      p->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
-                  if (VIDEO_CODEC_AV1DEC)
+                  if (pdev->vk.supported_extensions.table.KHR_video_decode_av1)
                      p->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
                }
                if (queue_family->queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) {
-                  if (VIDEO_CODEC_H264ENC)
+                  if (pdev->vk.supported_extensions.table.KHR_video_encode_h264)
                      p->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
-                  if (VIDEO_CODEC_H265ENC)
+                  if (pdev->vk.supported_extensions.table.KHR_video_encode_h265)
                      p->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
-                  if (VIDEO_CODEC_AV1ENC)
+                  if (pdev->vk.supported_extensions.table.KHR_video_encode_av1)
                      p->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
                }
                break;
@@ -2459,33 +2489,7 @@ nvk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(VkPhysicalDevice physicalDev
             }
          }
       }
-      /* VK_EXT_shader_float8 cooperative matrix shapes (lowered to Tensor Core FP16 MMA) */
-      const VkComponentTypeKHR fp8_types[2] = {
-         VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
-         VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT,
-      };
-      const VkComponentTypeKHR acc_types[2] = {
-         VK_COMPONENT_TYPE_FLOAT16_KHR,
-         VK_COMPONENT_TYPE_FLOAT32_KHR,
-      };
-      for (unsigned fi = 0; fi < 2; fi++) {
-         for (unsigned ai = 0; ai < 2; ai++) {
-            vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
-               *p = (VkCooperativeMatrixPropertiesKHR) {
-                  .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
-                  .MSize = 16,
-                  .NSize = 8,
-                  .KSize = 16,
-                  .AType = fp8_types[fi],
-                  .BType = fp8_types[fi],
-                  .CType = acc_types[ai],
-                  .ResultType = acc_types[ai],
-                  .saturatingAccumulation = VK_FALSE,
-                  .scope = VK_SCOPE_SUBGROUP_KHR,
-               };
-            }
-         }
-      }
+      /* FP8 fragments require a different lane layout from FP16 MMA. */
    }
 
    return vk_outarray_status(&out);
@@ -2538,29 +2542,7 @@ nvk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
             .workgroupInvocations = 32,
          };
       }
-      const VkComponentTypeKHR fp8_types[2] = {
-         VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
-         VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT,
-      };
-      for (unsigned fi = 0; fi < 2; fi++) {
-         for (unsigned i = 0; i < 2; i++) {
-            vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
-               *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
-                  .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
-                  .MGranularity = 16,
-                  .NGranularity = 8,
-                  .KGranularity = 16,
-                  .AType = fp8_types[fi],
-                  .BType = fp8_types[fi],
-                  .CType = res_types[i],
-                  .ResultType = res_types[i],
-                  .saturatingAccumulation = VK_FALSE,
-                  .scope = VK_SCOPE_SUBGROUP_KHR,
-                  .workgroupInvocations = 32,
-               };
-            }
-         }
-      }
+      /* FP8 fragments require a different lane layout from FP16 MMA. */
    }
 
    return vk_outarray_status(&out);
@@ -2573,7 +2555,13 @@ nvk_GetPhysicalDeviceCooperativeMatrixProperties2EXT(
    uint32_t *pPropertyCount,
    VkCooperativeMatrixProperties2EXT *pProperties)
 {
-   (void)pCooperativeMatrixInfo;
+   /* Only subgroup scope is implemented. invocations applies to
+    * workgroup scope only. NVK subgroups have 32 invocations. */
+   if (pCooperativeMatrixInfo && pCooperativeMatrixInfo->subgroupSize &&
+       pCooperativeMatrixInfo->subgroupSize != 32) {
+      *pPropertyCount = 0;
+      return VK_SUCCESS;
+   }
    uint32_t base_count = 0;
    nvk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice, &base_count, NULL);
    VkCooperativeMatrixPropertiesKHR *base = NULL;
@@ -2591,7 +2579,7 @@ nvk_GetPhysicalDeviceCooperativeMatrixProperties2EXT(
    for (uint32_t i = 0; i < base_count; i++) {
       if (pCooperativeMatrixInfo && pCooperativeMatrixInfo->scope != base[i].scope)
          continue;
-      if (want_sat && !base[i].saturatingAccumulation)
+      if (want_sat != (bool)base[i].saturatingAccumulation)
          continue;
       vk_outarray_append_typed(VkCooperativeMatrixProperties2EXT, &out, p) {
          p->MGranularity = base[i].MSize;

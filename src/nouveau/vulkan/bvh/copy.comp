@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Entries are 8-byte words. Version data is followed by three 64-bit sizes
+// and the array of BLAS references from vk_accel_struct_serialization_header.
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Words {
+   uvec2 v[];
+};
+layout(push_constant, std430) uniform Args {
+   uint64_t src;
+   uint64_t dst;
+   uint64_t capacity;
+   uint mode;
+   uint instance_stride;
+   uvec4 driver_uuid;
+   uvec4 compat_uuid;
+} pc;
+layout(local_size_x = 64) in;
+
+void main()
+{
+   const uint serialize = 1u, deserialize = 2u;
+   Words src = Words(pc.src);
+   Words dst = Words(pc.dst);
+   uint src_base = 0, dst_base = 0;
+   if (pc.mode == deserialize) {
+      if (uvec4(src.v[0], src.v[1]) != pc.driver_uuid ||
+          uvec4(src.v[2], src.v[3]) != pc.compat_uuid ||
+          src.v[6].y != 0u || src.v[6].x >= (1u << 24u))
+         return;
+      src_base = 7u + src.v[6].x;
+   }
+
+   // The compact NVK header stores size pairs after the 24-byte AABB.
+   uvec2 sizes = src.v[src_base + 3u];
+   uvec2 layout_info = src.v[src_base + 4u];
+   uint bytes = sizes.x, count = layout_info.x, leaf = layout_info.y;
+   if (bytes < 56u || bytes % 8u != 0u || leaf > bytes || leaf < 56u ||
+       (leaf & 7u) != 0 || count > (bytes - leaf) / pc.instance_stride ||
+       sizes.y != (56u + 8u * count + bytes) || bytes > pc.capacity)
+      return;
+   if (pc.mode == deserialize &&
+       (src.v[4] != uvec2(sizes.y, 0) || src.v[5] != uvec2(bytes, 0) ||
+        src.v[6].x != count))
+      return;
+
+   uint lane = gl_GlobalInvocationID.x;
+   if (pc.mode == serialize) {
+      dst_base = 7u + count;
+      if (lane == 0u) {
+         dst.v[0] = pc.driver_uuid.xy;
+         dst.v[1] = pc.driver_uuid.zw;
+         dst.v[2] = pc.compat_uuid.xy;
+         dst.v[3] = pc.compat_uuid.zw;
+         dst.v[4] = uvec2(sizes.y, 0);
+         dst.v[5] = uvec2(bytes, 0);
+         dst.v[6] = uvec2(count, 0);
+      }
+   }
+
+   // Each lane owns its output word, including pointer patching, so no
+   // second dispatch or synchronization between workgroups is required.
+   uint stride = pc.instance_stride / 8u;
+   for (uint i = lane; i < bytes / 8u; i += gl_NumWorkGroups.x * 64u) {
+      uvec2 word = src.v[src_base + i];
+      // The native trees contain absolute addresses. Never publish those
+      // after a clone, compaction or serialization. Keep the software tree.
+      if (i == 5u)
+         word = uvec2(0u);
+      if (i == 6u)
+         word.x = 1u;
+      uint relative = i - leaf / 8u;
+      if (relative < count * stride && relative % stride == 0u) {
+         uint slot = relative / stride;
+         if (pc.mode == serialize)
+            dst.v[7u + slot] = word;
+         if (pc.mode == deserialize)
+            word = src.v[7u + slot];
+      }
+      dst.v[dst_base + i] = word;
+   }
+}

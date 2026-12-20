@@ -21,7 +21,7 @@ struct nvk_low_latency_data {
    simple_mtx_t mtx;
 
    bool enabled;
-   bool boost;
+   VkSwapchainKHR paced_swapchain;
    uint64_t min_interval_ns;
 
    /* Frame pacer EMA telemetry (updated by vk_frame_pacer_evaluate) */
@@ -30,18 +30,50 @@ struct nvk_low_latency_data {
    uint64_t prev_input_begin_ns;
    int64_t queuing_delay_ns;
    uint64_t recalibrate_when_ns;
-   uint64_t last_gpu_frame_time_ns;
 
    /* Ring buffer of per-presentID Reflex marker reports */
+   VkSwapchainKHR swapchains[NVK_LL2_HISTORY_LEN];
    VkLatencyTimingsFrameReportNV reports[NVK_LL2_HISTORY_LEN];
    uint32_t report_count;
    uint32_t report_head;
 };
 
+static VkLatencyTimingsFrameReportNV *
+nvk_ll2_find_or_alloc_report(struct nvk_low_latency_data *data,
+                              VkSwapchainKHR swapchain, uint64_t present_id)
+{
+   for (uint32_t i = 0; i < data->report_count; i++) {
+      uint32_t idx = (data->report_head + NVK_LL2_HISTORY_LEN - 1U - i) % NVK_LL2_HISTORY_LEN;
+      if (data->swapchains[idx] == swapchain && data->reports[idx].presentID == present_id)
+         return &data->reports[idx];
+   }
+
+   uint32_t idx = data->report_head;
+   data->report_head = (data->report_head + 1U) % NVK_LL2_HISTORY_LEN;
+   if (data->report_count < NVK_LL2_HISTORY_LEN)
+      data->report_count++;
+
+   data->swapchains[idx] = swapchain;
+   VkLatencyTimingsFrameReportNV *r = &data->reports[idx];
+   memset(r, 0, sizeof(*r));
+   r->sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
+   r->presentID = present_id;
+   return r;
+}
+
 static void
 nvk_ll2_frame_time_cb(const struct vk_frame_time_info *info, void *user_data)
 {
    struct nvk_low_latency_data *data = user_data;
+   if (info->swapchain && info->present_id && info->gpu_start_ns &&
+       info->gpu_end_ns >= info->gpu_start_ns) {
+      VkLatencyTimingsFrameReportNV *r =
+         nvk_ll2_find_or_alloc_report(data, info->swapchain, info->present_id);
+      r->gpuRenderStartTimeUs = info->gpu_start_ns / 1000;
+      r->gpuRenderEndTimeUs = info->gpu_end_ns / 1000;
+   }
+   if (info->swapchain && info->swapchain != data->paced_swapchain)
+      return;
    if (info->frame_time) {
       int64_t expected_total = data->queuing_delay_ns + (int64_t)data->avg_frame_time_ns;
       int64_t current_total = info->min_delay + (int64_t)info->frame_time;
@@ -55,8 +87,6 @@ nvk_ll2_frame_time_cb(const struct vk_frame_time_info *info, void *user_data)
          data->avg_frame_time_ns = info->frame_time;
       else
          data->avg_frame_time_ns = (data->avg_frame_time_ns + info->frame_time) / 2;
-
-      data->last_gpu_frame_time_ns = info->frame_time;
    }
 
    data->queuing_delay_ns = -data->queuing_delay_ns / 4 + info->min_delay / 2;
@@ -90,47 +120,44 @@ nvk_device_finish_low_latency(struct nvk_device *dev)
    }
 }
 
-static VkLatencyTimingsFrameReportNV *
-nvk_ll2_find_or_alloc_report(struct nvk_low_latency_data *data, uint64_t present_id)
-{
-   for (uint32_t i = 0; i < data->report_count; i++) {
-      uint32_t idx = (data->report_head + NVK_LL2_HISTORY_LEN - 1U - i) % NVK_LL2_HISTORY_LEN;
-      if (data->reports[idx].presentID == present_id)
-         return &data->reports[idx];
-   }
-
-   uint32_t idx = data->report_head;
-   data->report_head = (data->report_head + 1U) % NVK_LL2_HISTORY_LEN;
-   if (data->report_count < NVK_LL2_HISTORY_LEN)
-      data->report_count++;
-
-   VkLatencyTimingsFrameReportNV *r = &data->reports[idx];
-   memset(r, 0, sizeof(*r));
-   r->sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
-   r->presentID = present_id;
-   return r;
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL
 nvk_SetLatencySleepModeNV(VkDevice _device,
                           VkSwapchainKHR swapchain,
                           const VkLatencySleepModeInfoNV *pSleepModeInfo)
 {
    VK_FROM_HANDLE(nvk_device, dev, _device);
-   if (!dev->vk.frame_pacer || !pSleepModeInfo)
-      return VK_SUCCESS;
+   if (!dev->vk.frame_pacer)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   /* This backend has no clock or power-policy control. Do not acknowledge
+    * an unsupported boost request or change the previous configuration. */
+   if (pSleepModeInfo && pSleepModeInfo->lowLatencyBoost)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
 
    struct nvk_low_latency_data *data =
       vk_frame_pacer_get_user_data(dev->vk.frame_pacer);
 
    simple_mtx_lock(&data->mtx);
-   data->enabled = pSleepModeInfo->lowLatencyMode != VK_FALSE;
-   data->boost = pSleepModeInfo->lowLatencyBoost != VK_FALSE;
-   data->min_interval_ns = (uint64_t)pSleepModeInfo->minimumIntervalUs * 1000ULL;
-   if (data->enabled)
-      vk_frame_pacer_enable(dev->vk.frame_pacer);
-   else
+   const bool enable = pSleepModeInfo && pSleepModeInfo->lowLatencyMode;
+   if (enable) {
+      VkResult result = vk_frame_pacer_enable(dev->vk.frame_pacer);
+      if (result != VK_SUCCESS) {
+         simple_mtx_unlock(&data->mtx);
+         return vk_error(dev, result);
+      }
+   } else if (swapchain == data->paced_swapchain) {
       vk_frame_pacer_disable(dev->vk.frame_pacer);
+   } else {
+      simple_mtx_unlock(&data->mtx);
+      return VK_SUCCESS;
+   }
+   if (!enable || data->paced_swapchain != swapchain) {
+      data->prev_input_begin_ns = data->recalibrate_when_ns = 0;
+      data->avg_frame_time_ns = data->deviation_ns = 0;
+      data->queuing_delay_ns = 0;
+   }
+   data->enabled = enable;
+   data->paced_swapchain = enable ? swapchain : VK_NULL_HANDLE;
+   data->min_interval_ns = enable ? (uint64_t)pSleepModeInfo->minimumIntervalUs * 1000 : 0;
    simple_mtx_unlock(&data->mtx);
 
    return VK_SUCCESS;
@@ -149,7 +176,7 @@ nvk_LatencySleepNV(VkDevice _device,
          vk_frame_pacer_get_user_data(dev->vk.frame_pacer);
 
       simple_mtx_lock(&data->mtx);
-      if (data->enabled) {
+      if (data->enabled && data->paced_swapchain == swapchain) {
          vk_frame_pacer_evaluate(dev->vk.frame_pacer);
 
          int64_t delay_ns = (int64_t)data->avg_frame_time_ns +
@@ -203,11 +230,17 @@ nvk_SetLatencyMarkerNV(VkDevice _device,
 
    struct nvk_low_latency_data *data =
       vk_frame_pacer_get_user_data(dev->vk.frame_pacer);
-   uint64_t now_us = (uint64_t)os_time_get_nano() / 1000ULL;
+   uint64_t now_ns;
+   if (vk_device_get_timestamp(&dev->vk, dev->vk.calibrate_time_domain, &now_ns) != VK_SUCCESS)
+      return;
+   uint64_t now_us = now_ns / 1000;
 
    simple_mtx_lock(&data->mtx);
    VkLatencyTimingsFrameReportNV *r =
-      nvk_ll2_find_or_alloc_report(data, pLatencyMarkerInfo->presentID);
+      nvk_ll2_find_or_alloc_report(data, swapchain, pLatencyMarkerInfo->presentID);
+
+   /* Host markers are not driver, OS or GPU timestamps. Unmeasured fields
+    * remain zero. Only completed, calibrated GPU queries populate GPU times. */
 
    switch (pLatencyMarkerInfo->marker) {
    case VK_LATENCY_MARKER_INPUT_SAMPLE_NV:
@@ -222,25 +255,18 @@ nvk_SetLatencyMarkerNV(VkDevice _device,
    case VK_LATENCY_MARKER_RENDERSUBMIT_START_NV:
    case VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV:
       r->renderSubmitStartTimeUs = now_us;
-      r->driverStartTimeUs = now_us;
       break;
    case VK_LATENCY_MARKER_RENDERSUBMIT_END_NV:
    case VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_END_NV:
       r->renderSubmitEndTimeUs = now_us;
-      r->driverEndTimeUs = now_us;
       break;
    case VK_LATENCY_MARKER_PRESENT_START_NV:
    case VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV:
       r->presentStartTimeUs = now_us;
-      r->osRenderQueueStartTimeUs = now_us;
       break;
    case VK_LATENCY_MARKER_PRESENT_END_NV:
    case VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV:
       r->presentEndTimeUs = now_us;
-      r->osRenderQueueEndTimeUs = now_us;
-      r->gpuRenderEndTimeUs = now_us;
-      uint64_t gpu_us = data->last_gpu_frame_time_ns / 1000ULL;
-      r->gpuRenderStartTimeUs = (now_us > gpu_us) ? (now_us - gpu_us) : now_us;
       break;
    default:
       break;
@@ -268,19 +294,23 @@ nvk_GetLatencyTimingsNV(VkDevice _device,
    simple_mtx_lock(&data->mtx);
    if (data->enabled)
       vk_frame_pacer_evaluate(dev->vk.frame_pacer);
-   uint32_t avail = data->report_count;
-   if (!pLatencyMarkerInfo->pTimings) {
-      pLatencyMarkerInfo->timingCount = avail;
-   } else {
-      uint32_t copy_n = MIN2(pLatencyMarkerInfo->timingCount, avail);
-      uint32_t start = (data->report_head + NVK_LL2_HISTORY_LEN - avail) % NVK_LL2_HISTORY_LEN;
-      for (uint32_t i = 0; i < copy_n; i++) {
-         void *saved_pnext = pLatencyMarkerInfo->pTimings[i].pNext;
-         pLatencyMarkerInfo->pTimings[i] = data->reports[(start + i) % NVK_LL2_HISTORY_LEN];
-         pLatencyMarkerInfo->pTimings[i].pNext = saved_pnext;
+   uint32_t count = 0;
+   for (uint32_t i = 0; i < data->report_count; i++) {
+      uint32_t idx = (data->report_head + NVK_LL2_HISTORY_LEN - data->report_count + i) %
+                     NVK_LL2_HISTORY_LEN;
+      if (data->swapchains[idx] != swapchain)
+         continue;
+      if (pLatencyMarkerInfo->pTimings) {
+         if (count == pLatencyMarkerInfo->timingCount)
+            break;
+         VkLatencyTimingsFrameReportNV *out = &pLatencyMarkerInfo->pTimings[count];
+         void *next = out->pNext;
+         *out = data->reports[idx];
+         out->pNext = next;
       }
-      pLatencyMarkerInfo->timingCount = copy_n;
+      count++;
    }
+   pLatencyMarkerInfo->timingCount = count;
    simple_mtx_unlock(&data->mtx);
 }
 
@@ -288,6 +318,18 @@ VKAPI_ATTR void VKAPI_CALL
 nvk_QueueNotifyOutOfBandNV(VkQueue _queue,
                            const VkOutOfBandQueueTypeInfoNV *pQueueTypeInfo)
 {
-   (void)_queue;
-   (void)pQueueTypeInfo;
+   struct vk_queue *queue = vk_queue_from_handle(_queue);
+   struct vk_frame_pacer *pacer = queue->base.device->frame_pacer;
+   if (!pacer || !pQueueTypeInfo)
+      return;
+
+   /* Include out-of-band work in latency measurement even when a different
+    * queue presents the frame. This also handles pre-enable notifications. */
+   if (pQueueTypeInfo->queueType == VK_OUT_OF_BAND_QUEUE_TYPE_RENDER_NV ||
+       pQueueTypeInfo->queueType == VK_OUT_OF_BAND_QUEUE_TYPE_PRESENT_NV) {
+      struct nvk_low_latency_data *data = vk_frame_pacer_get_user_data(pacer);
+      simple_mtx_lock(&data->mtx);
+      vk_frame_pacer_mark_latency_queue(pacer, _queue);
+      simple_mtx_unlock(&data->mtx);
+   }
 }

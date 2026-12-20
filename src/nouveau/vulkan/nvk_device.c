@@ -27,6 +27,8 @@
 #include "clb197.h"
 #include "clc397.h"
 
+#include "nvk_gpu_timing.inc"
+
 static void
 nvk_slm_area_init(struct nvk_slm_area *area)
 {
@@ -219,7 +221,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
    struct nvk_device *dev;
 
    dev = vk_zalloc2(&pdev->vk.instance->alloc, pAllocator,
-                    sizeof(*dev), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+                    sizeof(struct nvk_timed_device), 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!dev)
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -397,6 +400,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
          goto fail_mem_cache;
    }
 
+   nvk_timing_init(dev);
    *pDevice = nvk_device_to_handle(dev);
 
    return VK_SUCCESS;

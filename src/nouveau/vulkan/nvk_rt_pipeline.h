@@ -44,7 +44,6 @@ struct nvk_rt_stage {
 struct nvk_rt_group {
    VkRayTracingShaderGroupTypeKHR type;
    struct nvk_rt_group_handle handle;
-   uint32_t stack_size;
 };
 
 struct nvk_rt_pipeline {

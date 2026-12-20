@@ -11,6 +11,7 @@
 #include "nvk_device_memory.h"
 #include "nvk_entrypoints.h"
 #include "nvk_event.h"
+#include "nvk_gpu_timing.h"
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
 #include "nvk_rust.h"
@@ -57,6 +58,8 @@ nvk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       container_of(vk_cmd_buffer, struct nvk_cmd_buffer, vk);
    struct nvk_cmd_pool *pool = nvk_cmd_buffer_pool(cmd);
 
+   if (nvk_timed_cmd(cmd)->record)
+      nvk_timing_reset(cmd, true);
    nvk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
    nvk_descriptor_state_fini(cmd, &cmd->state.rt.descriptors);
@@ -80,7 +83,7 @@ nvk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    struct nvk_cmd_buffer *cmd;
    VkResult result;
 
-   cmd = vk_zalloc(&pool->vk.alloc, sizeof(*cmd), 8,
+   cmd = vk_zalloc(&pool->vk.alloc, sizeof(struct nvk_timed_cmd), 8,
                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (cmd == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -111,12 +114,14 @@ nvk_create_cmd_buffer(struct vk_command_pool *vk_pool,
 
 static void
 nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
-                     UNUSED VkCommandBufferResetFlags flags)
+                     VkCommandBufferResetFlags flags)
 {
    struct nvk_cmd_buffer *cmd =
       container_of(vk_cmd_buffer, struct nvk_cmd_buffer, vk);
    struct nvk_cmd_pool *pool = nvk_cmd_buffer_pool(cmd);
 
+   if (nvk_timed_cmd(cmd)->record)
+      nvk_timing_reset(cmd, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
    vk_command_buffer_reset(&cmd->vk);
 
    nvk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
@@ -489,6 +494,7 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
       barriers |= NVK_BARRIER_WFI;
 
    if (access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                 VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV |
                  VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR))
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
@@ -530,10 +536,12 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
                   NVK_BARRIER_INVALIDATE_CONSTANT;
 
    if (access & (VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
-                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT))
+                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                 VK_ACCESS_2_OPTICAL_FLOW_READ_BIT_NV))
       barriers |= NVK_BARRIER_INVALIDATE_TEX_DATA;
 
    if (access & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                 VK_ACCESS_2_OPTICAL_FLOW_READ_BIT_NV |
                  VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR))
       barriers |= NVK_BARRIER_INVALIDATE_SHADER_DATA;
 

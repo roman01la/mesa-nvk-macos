@@ -369,84 +369,62 @@ lower_bit_size_cb(const nir_instr *instr, void *data)
    }
 }
 
+/* Keep the rounding and exceptional values in sync with util/float8.c.
+ * Decoding directly to FP32 also avoids flushing E5M2 subnormals on a
+ * shader with FP16 denorm flushing enabled. */
 static nir_def *
-nak_e5m2_to_f32(nir_builder *b, nir_def *x8)
+nak_fp8_to_f32(nir_builder *b, nir_def *x8, bool e5m2)
 {
-   nir_def *u16 = nir_ishl_imm(b, nir_u2u16(b, x8), 8);
-   return nir_f2f32(b, u16);
-}
-
-static nir_def *
-nak_e4m3fn_to_f32(nir_builder *b, nir_def *x8)
-{
+   const unsigned mant = e5m2 ? 2 : 3;
+   const unsigned bias = e5m2 ? 15 : 7;
    nir_def *u = nir_u2u32(b, x8);
    nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, u, 0x80), 24);
-   nir_def *mag = nir_iand_imm(b, u, 0x7F);
-   nir_def *exp = nir_ushr_imm(b, mag, 3);
-   nir_def *man = nir_iand_imm(b, mag, 0x7);
-
-   nir_def *is_nan = nir_ieq_imm(b, mag, 0x7F);
-   nir_def *is_sub = nir_ieq_imm(b, exp, 0);
-
-   nir_def *sub_abs = nir_fmul_imm(b, nir_u2f32(b, man), 1.0f / 512.0f);
-   nir_def *norm_abs = nir_ior(b, nir_ishl_imm(b, nir_iadd_imm(b, exp, 120), 23),
-                               nir_ishl_imm(b, man, 20));
-   nir_def *abs_bits = nir_bcsel(b, is_sub, sub_abs, norm_abs);
-   nir_def *nan_bits = nir_ior(b, sign, nir_imm_int(b, 0x7FC00000u));
-   return nir_bcsel(b, is_nan, nan_bits, nir_ior(b, sign, abs_bits));
+   nir_def *mag = nir_iand_imm(b, u, 0x7f);
+   nir_def *exp = nir_ushr_imm(b, mag, mant);
+   nir_def *man = nir_iand_imm(b, mag, (1u << mant) - 1);
+   nir_def *sub = nir_fmul_imm(b, nir_u2f32(b, man), e5m2 ? 0x1p-16f : 0x1p-9f);
+   nir_def *norm = nir_iadd_imm(b, nir_ishl_imm(b, mag, 23 - mant),
+                                (127u - bias) << 23);
+   nir_def *abs_bits = nir_bcsel(b, nir_ieq_imm(b, exp, 0), sub, norm);
+   if (e5m2)
+      abs_bits = nir_bcsel(b, nir_ieq_imm(b, mag, 0x7c),
+                           nir_imm_int(b, 0x7f800000), abs_bits);
+   return nir_bcsel(b, nir_uge_imm(b, mag, e5m2 ? 0x7d : 0x7f),
+                    nir_imm_int(b, 0xffc00000u), nir_ior(b, sign, abs_bits));
 }
 
 static nir_def *
-nak_f32_to_e5m2(nir_builder *b, nir_def *x, bool sat)
+nak_f32_to_fp8(nir_builder *b, nir_def *f, bool e5m2, bool sat, bool satfn)
 {
-   nir_def *f = x->bit_size == 32 ? x : nir_f2f32(b, x);
-   nir_def *is_nan = nir_fneu(b, f, f);
+   const unsigned shift = e5m2 ? 21 : 20;
+   const unsigned bias = e5m2 ? 15 : 7;
+   const unsigned min_normal = (128u - bias) << 23;
    nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 24), 0x80);
-   if (sat)
-      f = nir_fclamp(b, f, nir_imm_float(b, -57344.0f), nir_imm_float(b, 57344.0f));
-   nir_def *h = nir_u2u32(b, nir_f2f16_rtne(b, f));
-   nir_def *h_mag = nir_iand_imm(b, h, 0x7FFF);
-   nir_def *is_inf_nan = nir_uge_imm(b, h_mag, 0x7C00);
-   nir_def *rb = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, h_mag, 8), 1), 0x7F);
-   nir_def *rounded_mag = nir_ushr_imm(b, nir_iadd(b, h_mag, rb), 8);
-   if (sat)
-      rounded_mag = nir_umin(b, rounded_mag, nir_imm_int(b, 0x7B));
-   nir_def *res_mag = nir_bcsel(b, is_inf_nan,
-                                sat ? nir_imm_int(b, 0x7B) : nir_ushr_imm(b, h_mag, 8),
-                                rounded_mag);
-   nir_def *res = nir_ior(b, sign, nir_iand_imm(b, res_mag, 0x7F));
-   res = nir_bcsel(b, is_nan, nir_ior(b, sign, nir_imm_int(b, 0x7E)), res);
-   return nir_u2u8(b, res);
-}
+   nir_def *mag = nir_iand_imm(b, f, 0x7fffffff);
 
-static nir_def *
-nak_f32_to_e4m3fn(nir_builder *b, nir_def *x, bool sat, bool satfn)
-{
-   nir_def *f = x->bit_size == 32 ? x : nir_f2f32(b, x);
-   nir_def *is_nan = nir_fneu(b, f, f);
-   nir_def *is_inf = nir_feq_imm(b, nir_fabs(b, f), INFINITY);
-   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 24), 0x80);
-   nir_def *abs_f = nir_fabs(b, f);
+   /* Round once from the full FP32 significand. An intermediate FP16
+    * conversion loses which side of a rounding midpoint the input was on. */
+   nir_def *rebased = nir_iadd_imm(b, mag, -((127 - (int)bias) << 23));
+   nir_def *odd = nir_iand_imm(b, nir_ushr_imm(b, mag, shift), 1);
+   nir_def *round = nir_iadd_imm(b, odd, (1u << (shift - 1)) - 1);
+   nir_def *normal = nir_ushr_imm(b, nir_iadd(b, rebased, round), shift);
 
-   nir_def *overflow = nir_fge_imm(b, abs_f, 448.0f);
-   nir_def *is_sub = nir_flt_imm(b, abs_f, 0.015625f /* 2^-6 */);
-
-   nir_def *sub_q = nir_umin(b, nir_f2u32(b, nir_fround_even(b, nir_fmul_imm(b, abs_f, 512.0f))),
-                             nir_imm_int(b, 8));
-   nir_def *exp32 = nir_ushr_imm(b, abs_f, 23);
-   nir_def *man32 = nir_iand_imm(b, abs_f, 0x7FFFFF);
-   nir_def *e4 = nir_iadd_imm(b, exp32, -120);
-   nir_def *rb = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, man32, 20), 1), 0x7FFFF);
-   nir_def *norm_q = nir_ushr_imm(b, nir_iadd(b, nir_iadd(b, nir_ishl_imm(b, e4, 23), man32), rb), 20);
-   nir_def *max_val = nir_imm_int(b, (sat || satfn) ? 0x7E : 0x7F);
-   norm_q = nir_umin(b, norm_q, max_val);
-
-   nir_def *mag = nir_bcsel(b, overflow, max_val,
-                            nir_bcsel(b, is_sub, sub_q, norm_q));
-   nir_def *res = nir_ior(b, sign, mag);
-   nir_def *nan_cond = satfn ? nir_ior(b, is_nan, is_inf) : is_nan;
-   res = nir_bcsel(b, nan_cond, nir_imm_int(b, 0x7F), res);
-   return nir_u2u8(b, res);
+   /* Scale subnormal values in units of the smallest representable step.
+    * Clamp the unused branch before f2u32 so NaNs and infinities are safe. */
+   nir_def *small = nir_umin(b, mag, nir_imm_int(b, min_normal));
+   nir_def *scaled = nir_fmul_imm(b, small, e5m2 ? 0x1p16f : 0x1p9f);
+   nir_def *sub = nir_f2u32(b, nir_fround_even(b, scaled));
+   nir_def *q = nir_bcsel(b, nir_uge_imm(b, mag, min_normal), normal, sub);
+   nir_def *max = nir_imm_int(b, e5m2 ? (sat ? 0x7b : 0x7c) : 0x7e);
+   nir_def *value = nir_ior(b, sign, nir_umin(b, q, max));
+   if (!e5m2 && !sat)
+      value = nir_bcsel(b, nir_uge_imm(b, q, 0x7f), nir_imm_int(b, 0xff), value);
+   value = nir_bcsel(b, nir_uge_imm(b, mag, 0x7f800001),
+                     nir_imm_int(b, e5m2 ? 0xfe : 0xff), value);
+   if (satfn)
+      value = nir_bcsel(b, nir_ieq_imm(b, mag, 0x7f800000),
+                        nir_imm_int(b, 0x7f), value);
+   return nir_u2u8(b, value);
 }
 
 static nir_def *
@@ -457,8 +435,8 @@ nak_fp8_dot4_fadd(nir_builder *b, nir_def *a_u32, nir_def *b_u32, nir_def *acc,
    for (unsigned i = 0; i < 4; i++) {
       nir_def *a8 = nir_u2u8(b, nir_ushr_imm(b, a_u32, i * 8));
       nir_def *b8 = nir_u2u8(b, nir_ushr_imm(b, b_u32, i * 8));
-      nir_def *af = a_e5m2 ? nak_e5m2_to_f32(b, a8) : nak_e4m3fn_to_f32(b, a8);
-      nir_def *bf = b_e5m2 ? nak_e5m2_to_f32(b, b8) : nak_e4m3fn_to_f32(b, b8);
+      nir_def *af = nak_fp8_to_f32(b, a8, a_e5m2);
+      nir_def *bf = nak_fp8_to_f32(b, b8, b_e5m2);
       sum = nir_ffma(b, af, bf, sum);
    }
    return sum;
@@ -476,25 +454,25 @@ nak_nir_lower_fp8_instr(nir_builder *b, nir_instr *instr, void *data)
    nir_def *res = NULL;
    switch (alu->op) {
    case nir_op_e5m22f:
-      res = nak_e5m2_to_f32(b, nir_ssa_for_alu_src(b, alu, 0));
+      res = nak_fp8_to_f32(b, nir_ssa_for_alu_src(b, alu, 0), true);
       break;
    case nir_op_e4m3fn2f:
-      res = nak_e4m3fn_to_f32(b, nir_ssa_for_alu_src(b, alu, 0));
+      res = nak_fp8_to_f32(b, nir_ssa_for_alu_src(b, alu, 0), false);
       break;
    case nir_op_f2e5m2:
-      res = nak_f32_to_e5m2(b, nir_ssa_for_alu_src(b, alu, 0), false);
+      res = nak_f32_to_fp8(b, nir_ssa_for_alu_src(b, alu, 0), true, false, false);
       break;
    case nir_op_f2e5m2_sat:
-      res = nak_f32_to_e5m2(b, nir_ssa_for_alu_src(b, alu, 0), true);
+      res = nak_f32_to_fp8(b, nir_ssa_for_alu_src(b, alu, 0), true, true, false);
       break;
    case nir_op_f2e4m3fn:
-      res = nak_f32_to_e4m3fn(b, nir_ssa_for_alu_src(b, alu, 0), false, false);
+      res = nak_f32_to_fp8(b, nir_ssa_for_alu_src(b, alu, 0), false, false, false);
       break;
    case nir_op_f2e4m3fn_sat:
-      res = nak_f32_to_e4m3fn(b, nir_ssa_for_alu_src(b, alu, 0), true, false);
+      res = nak_f32_to_fp8(b, nir_ssa_for_alu_src(b, alu, 0), false, true, false);
       break;
    case nir_op_f2e4m3fn_satfn:
-      res = nak_f32_to_e4m3fn(b, nir_ssa_for_alu_src(b, alu, 0), true, true);
+      res = nak_f32_to_fp8(b, nir_ssa_for_alu_src(b, alu, 0), false, true, true);
       break;
    case nir_op_e4m3fn_dot4_fadd:
       res = nak_fp8_dot4_fadd(b, nir_ssa_for_alu_src(b, alu, 0),

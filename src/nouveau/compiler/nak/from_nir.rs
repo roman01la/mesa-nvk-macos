@@ -4199,6 +4199,9 @@ impl<'a> ShaderFromNir<'a> {
                 self.set_dst(&intrin.def, dst);
             }
             nir_intrinsic_ttuopen_nv => {
+                // Query lowering can remove all ray-query variables before
+                // gather_info. The instructions still require macro-fusion.
+                self.info.uses_ttu = true;
                 let flags = intrin.flags();
                 debug_assert!(flags == 0 || flags == 1);
 

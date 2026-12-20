@@ -1,13 +1,13 @@
 // Copyright © 2024 Collabora, Ltd
 // SPDX-License-Identifier: MIT
 
+use crate::Result;
 use crate::ffi;
 use crate::video::catch_panic;
-use crate::Result;
 use nv_push_rs;
+use nvidia_headers::Mthd;
 use nvidia_headers::classes::cl906f::mthd as cl906f;
 use nvidia_headers::classes::clc5b0::NVC5B0_VIDEO_DECODER;
-use nvidia_headers::Mthd;
 
 mod h264;
 
@@ -16,6 +16,8 @@ struct SessionData {
 }
 
 pub(crate) trait VideoDecoder {
+    fn reset(&mut self);
+
     fn begin(
         &mut self,
         _cmd: &mut ffi::nvk_cmd_buffer,
@@ -137,6 +139,17 @@ pub extern "C" fn nvk_video_cmd_decode_video_khr(
             .decode(cmd, frame_info)
             .err()
             .unwrap_or(ffi::VK_SUCCESS)
+    })
+    .unwrap_or(ffi::VK_ERROR_UNKNOWN)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nvk_video_cmd_reset_video_coding_khr(
+    cmd: &mut ffi::nvk_cmd_buffer,
+) -> ffi::VkResult {
+    catch_panic(|| {
+        to_session(cmd).decoder.reset();
+        ffi::VK_SUCCESS
     })
     .unwrap_or(ffi::VK_ERROR_UNKNOWN)
 }
