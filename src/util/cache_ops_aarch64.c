@@ -26,6 +26,35 @@
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
+#ifdef __APPLE__
+/*
+ * On Apple Silicon macOS, EL0 execution of `mrs ctr_el0`, `dc cvac`, and
+ * `dc civac` traps with SIGILL. Apple Silicon uses 128-byte cache lines and
+ * hardware I/O-coherent PCIe/DART DMA, so a data synchronization barrier
+ * (`dsb sy` in util_post_flush*_fence) is sufficient without EL1 cache ops.
+ */
+size_t
+util_cache_granularity(void)
+{
+   return 128;
+}
+
+static void
+data_sync_bar(void)
+{
+   __asm volatile("dsb sy" : : : "memory");
+}
+
+void
+util_flush_range_no_fence(UNUSED void *start, UNUSED size_t size)
+{
+}
+
+void
+util_flush_inval_range_no_fence(UNUSED void *start, UNUSED size_t size)
+{
+}
+#else
 static uint32_t
 get_ctr_el0(void)
 {
@@ -137,6 +166,7 @@ util_flush_inval_range_no_fence(void *start, size_t size)
       p += l1_cacheline_size;
    }
 }
+#endif /* __APPLE__ */
 
 void
 util_flush_range(void *p, size_t size)

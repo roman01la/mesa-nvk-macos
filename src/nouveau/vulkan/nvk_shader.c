@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "nvk_shader.h"
+#include "nvk_shader_offload.h"
 
 #include "nvk_cmd_buffer.h"
 #include "nvk_descriptor_set_layout.h"
@@ -179,7 +180,10 @@ nvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    };
    nir_lower_sysvals_to_varyings(nir, &sysvals_opts);
 
-   nak_preprocess_nir(nir, pdev->nak);
+#if defined(__APPLE__) && defined(__x86_64__)
+   if (!nvk_shader_offload_preprocess(&pdev->info, nir))
+#endif
+      nak_preprocess_nir(nir, pdev->nak);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_input_attachment_options ia_opts = {
@@ -592,6 +596,45 @@ nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
       robust2_modes |= nir_var_mem_ubo;
    if (rs->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
       robust2_modes |= nir_var_mem_ssbo;
+
+#if defined(__APPLE__) && defined(__x86_64__)
+   void *offload_code = NULL;
+   uint32_t offload_code_size = 0;
+   void *offload_const = NULL;
+   uint32_t offload_const_size = 0;
+   char *offload_asm = NULL;
+   struct nak_shader_info offload_info;
+   if (nvk_shader_offload_compile(&pdev->info, nir, dump_asm,
+                                  robust2_modes, fs_key, has_task_shader,
+                                  &offload_info, &offload_code, &offload_code_size,
+                                  &offload_const, &offload_const_size, &offload_asm)) {
+      shader->nak = NULL;
+      shader->info = offload_info;
+      shader->asm_str = offload_asm;
+      shader->code_ptr = offload_code;
+      shader->code_size = offload_code_size;
+      if (offload_const_size > 0) {
+         uint32_t data_align = nvk_min_cbuf_alignment(&pdev->info);
+         uint32_t data_size = align(offload_const_size, data_align);
+         void *data = malloc(data_size);
+         if (data == NULL) {
+            free(offload_const);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         memcpy(data, offload_const, offload_const_size);
+         memset((uint8_t *)data + offload_const_size, 0,
+                data_size - offload_const_size);
+         free(offload_const);
+         shader->data_ptr = data;
+         shader->data_size = data_size;
+      } else {
+         free(offload_const);
+      }
+      if (dump_asm)
+         shader->nir_str = nir_shader_as_str(nir, NULL);
+      return VK_SUCCESS;
+   }
+#endif
 
    shader->nak = nak_compile_shader(nir, dump_asm, pdev->nak,
                                     robust2_modes, fs_key, has_task_shader);
@@ -1369,8 +1412,13 @@ nvk_compile_shaders(struct vk_device *vk_dev,
       shaders[i] = nir;
    }
 
-   nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                         nir_opts, NULL, NULL);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+#if defined(__APPLE__) && defined(__x86_64__)
+   if (!nvk_shader_offload_opt_varyings(&pdev->info, shaders, shader_count))
+#endif
+      nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
+                            nir_opts, NULL, NULL);
+   (void)pdev;
 
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result = nvk_compile_shader(dev, &infos[i], state,

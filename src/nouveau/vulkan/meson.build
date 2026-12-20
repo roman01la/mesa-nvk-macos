@@ -228,7 +228,7 @@ if host_machine.system() == 'darwin'
   )
   nvk_c_only_deps += [dep_nvgpu_compute_inc]
   nvk_link_deps += [dep_nvgpu_compute_link]
-  nvk_files += files('nvk_wsi_display.c')
+  nvk_files += files('nvk_wsi_display.c', 'nvk_shader_offload.c')
 else
   nvk_deps += [dep_libdrm, dep_elf, idep_nouveau_ws]
 endif
@@ -337,6 +337,17 @@ if with_platform_android
   nvk_files += files('nvk_android.c')
 endif
 
+nvk_compiler_sha_h = custom_target(
+  'nvk_compiler_sha.h',
+  output : ['nvk_compiler_sha.h'],
+  command : [
+    prog_python, files('nvk_compiler_sha_gen.py'),
+    '--src-root', meson.project_source_root(),
+    '--output', '@OUTPUT0@',
+  ],
+  build_always_stale : true,
+)
+
 libnvk = static_library(
   'nvk',
   [
@@ -345,6 +356,7 @@ libnvk = static_library(
     cl_generated,
     nvk_files,
     nvk_rust_h,
+    nvk_compiler_sha_h,
     nvkcl,
     sha1_h,
   ],
@@ -363,6 +375,27 @@ libvulkan_nouveau = shared_library(
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
+
+if host_machine.system() == 'darwin' and host_machine.cpu_family() == 'aarch64'
+  nvk_shaderd = executable(
+    'nvk-shaderd',
+    ['nvk_shaderd.c', nvk_compiler_sha_h],
+    include_directories : nvk_include_directories,
+    dependencies : [
+      idep_nak,
+      idep_nil_h,
+      idep_nir,
+      idep_nir_headers,
+      idep_mesautil,
+      idep_nvidia_headers,
+      idep_vulkan_runtime_headers,
+      idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers,
+    ],
+    c_args : [no_override_init_args, nvk_flags],
+    install : false,
+  )
+endif
 
 icd_file_name = libname_prefix + 'vulkan_nouveau.' + libname_suffix
 

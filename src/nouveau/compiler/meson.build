@@ -93,6 +93,11 @@ _libnak_ir_proc_rs = rust.proc_macro(
   rust_args : rust_global_args,
 )
 
+nak_rs_opt_args = []
+if get_option('optimization') in ['2', '3']
+  nak_rs_opt_args = ['-C', 'codegen-units=1']
+endif
+
 _libnak_rs = static_library(
   'nak_rs',
   files('nak/lib.rs'),
@@ -100,6 +105,7 @@ _libnak_rs = static_library(
   rust_abi : 'c',
   rust_args : [
     nouveau_rust_args,
+    nak_rs_opt_args,
     # Otherwise, rustc trips up on -pthread
     '-Clink-arg=-Wno-unused-command-line-argument',
   ],

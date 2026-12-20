@@ -6,17 +6,21 @@ objcpp = ['/usr/bin/clang++', '-arch', 'x86_64']
 ar = '/usr/bin/ar'
 strip = '/usr/bin/strip'
 rust = ['rustc', '--target=x86_64-apple-darwin']
-pkg-config = 'false'
+pkg-config = '/opt/homebrew/bin/pkg-config'
+
+[properties]
+pkg_config_libdir = '/usr/local/opt/zstd/lib/pkgconfig'
 
 [built-in options]
-c_args = ['-mmacosx-version-min=15.0']
-cpp_args = ['-mmacosx-version-min=15.0']
-objc_args = ['-mmacosx-version-min=15.0']
-objcpp_args = ['-mmacosx-version-min=15.0']
+c_args = ['-mmacosx-version-min=15.0', '-msse4.2', '-mpopcnt']
+cpp_args = ['-mmacosx-version-min=15.0', '-msse4.2', '-mpopcnt']
+objc_args = ['-mmacosx-version-min=15.0', '-msse4.2', '-mpopcnt']
+objcpp_args = ['-mmacosx-version-min=15.0', '-msse4.2', '-mpopcnt']
 c_link_args = ['-mmacosx-version-min=15.0']
 cpp_link_args = ['-mmacosx-version-min=15.0']
 objc_link_args = ['-mmacosx-version-min=15.0']
 objcpp_link_args = ['-mmacosx-version-min=15.0']
+rust_args = ['-C', 'target-feature=+sse4.2,+popcnt']
 
 [host_machine]
 system = 'darwin'

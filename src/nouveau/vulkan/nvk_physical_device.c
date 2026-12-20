@@ -20,6 +20,7 @@
 #include "nvkmd/nouveau/nvkmd_nouveau.h"
 #endif
 #include "git_sha1.h"
+#include "nvk_compiler_sha.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
@@ -1631,17 +1632,25 @@ nvk_physical_device_init_pipeline_cache(struct nvk_physical_device *pdev)
    blake3_hasher blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
 
+   const char *env_build_id = getenv("NVK_BUILD_ID_OVERRIDE");
+   if (env_build_id && env_build_id[0] != '\0') {
+      _mesa_blake3_update(&blake3_ctx, env_build_id, strlen(env_build_id));
+   } else {
 #ifdef NVK_BUILD_ID_OVERRIDE
-   {
-      unsigned size = strlen(NVK_BUILD_ID_OVERRIDE) / 2;
-      unsigned char *data = alloca(size);
-      mesa_hex_to_bytes(data, NVK_BUILD_ID_OVERRIDE, size);
-      _mesa_blake3_update(&blake3_ctx, data, size);
-   }
+      {
+         unsigned size = strlen(NVK_BUILD_ID_OVERRIDE) / 2;
+         unsigned char *data = alloca(size);
+         mesa_hex_to_bytes(data, NVK_BUILD_ID_OVERRIDE, size);
+         _mesa_blake3_update(&blake3_ctx, data, size);
+      }
+#elif defined(__APPLE__) && defined(NVK_COMPILER_SHA)
+      _mesa_blake3_update(&blake3_ctx, NVK_COMPILER_SHA,
+                          sizeof(NVK_COMPILER_SHA) - 1);
 #else
-   _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
-                     sizeof(instance->driver_build_sha));
+      _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+                          sizeof(instance->driver_build_sha));
 #endif
+   }
 
    _mesa_blake3_update(&blake3_ctx, &pdev->info.chipset,
                      sizeof(pdev->info.chipset));
