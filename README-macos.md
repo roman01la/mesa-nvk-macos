@@ -10,12 +10,15 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `sm_120`, 12 GB GDD
 
 * **macOS NVGPU KMD Backend (`src/nouveau/vulkan/nvkmd/nvgpu/`):**
   * Bridges NVK directly to `libnvgpu_compute.dylib` (and `nvgpu-brokerd` for multi-process Vulkan sharing) without Linux DRM/libdrm.
-  * Live GART accounting includes a contiguous range estimate. The backing cap is 1,856 MiB and the NVK host heap cap is 1,536 MiB. The 256 MiB BAR1 aperture has a 176 MiB pool. Remote BAR1 requires `NVGPU_REMOTE_BAR1=1`. An auxiliary client crash can reset the shared GPU.
+  * Live GART accounting includes a contiguous range estimate. The backing DART GART cap is **1,920 MiB** (with a **1,728 MiB** fallback host-visible heap when `NVK_VRAM_SHADOW_GART=0`). The 256 MiB BAR1 aperture has a 176 MiB pool; remote BAR1 is enabled by default (`NVGPU_REMOTE_BAR1=0` or `NVGPU_NO_BAR1=1` to disable — an auxiliary client crash can reset the shared GPU).
+  * **VRAM-backed host-shadowed `HOST_VISIBLE` overflow** is enabled by default (`NVK_VRAM_SHADOW_GART=0` kill-switch), advertising up to **6 GiB** (half VRAM, min 2 GiB) for `UPLOAD` heaps via 64 KiB Mach `EXC_BAD_ACCESS` dirty-page tracking and `COPY5` sync on `vkQueueSubmit`, while `HOST_CACHED` (`READBACK`) and WSI buffers stay in zero-copy DART GART.
+  * **2 MiB MMU huge pages** are used for `>= 2 MiB` VRAM, BAR1, and VRAM-shadow allocations.
+  * **VRAM descriptor tables, coalesced pools & pipelined uploads:** TIC/TSC descriptor tables and `VkDescriptorPool` storage reside in GDDR7 VRAM, flushed in coalesced 1 KiB dirty chunks on `vkQueueSubmit` (`NVK_VRAM_DESC_COALESCE=0` kill-switch) over a pipelined `nvk_upload_queue` with a 16 B-granule bloom WAW hazard filter (`NVK_UPLOAD_NO_PIPELINE=1` toggle). Both `dev->upload` and the private WSI blit queue pass `NVKMD_ENGINE_NO_L2_COH` to skip redundant L2 coherency ops.
 * **Window System Integration:**
-  * Metal WSI shares a host buffer and blits into the Metal drawable. Frame submission rates do not measure scanout.
+  * Metal WSI shares an uncached coherent (`PCF=0x19`) host staging buffer, uses a private `COPY5` async WSI blit queue (`get_blit_queue()`), triple-buffered async `CAMetalLayer` present worker, and persistent per-image `MTLBuffer` caching to blit into the Metal drawable. Frame submission rates do not measure scanout.
   * HDMI/DisplayPort probing is diagnostic only. Direct scanout and VRR are unavailable. The macOS ICD omits both KHR display instance extensions.
 * **Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_ray_tracing_pipeline`):**
-  * NVK uses shader traversal and a monolithic ray pipeline. Recursion is capped at four levels. Serialization, relocation, property queries and hit/miss dispatch have live regression coverage. Updates can rebuild. Compact copies may retain full size and stack storage is compiler allocated.
+  * On RTX 5070 (`GB205`, `sm_120`), **hardware 4th-gen Blackwell TTU ray traversal and BVH build/copy/encode** are enabled by default (`NVK_GB205_TTU=0` falls back to shader traversal), wired through `nvk-shaderd` and `NVK_COMPILER_SHA`. NVK uses a monolithic ray pipeline with recursion capped at four levels. Serialization, relocation, property queries and hit/miss dispatch have live regression coverage. Updates can rebuild. Compact copies may retain full size and stack storage is compiler allocated.
   * The DX12 fixture queries the reported ray tracing tier. DXR workloads require separate validation.
   * Opacity micromaps and invocation reordering are withheld. Mixed subdivision traversal, preserved hit objects and hardware reordering remain incomplete.
 * **Modern Gaming, ML & Latency Extensions:**
@@ -23,8 +26,8 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `sm_120`, 12 GB GDD
   * `NVK_EXPERIMENTAL=low_latency` enables experimental present-ID correlated queue timestamps. Boost is unsupported. NVX cubin import alone cannot validate DLSS.
 * **Hardware Video (`NVDEC0`):**
   * H.264 is the default. `NVK_EXPERIMENTAL=video` adds experimental HEVC decode. AV1 decode and all encode codecs are withheld on macOS pending successful output validation. `-Dvideo-codecs=all` controls compilation only.
-* **Universal (`arm64` + `x86_64`) Binary Support:**
-  * Cross-compiles both `arm64` (native macOS Vulkan apps) and `x86_64` (Rosetta 2 Wine / DXVK / VKD3D-Proton) slices into a single Universal `libvulkan_nouveau.dylib`.
+* **Universal (`arm64` + `x86_64`) Binary Support & `nvk-shaderd`:**
+  * Cross-compiles both `arm64` (native macOS Vulkan apps) and `x86_64` (Rosetta 2 Wine / DXVK / VKD3D-Proton) slices into a single Universal `libvulkan_nouveau.dylib`, paired with the native `arm64` **`nvk-shaderd`** single-RPC SPIR-V-to-SASS compiler offload daemon (with `NVK_COMPILER_SHA` cache-key matching).
 
 ## Prerequisites
 
@@ -50,7 +53,7 @@ meson setup build-macos \
   -Dglx=disabled -Degl=disabled -Dopengl=false \
   -Dvideo-codecs=all \
   -Dbuildtype=release
-ninja -C build-macos src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/nouveau/vulkan/libvulkan_nouveau.dylib
+ninja -C build-macos src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nvk-shaderd
 
 # 2. Cross-compiled x86_64 build (for Rosetta 2 Wine / DXVK / VKD3D-Proton)
 meson setup build-macos-x86_64 \
@@ -72,7 +75,7 @@ lipo -create \
   build-macos/src/nouveau/vulkan/libvulkan_nouveau.arm64.dylib \
   build-macos-x86_64/src/nouveau/vulkan/libvulkan_nouveau.dylib \
   -output build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib
-codesign --force --sign - --timestamp=none build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib
+codesign --force --sign - --timestamp=none build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib build-macos/src/nouveau/vulkan/nvk-shaderd
 ```
 
 ## Using the Driver
@@ -89,6 +92,9 @@ vulkaninfo --summary
 Vulkan 1.4 is the API target. The macOS backend reports a zero conformance version pending CTS validation. Rebuild clients and broker together for protocol v3.
 
 ```sh
+python3 bin/nvk_gpu_timing_test.py
+python3 src/nouveau/compiler/tests/run_nvk_refit.py
+python3 src/nouveau/compiler/tests/run_nvk_ttu.py
 for dir in build-macos build-macos-x86_64; do
   python3 src/nouveau/compiler/tests/run_nak_fp8.py "$dir"
   python3 src/nouveau/vulkan/tests/run_flow_latency_test.py "$dir" --shader
