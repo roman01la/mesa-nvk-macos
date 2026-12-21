@@ -58,6 +58,9 @@ enum nvkmd_mem_flags {
 
    /** This GART memory object may be cached in GPU L2 (PCF=0x18). */
    NVKMD_MEM_GART_CACHED = 1 << 6,
+
+   /** Eligible for VRAM-backed host-shadowed overflow on Apple Silicon DART. */
+   NVKMD_MEM_ALLOW_VRAM_SHADOW = 1 << 7,
 };
 
 #define NVKMD_MEM_PLACEMENT_FLAGS \
@@ -400,6 +403,20 @@ VkResult MUST_CHECK
 nvkmd_try_create_pdev_nvgpu(struct vk_object_base *log_obj,
                             enum nvk_debug debug_flags,
                             struct nvkmd_pdev **pdev_out);
+
+bool nvkmd_nvgpu_vram_shadow_enabled(void);
+bool nvkmd_nvgpu_mem_is_vram_shadow(const struct nvkmd_mem *mem);
+
+typedef VkResult (*nvkmd_nvgpu_shadow_upload_fn)(void *ctx,
+                                                 uint64_t dst_gpu_va,
+                                                 const void *src_host_ptr,
+                                                 size_t size_B);
+typedef VkResult (*nvkmd_nvgpu_shadow_sync_fn)(void *ctx);
+
+VkResult nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
+                                         nvkmd_nvgpu_shadow_upload_fn upload_fn,
+                                         nvkmd_nvgpu_shadow_sync_fn sync_fn,
+                                         void *ctx);
 #endif
 
 static inline void

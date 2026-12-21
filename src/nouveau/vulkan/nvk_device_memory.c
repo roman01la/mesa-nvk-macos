@@ -9,6 +9,9 @@
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
+#ifdef __APPLE__
+#include "vulkan/wsi/wsi_common.h"
+#endif
 
 #include "util/u_atomic.h"
 
@@ -100,7 +103,7 @@ nvk_GetMemoryFdPropertiesKHR(VkDevice device,
    }
 
    uint32_t type_bits = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       const VkMemoryType *type = &pdev->mem_types[t];
       const enum nvkmd_mem_flags type_flags =
          nvk_memory_type_flags(type, handleType, false);
@@ -220,9 +223,19 @@ nvk_AllocateMemory(VkDevice device,
     * host-visible allocations (e.g. VKD3D-Proton UPLOAD dynamic VBs/CBs/
     * descriptor heaps). Dedicated VkImages (including Metal WSI swapchains)
     * and exported/imported shared buffers stay uncached coherent (PCF=0x19). */
+   const struct wsi_memory_allocate_info *wsi_info =
+      vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
    if ((flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
        !(dedicated_info && dedicated_info->image != VK_NULL_HANDLE)) {
       flags |= NVKMD_MEM_GART_CACHED;
+      /* Allow VRAM-backed host-shadowed overflow ONLY for non-HOST_CACHED,
+       * non-WSI UPLOAD allocations so GPU->CPU READBACK & Metal WSI staging
+       * buffers always stay in real zero-copy DART GART. */
+      if (wsi_info == NULL &&
+          (flags & NVKMD_MEM_CAN_MAP) &&
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+         flags |= NVKMD_MEM_ALLOW_VRAM_SHADOW;
+      }
    }
 #endif
 
@@ -284,7 +297,11 @@ nvk_AllocateMemory(VkDevice device,
 
    if (init != NVK_MEMORY_INIT_NONE) {
       bool use_zero = init == NVK_MEMORY_INIT_ZERO;
-      if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+      if ((type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+#ifdef __APPLE__
+          && !(nvkmd_nvgpu_mem_is_vram_shadow(mem->mem) && use_zero)
+#endif
+      ) {
          void *map;
          result = nvkmd_mem_map(mem->mem, &dev->vk.base,
                                 NVKMD_MEM_MAP_RDWR, NULL, &map);

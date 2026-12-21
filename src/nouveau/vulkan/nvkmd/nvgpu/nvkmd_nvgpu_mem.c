@@ -10,10 +10,601 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#endif
+
+/* ============================================================================
+ * VRAM-backed host-shadowed HOST_VISIBLE overflow (Apple Silicon DART bypass)
+ *
+ * Apple Silicon T8110 DART caps total pinned DMA-mapped sysmem at ~1.92 GB.
+ * AAA DX12/UE5 titles allocate 2–6+ GB of D3D12_HEAP_TYPE_UPLOAD memory.
+ * When enabled (default ON on macOS; kill-switch NVK_VRAM_SHADOW_GART=0),
+ * non-shared, non-WSI, non-HOST_CACHED HOST_VISIBLE allocations overflow into
+ * 12 GB GDDR7 VRAM backed by normal unpinned host RAM (MAP_SHARED|MAP_ANON).
+ * Client mappings (including VK_EXT_map_memory_placed) are Mach VM aliases
+ * armed PROT_READ; writes trap via a task-level Mach EXC_BAD_ACCESS thread,
+ * mark 64 KB chunks dirty, flip them PROT_READ|PROT_WRITE, and flush dirty
+ * chunks over COPY5 via nvk_upload_queue on vkQueueSubmit.
+ * ============================================================================ */
+
+#define NVK_VRAM_SHADOW_CHUNK_SHIFT 16u
+#define NVK_VRAM_SHADOW_CHUNK_B     (1ULL << NVK_VRAM_SHADOW_CHUNK_SHIFT) /* 64 KiB */
+#define NVK_VRAM_SHADOW_SYNC_BATCH_B (16ULL << 20) /* Cap upload stream GART at <= 16 MiB */
+
+static int s_vram_shadow_enabled = -1;
+static uint64_t s_vram_shadow_threshold_B = 0;
+static uint64_t s_vram_shadow_min_size_B = 0;
+static int s_vram_shadow_log = -1;
+
+static void
+vram_shadow_load_config(void)
+{
+   if (s_vram_shadow_enabled >= 0)
+      return;
+#ifdef __APPLE__
+   const char *en = getenv("NVK_VRAM_SHADOW_GART");
+   int enabled = 1;
+   if (en && (en[0] == '0' || en[0] == 'n' || en[0] == 'N' || en[0] == 'f' || en[0] == 'F'))
+      enabled = 0;
+
+   const char *thr = getenv("NVK_VRAM_SHADOW_THRESHOLD_MB");
+   uint64_t thr_mb = 1024ULL;
+   if (thr && thr[0] != '\0') {
+      char *end = NULL;
+      unsigned long long v = strtoull(thr, &end, 10);
+      if (end != thr)
+         thr_mb = (uint64_t)v;
+   }
+
+   const char *min_kb_env = getenv("NVK_VRAM_SHADOW_MIN_SIZE_KB");
+   uint64_t min_kb = 4096ULL; /* 4 MiB default for proactive diversion */
+   if (min_kb_env && min_kb_env[0] != '\0') {
+      char *end = NULL;
+      unsigned long long v = strtoull(min_kb_env, &end, 10);
+      if (end != min_kb_env)
+         min_kb = (uint64_t)v;
+   }
+
+   const char *log_env = getenv("NVK_VRAM_SHADOW_LOG");
+   s_vram_shadow_log = (log_env && log_env[0] != '\0' && log_env[0] != '0') ? 1 : 0;
+   s_vram_shadow_threshold_B = thr_mb << 20;
+   s_vram_shadow_min_size_B = MAX2(min_kb << 10, NVK_VRAM_SHADOW_CHUNK_B);
+   s_vram_shadow_enabled = enabled;
+#else
+   s_vram_shadow_enabled = 0;
+   s_vram_shadow_log = 0;
+#endif
+}
+
+bool
+nvkmd_nvgpu_vram_shadow_enabled(void)
+{
+   vram_shadow_load_config();
+   return s_vram_shadow_enabled != 0;
+}
+
+bool
+nvkmd_nvgpu_mem_is_vram_shadow(const struct nvkmd_mem *_mem)
+{
+   if (!_mem || _mem->ops != &nvkmd_nvgpu_mem_ops)
+      return false;
+   const struct nvkmd_nvgpu_mem *mem =
+      container_of(_mem, const struct nvkmd_nvgpu_mem, base);
+   return mem->is_vram_shadow;
+}
+
+#ifdef __APPLE__
+#pragma pack(push, 4)
+typedef struct {
+   mach_msg_header_t Head;
+   mach_msg_body_t msgh_body;
+   mach_msg_port_descriptor_t thread;
+   mach_msg_port_descriptor_t task;
+   NDR_record_t NDR;
+   exception_type_t exception;
+   mach_msg_type_number_t codeCnt;
+   int64_t code[2];
+} nvk_exc_raise64_msg_t;
+
+typedef struct {
+   mach_msg_header_t Head;
+   mach_msg_body_t msgh_body;
+   mach_msg_port_descriptor_t thread;
+   mach_msg_port_descriptor_t task;
+   NDR_record_t NDR;
+   exception_type_t exception;
+   mach_msg_type_number_t codeCnt;
+   int32_t code[2];
+} nvk_exc_raise32_msg_t;
+
+typedef struct {
+   mach_msg_header_t Head;
+   NDR_record_t NDR;
+   kern_return_t RetCode;
+} nvk_exc_reply_msg_t;
+#pragma pack(pop)
+
+static pthread_rwlock_t g_shadow_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t g_shadow_sync_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct list_head g_shadow_list = { &g_shadow_list, &g_shadow_list };
+static uint64_t g_shadow_dirty_total = 0;
+static uint32_t g_shadow_sync_in_flight = 0;
+static uint64_t g_shadow_alloc_count = 0;
+static uint64_t g_shadow_alloc_bytes = 0;
+static uint64_t g_shadow_fault_count = 0;
+
+static pthread_once_t g_shadow_exc_once = PTHREAD_ONCE_INIT;
+static bool g_shadow_exc_ready = false;
+static mach_port_t g_shadow_exc_port = MACH_PORT_NULL;
+static mach_port_t g_shadow_prev_port = MACH_PORT_NULL;
+static exception_behavior_t g_shadow_prev_behavior = 0;
+
+static inline bool
+nvkmd_mem_try_ref(struct nvkmd_mem *mem)
+{
+   uint32_t c = __atomic_load_n(&mem->refcnt, __ATOMIC_RELAXED);
+   while (c != 0) {
+      if (__atomic_compare_exchange_n(&mem->refcnt, &c, c + 1, false,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+         return true;
+   }
+   return false;
+}
+
+static kern_return_t
+shadow_forward_to_prev(const nvk_exc_raise64_msg_t *orig)
+{
+   if (g_shadow_prev_port == MACH_PORT_NULL)
+      return KERN_FAILURE;
+
+   mach_port_t reply_port = MACH_PORT_NULL;
+   if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE,
+                          &reply_port) != KERN_SUCCESS)
+      return KERN_FAILURE;
+
+   kern_return_t ret = KERN_FAILURE;
+   if (g_shadow_prev_behavior == (exception_behavior_t)(EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES)) {
+      union {
+         nvk_exc_raise64_msg_t fwd;
+         nvk_exc_reply_msg_t rep;
+         uint8_t raw[256];
+      } io;
+      memset(&io, 0, sizeof(io));
+      io.fwd.Head.msgh_bits = MACH_MSGH_BITS_COMPLEX |
+                              MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+                                             MACH_MSG_TYPE_MAKE_SEND_ONCE);
+      io.fwd.Head.msgh_size = sizeof(io.fwd);
+      io.fwd.Head.msgh_remote_port = g_shadow_prev_port;
+      io.fwd.Head.msgh_local_port = reply_port;
+      io.fwd.Head.msgh_id = 2405;
+      io.fwd.msgh_body.msgh_descriptor_count = 2;
+      io.fwd.thread.name = orig->thread.name;
+      io.fwd.thread.disposition = MACH_MSG_TYPE_COPY_SEND;
+      io.fwd.thread.type = MACH_MSG_PORT_DESCRIPTOR;
+      io.fwd.task.name = orig->task.name;
+      io.fwd.task.disposition = MACH_MSG_TYPE_COPY_SEND;
+      io.fwd.task.type = MACH_MSG_PORT_DESCRIPTOR;
+      io.fwd.NDR = NDR_record;
+      io.fwd.exception = orig->exception;
+      io.fwd.codeCnt = orig->codeCnt > 2 ? 2 : orig->codeCnt;
+      io.fwd.code[0] = orig->code[0];
+      io.fwd.code[1] = orig->code[1];
+
+      if (mach_msg(&io.fwd.Head, MACH_SEND_MSG | MACH_RCV_MSG,
+                   sizeof(io.fwd), sizeof(io), reply_port,
+                   MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == KERN_SUCCESS)
+         ret = io.rep.RetCode;
+   } else if (g_shadow_prev_behavior == EXCEPTION_DEFAULT) {
+      union {
+         nvk_exc_raise32_msg_t fwd;
+         nvk_exc_reply_msg_t rep;
+         uint8_t raw[256];
+      } io;
+      memset(&io, 0, sizeof(io));
+      io.fwd.Head.msgh_bits = MACH_MSGH_BITS_COMPLEX |
+                              MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+                                             MACH_MSG_TYPE_MAKE_SEND_ONCE);
+      io.fwd.Head.msgh_size = sizeof(io.fwd);
+      io.fwd.Head.msgh_remote_port = g_shadow_prev_port;
+      io.fwd.Head.msgh_local_port = reply_port;
+      io.fwd.Head.msgh_id = 2401;
+      io.fwd.msgh_body.msgh_descriptor_count = 2;
+      io.fwd.thread.name = orig->thread.name;
+      io.fwd.thread.disposition = MACH_MSG_TYPE_COPY_SEND;
+      io.fwd.thread.type = MACH_MSG_PORT_DESCRIPTOR;
+      io.fwd.task.name = orig->task.name;
+      io.fwd.task.disposition = MACH_MSG_TYPE_COPY_SEND;
+      io.fwd.task.type = MACH_MSG_PORT_DESCRIPTOR;
+      io.fwd.NDR = NDR_record;
+      io.fwd.exception = orig->exception;
+      io.fwd.codeCnt = orig->codeCnt > 2 ? 2 : orig->codeCnt;
+      io.fwd.code[0] = (int32_t)orig->code[0];
+      io.fwd.code[1] = (int32_t)orig->code[1];
+
+      if (mach_msg(&io.fwd.Head, MACH_SEND_MSG | MACH_RCV_MSG,
+                   sizeof(io.fwd), sizeof(io), reply_port,
+                   MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == KERN_SUCCESS)
+         ret = io.rep.RetCode;
+   }
+
+   mach_port_mod_refs(mach_task_self(), reply_port, MACH_PORT_RIGHT_RECEIVE, -1);
+   return ret;
+}
+
+static void *
+shadow_exc_thread(void *arg)
+{
+   (void)arg;
+   pthread_setname_np("nvk-shadow-exc");
+
+   union {
+      nvk_exc_raise64_msg_t msg;
+      uint8_t raw[1024];
+   } req;
+
+   for (;;) {
+      memset(&req, 0, sizeof(req));
+      kern_return_t kr = mach_msg(&req.msg.Head, MACH_RCV_MSG | MACH_RCV_LARGE,
+                                  0, sizeof(req), g_shadow_exc_port,
+                                  MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+      if (kr != KERN_SUCCESS)
+         break;
+
+      kern_return_t ret = KERN_FAILURE;
+      bool handled = false;
+
+      if (req.msg.Head.msgh_id == 2405 &&
+          req.msg.exception == EXC_BAD_ACCESS &&
+          req.msg.codeCnt >= 2 &&
+          req.msg.code[0] == KERN_PROTECTION_FAILURE) {
+         const uint64_t fault_addr = (uint64_t)req.msg.code[1];
+
+         pthread_rwlock_rdlock(&g_shadow_rwlock);
+         list_for_each_entry(struct nvkmd_nvgpu_mem, mem, &g_shadow_list, shadow_link) {
+            void *cmap = __atomic_load_n(&mem->shadow_client_map, __ATOMIC_ACQUIRE);
+            if (!cmap)
+               continue;
+            const uint64_t base = (uint64_t)(uintptr_t)cmap;
+            if (fault_addr < base || fault_addr >= base + mem->base.size_B)
+               continue;
+
+            pthread_mutex_lock(&mem->shadow_lock);
+            if (mem->shadow_client_map == cmap) {
+               const uint32_t chunk = (uint32_t)((fault_addr - base) >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
+               const uint64_t chunk_off = (uint64_t)chunk << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+               const uint64_t chunk_len = MIN2(NVK_VRAM_SHADOW_CHUNK_B,
+                                               mem->base.size_B - chunk_off);
+               if (mprotect((uint8_t *)cmap + chunk_off, (size_t)chunk_len,
+                            PROT_READ | PROT_WRITE) == 0) {
+                  const uint32_t w = chunk >> 6;
+                  const uint64_t bit = 1ULL << (chunk & 63u);
+                  if (!(mem->shadow_dirty_bits[w] & bit)) {
+                     mem->shadow_dirty_bits[w] |= bit;
+                     mem->shadow_dirty_count++;
+                     __atomic_fetch_add(&g_shadow_dirty_total, 1, __ATOMIC_RELEASE);
+                  }
+                  __atomic_fetch_add(&g_shadow_fault_count, 1, __ATOMIC_RELAXED);
+                  handled = true;
+                  ret = KERN_SUCCESS;
+               }
+            }
+            pthread_mutex_unlock(&mem->shadow_lock);
+            if (handled)
+               break;
+         }
+         pthread_rwlock_unlock(&g_shadow_rwlock);
+      }
+
+      if (!handled && req.msg.Head.msgh_id == 2405 && g_shadow_prev_port != MACH_PORT_NULL)
+         ret = shadow_forward_to_prev(&req.msg);
+
+      if (req.msg.thread.name != MACH_PORT_NULL)
+         mach_port_deallocate(mach_task_self(), req.msg.thread.name);
+      if (req.msg.task.name != MACH_PORT_NULL)
+         mach_port_deallocate(mach_task_self(), req.msg.task.name);
+
+      nvk_exc_reply_msg_t rep;
+      memset(&rep, 0, sizeof(rep));
+      rep.Head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(req.msg.Head.msgh_bits), 0);
+      rep.Head.msgh_size = sizeof(rep);
+      rep.Head.msgh_remote_port = req.msg.Head.msgh_remote_port;
+      rep.Head.msgh_local_port = MACH_PORT_NULL;
+      rep.Head.msgh_id = req.msg.Head.msgh_id + 100;
+      rep.NDR = NDR_record;
+      rep.RetCode = ret;
+      mach_msg(&rep.Head, MACH_SEND_MSG, sizeof(rep), 0, MACH_PORT_NULL,
+               MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+   }
+
+   return NULL;
+}
+
+static void
+shadow_exc_init_once(void)
+{
+   kern_return_t kr = mach_port_allocate(mach_task_self(),
+                                         MACH_PORT_RIGHT_RECEIVE,
+                                         &g_shadow_exc_port);
+   if (kr != KERN_SUCCESS)
+      return;
+
+   kr = mach_port_insert_right(mach_task_self(), g_shadow_exc_port,
+                               g_shadow_exc_port, MACH_MSG_TYPE_MAKE_SEND);
+   if (kr != KERN_SUCCESS) {
+      mach_port_mod_refs(mach_task_self(), g_shadow_exc_port,
+                         MACH_PORT_RIGHT_RECEIVE, -1);
+      g_shadow_exc_port = MACH_PORT_NULL;
+      return;
+   }
+
+   pthread_t th;
+   pthread_attr_t attr;
+   pthread_attr_init(&attr);
+   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+   if (pthread_create(&th, &attr, shadow_exc_thread, NULL) != 0) {
+      pthread_attr_destroy(&attr);
+      mach_port_deallocate(mach_task_self(), g_shadow_exc_port);
+      mach_port_mod_refs(mach_task_self(), g_shadow_exc_port,
+                         MACH_PORT_RIGHT_RECEIVE, -1);
+      g_shadow_exc_port = MACH_PORT_NULL;
+      return;
+   }
+   pthread_attr_destroy(&attr);
+
+   exception_mask_t old_masks[EXC_TYPES_COUNT];
+   mach_msg_type_number_t old_cnt = EXC_TYPES_COUNT;
+   mach_port_t old_ports[EXC_TYPES_COUNT];
+   exception_behavior_t old_behaviors[EXC_TYPES_COUNT];
+   thread_state_flavor_t old_flavors[EXC_TYPES_COUNT];
+
+   kr = task_swap_exception_ports(mach_task_self(),
+                                  EXC_MASK_BAD_ACCESS,
+                                  g_shadow_exc_port,
+                                  EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES,
+                                  THREAD_STATE_NONE,
+                                  old_masks, &old_cnt,
+                                  old_ports, old_behaviors, old_flavors);
+   if (kr != KERN_SUCCESS) {
+      fprintf(stderr, "[nvk-shadow] task_swap_exception_ports failed: kr=%d\n", (int)kr);
+      return;
+   }
+
+   for (mach_msg_type_number_t i = 0; i < old_cnt; i++) {
+      if ((old_masks[i] & EXC_MASK_BAD_ACCESS) && old_ports[i] != MACH_PORT_NULL) {
+         if (g_shadow_prev_port == MACH_PORT_NULL) {
+            g_shadow_prev_port = old_ports[i];
+            g_shadow_prev_behavior = old_behaviors[i];
+         } else {
+            mach_port_deallocate(mach_task_self(), old_ports[i]);
+         }
+      } else if (old_ports[i] != MACH_PORT_NULL) {
+         mach_port_deallocate(mach_task_self(), old_ports[i]);
+      }
+   }
+
+   g_shadow_exc_ready = true;
+}
+
+static bool
+shadow_exc_ensure_started(void)
+{
+   pthread_once(&g_shadow_exc_once, shadow_exc_init_once);
+   return g_shadow_exc_ready;
+}
+
+static void
+shadow_mark_range_dirty(struct nvkmd_nvgpu_mem *mem,
+                        uint64_t offset_B, uint64_t range_B)
+{
+   if (!mem->is_vram_shadow || range_B == 0 || offset_B >= mem->base.size_B)
+      return;
+
+   const uint64_t end_B = MIN2(mem->base.size_B, offset_B + range_B);
+   const uint32_t first = (uint32_t)(offset_B >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
+   const uint32_t last = (uint32_t)((end_B - 1) >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
+
+   pthread_mutex_lock(&mem->shadow_lock);
+   uint32_t added = 0;
+   for (uint32_t c = first; c <= last && c < mem->shadow_num_chunks; c++) {
+      const uint32_t w = c >> 6;
+      const uint64_t bit = 1ULL << (c & 63u);
+      if (!(mem->shadow_dirty_bits[w] & bit)) {
+         mem->shadow_dirty_bits[w] |= bit;
+         mem->shadow_dirty_count++;
+         added++;
+      }
+   }
+   if (added > 0)
+      __atomic_fetch_add(&g_shadow_dirty_total, added, __ATOMIC_RELEASE);
+   pthread_mutex_unlock(&mem->shadow_lock);
+}
+
+struct shadow_sync_snap {
+   struct nvkmd_nvgpu_mem *mem;
+   uint64_t *dirty_bits;
+   uint32_t num_chunks;
+   uint32_t dirty_words;
+};
+
+VkResult
+nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
+                                nvkmd_nvgpu_shadow_upload_fn upload_fn,
+                                nvkmd_nvgpu_shadow_sync_fn sync_fn,
+                                void *ctx)
+{
+   if (__atomic_load_n(&g_shadow_dirty_total, __ATOMIC_ACQUIRE) == 0 &&
+       __atomic_load_n(&g_shadow_sync_in_flight, __ATOMIC_ACQUIRE) == 0)
+      return VK_SUCCESS;
+
+   pthread_mutex_lock(&g_shadow_sync_lock);
+   if (__atomic_load_n(&g_shadow_dirty_total, __ATOMIC_ACQUIRE) == 0) {
+      pthread_mutex_unlock(&g_shadow_sync_lock);
+      return VK_SUCCESS;
+   }
+
+   __atomic_fetch_add(&g_shadow_sync_in_flight, 1, __ATOMIC_ACQ_REL);
+
+   struct shadow_sync_snap stack_snaps[16];
+   struct shadow_sync_snap *snaps = stack_snaps;
+   size_t snap_cnt = 0;
+   size_t snap_cap = ARRAY_SIZE(stack_snaps);
+   VkResult result = VK_SUCCESS;
+
+   pthread_rwlock_rdlock(&g_shadow_rwlock);
+   list_for_each_entry(struct nvkmd_nvgpu_mem, mem, &g_shadow_list, shadow_link) {
+      if (mem->base.dev != dev)
+         continue;
+      if (__atomic_load_n(&mem->shadow_dirty_count, __ATOMIC_ACQUIRE) == 0)
+         continue;
+      if (!nvkmd_mem_try_ref(&mem->base))
+         continue;
+
+      pthread_mutex_lock(&mem->shadow_lock);
+      if (mem->shadow_dirty_count == 0) {
+         pthread_mutex_unlock(&mem->shadow_lock);
+         nvkmd_mem_unref(&mem->base);
+         continue;
+      }
+
+      uint64_t *copy = malloc(mem->shadow_dirty_words * sizeof(uint64_t));
+      if (!copy) {
+         pthread_mutex_unlock(&mem->shadow_lock);
+         nvkmd_mem_unref(&mem->base);
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         break;
+      }
+
+      if (snap_cnt == snap_cap) {
+         size_t ncap = snap_cap * 2;
+         struct shadow_sync_snap *np;
+         if (snaps == stack_snaps) {
+            np = malloc(ncap * sizeof(*np));
+            if (np)
+               memcpy(np, stack_snaps, snap_cnt * sizeof(*np));
+         } else {
+            np = realloc(snaps, ncap * sizeof(*np));
+         }
+         if (!np) {
+            free(copy);
+            pthread_mutex_unlock(&mem->shadow_lock);
+            nvkmd_mem_unref(&mem->base);
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            break;
+         }
+         snaps = np;
+         snap_cap = ncap;
+      }
+
+      memcpy(copy, mem->shadow_dirty_bits, mem->shadow_dirty_words * sizeof(uint64_t));
+
+      /* Re-arm PROT_READ on coalesced dirty ranges BEFORE clearing dirty bits so
+       * any concurrent CPU write traps and marks dirty again for the next submit. */
+      if (mem->shadow_client_map != NULL) {
+         uint8_t *cmap = (uint8_t *)mem->shadow_client_map;
+         uint32_t c = 0;
+         while (c < mem->shadow_num_chunks) {
+            if (!(copy[c >> 6] & (1ULL << (c & 63u)))) {
+               c++;
+               continue;
+            }
+            uint32_t start = c;
+            while (c < mem->shadow_num_chunks && (copy[c >> 6] & (1ULL << (c & 63u))))
+               c++;
+            uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+            uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+            mprotect(cmap + off, (size_t)(end - off), PROT_READ);
+         }
+      }
+
+      const uint32_t cleared = mem->shadow_dirty_count;
+      memset(mem->shadow_dirty_bits, 0, mem->shadow_dirty_words * sizeof(uint64_t));
+      mem->shadow_dirty_count = 0;
+      __atomic_fetch_sub(&g_shadow_dirty_total, cleared, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&mem->shadow_lock);
+
+      snaps[snap_cnt++] = (struct shadow_sync_snap) {
+         .mem = mem,
+         .dirty_bits = copy,
+         .num_chunks = mem->shadow_num_chunks,
+         .dirty_words = mem->shadow_dirty_words,
+      };
+   }
+   pthread_rwlock_unlock(&g_shadow_rwlock);
+
+   /* Upload coalesced dirty ranges with ZERO shadow locks held. */
+   size_t batch_bytes = 0;
+   size_t total_uploaded = 0;
+   for (size_t i = 0; i < snap_cnt; i++) {
+      struct nvkmd_nvgpu_mem *mem = snaps[i].mem;
+      const uint64_t *bits = snaps[i].dirty_bits;
+      const uint32_t nchunks = snaps[i].num_chunks;
+
+      if (result == VK_SUCCESS) {
+         uint32_t c = 0;
+         while (c < nchunks && result == VK_SUCCESS) {
+            if (!(bits[c >> 6] & (1ULL << (c & 63u)))) {
+               c++;
+               continue;
+            }
+            uint32_t start = c;
+            while (c < nchunks && (bits[c >> 6] & (1ULL << (c & 63u))))
+               c++;
+            uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+            uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+            uint64_t rem = end - off;
+
+            while (rem > 0 && result == VK_SUCCESS) {
+               const size_t avail = (batch_bytes < NVK_VRAM_SHADOW_SYNC_BATCH_B)
+                                       ? (NVK_VRAM_SHADOW_SYNC_BATCH_B - batch_bytes)
+                                       : NVK_VRAM_SHADOW_SYNC_BATCH_B;
+               const size_t slice = (size_t)MIN2(rem, (uint64_t)avail);
+               result = upload_fn(ctx, mem->base.va->addr + off,
+                                  (const uint8_t *)mem->gart_cpu_ptr + off, slice);
+               if (result != VK_SUCCESS)
+                  break;
+               off += slice;
+               rem -= slice;
+               batch_bytes += slice;
+               total_uploaded += slice;
+               if (batch_bytes >= NVK_VRAM_SHADOW_SYNC_BATCH_B && sync_fn) {
+                  result = sync_fn(ctx);
+                  batch_bytes = 0;
+               }
+            }
+         }
+      }
+
+      free(snaps[i].dirty_bits);
+      nvkmd_mem_unref(&mem->base);
+   }
+
+   if (snaps != stack_snaps)
+      free(snaps);
+
+   if (s_vram_shadow_log > 0 && total_uploaded > 0) {
+      fprintf(stderr, "[nvk-shadow] synced %zu buffers, %.2f MiB (faults=%" PRIu64 ")\n",
+              snap_cnt, total_uploaded / (1024.0 * 1024.0),
+              __atomic_load_n(&g_shadow_fault_count, __ATOMIC_RELAXED));
+   }
+
+   __atomic_fetch_sub(&g_shadow_sync_in_flight, 1, __ATOMIC_ACQ_REL);
+   pthread_mutex_unlock(&g_shadow_sync_lock);
+   return result;
+}
+#else
+VkResult
+nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
+                                nvkmd_nvgpu_shadow_upload_fn upload_fn,
+                                nvkmd_nvgpu_shadow_sync_fn sync_fn,
+                                void *ctx)
+{
+   (void)dev; (void)upload_fn; (void)sync_fn; (void)ctx;
+   return VK_SUCCESS;
+}
 #endif
 
 /* Opt-in NVK_DIAG_DEPTH=1 allocation & VA residency tracker */
@@ -143,10 +734,28 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
    /* Discrete GPU maps are coherent (DART sysmem is uncached PCF=0x19 or L2-cached PCF=0x18; BAR1 is WC). */
    flags |= NVKMD_MEM_COHERENT;
 
-   /* Align all >= 2 MB VRAM and BAR1 allocations to 2 MB so both phys_or_iova and
-    * GPU VA hit the 2 MB PD0 huge-page fast path in nvgpu_mmu_map_ex()
+#ifdef __APPLE__
+   const bool allow_vram_shadow = nvkmd_nvgpu_vram_shadow_enabled() &&
+                                  (flags & NVKMD_MEM_ALLOW_VRAM_SHADOW) != 0 &&
+                                  (flags & NVKMD_MEM_GART) != 0 &&
+                                  (flags & NVKMD_MEM_CAN_MAP) != 0 &&
+                                  (flags & NVKMD_MEM_SHARED) == 0 &&
+                                  (dev->base.pdev->debug_flags & NVK_DEBUG_FORCE_GART) == 0;
+   bool want_vram_shadow = false;
+   if (allow_vram_shadow && size_B >= s_vram_shadow_min_size_B) {
+      const uint64_t gart_used = nvgpu_vk_get_gart_used_active();
+      if (gart_used >= s_vram_shadow_threshold_B)
+         want_vram_shadow = true;
+   }
+#else
+   const bool allow_vram_shadow = false;
+   bool want_vram_shadow = false;
+#endif
+
+   /* Align all >= 2 MB VRAM, BAR1, and VRAM-shadow allocations to 2 MB so both
+    * phys_or_iova and GPU VA hit the 2 MB PD0 huge-page fast path in nvgpu_mmu_map_ex()
     * (any < 2 MB remainder tail is mapped with 4 KB PTEs without inflating size_B). */
-   if ((!use_gart || want_bar1) && size_B >= (2ULL << 20)) {
+   if ((!use_gart || want_bar1 || want_vram_shadow) && size_B >= (2ULL << 20)) {
       align_B = MAX2(align_B, 2ULL << 20);
    }
 
@@ -173,19 +782,79 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
       FREE(mem);
       return vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    } else if (use_gart) {
-      mem->is_gart = true;
-      mem->gart_cached = !(flags & NVKMD_MEM_SHARED) &&
-                         ((flags & NVKMD_MEM_GART_CACHED) != 0 ||
-                          ((flags & NVKMD_MEM_LOCAL) != 0 &&
-                           (flags & NVKMD_MEM_CAN_MAP) != 0 &&
-                           !caller_coherent));
-      if (nvgpu_vk_alloc_gart(dev->nvgpu, size_B, align_B,
-                              &mem->phys_or_iova, &mem->gart_cpu_ptr) != 0) {
-         fprintf(stderr, "[nvk-mem] alloc_gart failed (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
-         FREE(mem);
-         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                          "nvgpu_vk_alloc_gart(%" PRIu64 ") failed", size_B);
+      bool allocated_gart = false;
+      if (!want_vram_shadow) {
+         mem->is_gart = true;
+         mem->gart_cached = !(flags & NVKMD_MEM_SHARED) &&
+                            ((flags & NVKMD_MEM_GART_CACHED) != 0 ||
+                             ((flags & NVKMD_MEM_LOCAL) != 0 &&
+                              (flags & NVKMD_MEM_CAN_MAP) != 0 &&
+                              !caller_coherent));
+         if (nvgpu_vk_alloc_gart(dev->nvgpu, size_B, align_B,
+                                 &mem->phys_or_iova, &mem->gart_cpu_ptr) == 0) {
+            allocated_gart = true;
+         } else if (allow_vram_shadow && size_B >= NVK_VRAM_SHADOW_CHUNK_B) {
+            /* Seamless fallback to VRAM-shadow on DART exhaustion/fragmentation */
+            want_vram_shadow = true;
+            if (size_B >= (2ULL << 20))
+               align_B = MAX2(align_B, 2ULL << 20);
+         } else {
+            fprintf(stderr, "[nvk-mem] alloc_gart failed (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
+            FREE(mem);
+            return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                             "nvgpu_vk_alloc_gart(%" PRIu64 ") failed", size_B);
+         }
       }
+
+#ifdef __APPLE__
+      if (!allocated_gart && want_vram_shadow) {
+         mem->is_gart = false;
+         mem->gart_cached = false;
+         if (!shadow_exc_ensure_started()) {
+            /* Fallback to real GART if Mach exception handler could not start */
+            mem->is_gart = true;
+            mem->gart_cached = !(flags & NVKMD_MEM_SHARED) && (flags & NVKMD_MEM_GART_CACHED) != 0;
+            if (nvgpu_vk_alloc_gart(dev->nvgpu, size_B, align_B,
+                                    &mem->phys_or_iova, &mem->gart_cpu_ptr) != 0) {
+               FREE(mem);
+               return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                "nvgpu_vk_alloc_gart(%" PRIu64 ") failed (shadow init failed)", size_B);
+            }
+         } else {
+            if (nvgpu_vk_alloc_vram(dev->nvgpu, size_B, align_B,
+                                    &mem->phys_or_iova) != 0) {
+               fprintf(stderr, "[nvk-shadow] alloc_vram failed (size=%" PRIu64 ")\n", size_B);
+               FREE(mem);
+               return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                "nvgpu_vk_alloc_vram(%" PRIu64 ") failed for shadow overflow", size_B);
+            }
+            void *shadow_ptr = mmap(NULL, (size_t)size_B, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            if (shadow_ptr == MAP_FAILED) {
+               nvgpu_vk_free_vram(dev->nvgpu, mem->phys_or_iova, size_B);
+               FREE(mem);
+               return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+            const uint32_t nchunks = (uint32_t)((size_B + NVK_VRAM_SHADOW_CHUNK_B - 1) >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
+            const uint32_t nwords = (nchunks + 63u) >> 6;
+            uint64_t *bits = calloc(nwords, sizeof(uint64_t));
+            if (!bits) {
+               munmap(shadow_ptr, (size_t)size_B);
+               nvgpu_vk_free_vram(dev->nvgpu, mem->phys_or_iova, size_B);
+               FREE(mem);
+               return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+            pthread_mutex_init(&mem->shadow_lock, NULL);
+            mem->is_vram_shadow = true;
+            mem->gart_cpu_ptr = shadow_ptr;
+            mem->shadow_dirty_bits = bits;
+            mem->shadow_num_chunks = nchunks;
+            mem->shadow_dirty_words = nwords;
+            mem->shadow_dirty_count = 0;
+            mem->shadow_client_map = NULL;
+         }
+      }
+#endif
    } else {
       mem->is_gart = false;
       if (nvgpu_vk_alloc_vram(dev->nvgpu, size_B, align_B,
@@ -214,6 +883,26 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
    if (result != VK_SUCCESS)
       goto fail_va;
 
+#ifdef __APPLE__
+   if (mem->is_vram_shadow) {
+      pthread_rwlock_wrlock(&g_shadow_rwlock);
+      list_addtail(&mem->shadow_link, &g_shadow_list);
+      g_shadow_alloc_count++;
+      g_shadow_alloc_bytes += size_B;
+      const uint64_t cnt = g_shadow_alloc_count;
+      const uint64_t tot = g_shadow_alloc_bytes;
+      pthread_rwlock_unlock(&g_shadow_rwlock);
+      if (cnt == 1 || s_vram_shadow_log > 0) {
+         fprintf(stderr,
+                 "[nvk-shadow] overflow #%llu: size=%.1f MiB va=0x%" PRIx64
+                 " (total_shadow=%.1f MiB, live_gart=%.1f MiB)\n",
+                 (unsigned long long)cnt, size_B / (1024.0 * 1024.0),
+                 mem->base.va->addr, tot / (1024.0 * 1024.0),
+                 nvgpu_vk_get_gart_used_active() / (1024.0 * 1024.0));
+      }
+   }
+#endif
+
    if (diag_depth_mem_on()) {
       uint8_t loc = mem->is_bar1 ? 1 : (mem->is_gart ? (mem->gart_cached ? 3 : 2) : 0);
       diag_va_add(mem->base.va->addr, size_B, loc);
@@ -240,7 +929,15 @@ fail_va:
       diag_va_del(mem->base.va->addr);
    nvkmd_va_free(mem->base.va);
 fail_phys:
-   if (mem->is_bar1)
+   if (mem->is_vram_shadow) {
+#ifdef __APPLE__
+      pthread_mutex_destroy(&mem->shadow_lock);
+      if (mem->gart_cpu_ptr)
+         munmap(mem->gart_cpu_ptr, (size_t)size_B);
+      free(mem->shadow_dirty_bits);
+#endif
+      nvgpu_vk_free_vram(dev->nvgpu, mem->phys_or_iova, size_B);
+   } else if (mem->is_bar1)
       nvgpu_vk_free_bar1(dev->nvgpu, mem->phys_or_iova, size_B);
    else if (mem->is_gart)
       nvgpu_vk_free_gart(dev->nvgpu, mem->phys_or_iova, size_B);
@@ -330,6 +1027,32 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
    struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
    struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_mem->dev);
 
+#ifdef __APPLE__
+   if (mem->is_vram_shadow) {
+      pthread_rwlock_wrlock(&g_shadow_rwlock);
+      list_del(&mem->shadow_link);
+      if (g_shadow_alloc_bytes >= mem->base.size_B)
+         g_shadow_alloc_bytes -= mem->base.size_B;
+      pthread_rwlock_unlock(&g_shadow_rwlock);
+
+      pthread_mutex_lock(&mem->shadow_lock);
+      __atomic_store_n(&mem->shadow_client_map, NULL, __ATOMIC_RELEASE);
+      if (mem->shadow_dirty_count > 0) {
+         __atomic_fetch_sub(&g_shadow_dirty_total, mem->shadow_dirty_count, __ATOMIC_RELEASE);
+         mem->shadow_dirty_count = 0;
+      }
+      pthread_mutex_unlock(&mem->shadow_lock);
+      pthread_mutex_destroy(&mem->shadow_lock);
+
+      if (mem->gart_cpu_ptr) {
+         munmap(mem->gart_cpu_ptr, (size_t)mem->base.size_B);
+         mem->gart_cpu_ptr = NULL;
+      }
+      free(mem->shadow_dirty_bits);
+      mem->shadow_dirty_bits = NULL;
+   }
+#endif
+
    if (diag_depth_mem_on() && mem->base.va)
       diag_va_del(mem->base.va->addr);
    nvkmd_va_free(mem->base.va);
@@ -356,7 +1079,7 @@ nvkmd_nvgpu_mem_map(struct nvkmd_mem *_mem,
 {
    struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
 
-   if ((!mem->is_gart && !mem->is_bar1) || !mem->gart_cpu_ptr)
+   if ((!mem->is_gart && !mem->is_bar1 && !mem->is_vram_shadow) || !mem->gart_cpu_ptr)
       return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
 
    /* Fast path for internal NVK kernel mappings and non-placed WC BAR1 mappings */
@@ -368,8 +1091,9 @@ nvkmd_nvgpu_mem_map(struct nvkmd_mem *_mem,
 
 #ifdef __APPLE__
    /* Client vkMapMemory / VK_EXT_map_memory_placed: create a zero-copy coherent
-    * Mach VM alias over the DART slab so placed maps and UNMAP_RESERVE overmaps
-    * work cleanly without ever disturbing the underlying persistent DART mapping. */
+    * Mach VM alias over the DART slab or VRAM-shadow host backing so placed maps,
+    * UNMAP_RESERVE overmaps, and PROT_READ dirty-page traps work cleanly without
+    * ever disturbing the underlying persistent mapping. */
    mach_vm_address_t dst = (map_flags & NVKMD_MEM_MAP_FIXED)
                               ? (mach_vm_address_t)(uintptr_t)fixed_addr
                               : 0;
@@ -385,17 +1109,29 @@ nvkmd_nvgpu_mem_map(struct nvkmd_mem *_mem,
                                     vm_flags,
                                     mach_task_self(),
                                     (mach_vm_address_t)(uintptr_t)mem->gart_cpu_ptr,
-                                    FALSE /* copy=FALSE -> shared physical DART pages */,
+                                    FALSE /* copy=FALSE -> shared physical pages */,
                                     &cur_prot,
                                     &max_prot,
                                     VM_INHERIT_NONE);
    if (kr == KERN_SUCCESS) {
-      *map_out = (void *)(uintptr_t)dst;
+      void *alias = (void *)(uintptr_t)dst;
+      if (mem->is_vram_shadow) {
+         if (mprotect(alias, (size_t)mem->base.size_B, PROT_READ) != 0) {
+            if (!(map_flags & NVKMD_MEM_MAP_FIXED))
+               munmap(alias, (size_t)mem->base.size_B);
+            return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
+         }
+         pthread_mutex_lock(&mem->shadow_lock);
+         __atomic_store_n(&mem->shadow_client_map, alias, __ATOMIC_RELEASE);
+         pthread_mutex_unlock(&mem->shadow_lock);
+      }
+      *map_out = alias;
       return VK_SUCCESS;
    }
-   if (map_flags & NVKMD_MEM_MAP_FIXED) {
+   if ((map_flags & NVKMD_MEM_MAP_FIXED) || mem->is_vram_shadow) {
       return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
-                       "mach_vm_remap(FIXED %p, size=%" PRIu64 ") failed: kr=%d",
+                       "mach_vm_remap(%s %p, size=%" PRIu64 ") failed: kr=%d",
+                       (map_flags & NVKMD_MEM_MAP_FIXED) ? "FIXED" : "SHADOW",
                        fixed_addr, mem->base.size_B, (int)kr);
    }
 #else
@@ -413,9 +1149,19 @@ nvkmd_nvgpu_mem_unmap(struct nvkmd_mem *_mem,
                       void *map)
 {
    struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
-   (void)flags;
 
-   /* Unmap Mach VM alias if distinct from the persistent DART slab mapping. */
+#ifdef __APPLE__
+   if (mem->is_vram_shadow && (flags & NVKMD_MEM_MAP_CLIENT)) {
+      pthread_mutex_lock(&mem->shadow_lock);
+      if (mem->shadow_client_map == map)
+         __atomic_store_n(&mem->shadow_client_map, NULL, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&mem->shadow_lock);
+   }
+#else
+   (void)flags;
+#endif
+
+   /* Unmap Mach VM alias if distinct from the persistent backing mapping. */
    if (map && map != mem->gart_cpu_ptr) {
       munmap(map, mem->base.size_B);
    }
@@ -433,6 +1179,15 @@ nvkmd_nvgpu_mem_overmap(struct nvkmd_mem *_mem,
    if (!map || map == mem->gart_cpu_ptr)
       return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
 
+#ifdef __APPLE__
+   if (mem->is_vram_shadow) {
+      pthread_mutex_lock(&mem->shadow_lock);
+      if (mem->shadow_client_map == map)
+         __atomic_store_n(&mem->shadow_client_map, NULL, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&mem->shadow_lock);
+   }
+#endif
+
    void *new_map = mmap(map, mem->base.size_B, PROT_NONE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
    if (new_map == MAP_FAILED) {
@@ -447,9 +1202,15 @@ static void
 nvkmd_nvgpu_mem_sync_to_gpu(struct nvkmd_mem *_mem,
                             uint64_t offset_B, uint64_t range_B)
 {
+#ifdef __APPLE__
+   struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
+   if (mem->is_vram_shadow)
+      shadow_mark_range_dirty(mem, offset_B, range_B);
+#else
    (void)_mem;
    (void)offset_B;
    (void)range_B;
+#endif
    __sync_synchronize();
 }
 

@@ -1730,26 +1730,94 @@ nvk_get_sysmem_heap_available(struct nvk_physical_device *pdev)
    if (pdev->nvkmd->kmd_info.has_get_gart_used) {
       const uint64_t gart_budget = nvkmd_pdev_get_gart_budget(pdev->nvkmd);
       const uint64_t gart_used = nvkmd_pdev_get_gart_used(pdev->nvkmd);
-      const uint64_t budget = gart_budget > 0 ? gart_budget : (1856ULL << 20);
-      /* Reserve 128 MB for slab-boundary fragmentation across 32 MB DART slabs;
-       * keep >= 4 MB floor so heapBudget remains non-zero per Vulkan spec. */
-      const uint64_t eff_budget = budget > (128ULL << 20)
-                                ? (budget - (128ULL << 20)) : budget;
-      const uint64_t gart_avail = (eff_budget > gart_used)
-                                ? MAX2(eff_budget - gart_used, 4ULL << 20)
-                                : (4ULL << 20);
-      sysmem_size_B = MIN2(sysmem_size_B, gart_avail);
-      /* A collection of small holes cannot satisfy a large allocation. */
-      if (pdev->nvkmd->ops->get_gart_available) {
-         const uint64_t contiguous = pdev->nvkmd->ops->get_gart_available(pdev->nvkmd);
-         sysmem_size_B = MIN2(sysmem_size_B, MAX2(contiguous, 4ULL << 20));
+      const uint64_t budget = gart_budget > 0 ? gart_budget : (1920ULL << 20);
+      /* Reserve 192 MB for slab-boundary fragmentation and internal NVK GART. */
+      const uint64_t reserve = 192ULL << 20;
+      const uint64_t eff_budget = budget > reserve ? (budget - reserve) : budget;
+      uint64_t gart_avail = (eff_budget > gart_used) ? (eff_budget - gart_used) : 0ULL;
+      if (nvkmd_nvgpu_vram_shadow_enabled() && pdev->nvkmd->kmd_info.has_get_vram_used) {
+         const uint64_t vram_used = nvkmd_pdev_get_vram_used(pdev->nvkmd);
+         const uint64_t vram_avail = (pdev->info.vram_size_B > vram_used)
+                                        ? (pdev->info.vram_size_B - vram_used) : 0ULL;
+         const uint64_t vram_reserve = 1024ULL << 20;
+         const uint64_t shadow_avail = (vram_avail > vram_reserve)
+                                          ? (vram_avail - vram_reserve) : 0ULL;
+         gart_avail += shadow_avail;
       }
+      sysmem_size_B = MIN2(sysmem_size_B, gart_avail);
    } else {
       sysmem_size_B = MIN2(sysmem_size_B, 1536ULL << 20);
    }
 #endif
    return ROUND_DOWN_TO(sysmem_size_B, 1 << 20);
 }
+
+#ifdef __APPLE__
+static uint64_t
+nvk_get_apple_gart_heap_budget(struct nvk_physical_device *pdev,
+                               const struct nvk_memory_heap *heap,
+                               uint64_t proc_used)
+{
+   const uint64_t gart_budget = nvkmd_pdev_get_gart_budget(pdev->nvkmd);
+   const uint64_t gart_used = nvkmd_pdev_get_gart_used(pdev->nvkmd);
+   const uint64_t budget = gart_budget > 0 ? gart_budget : (1920ULL << 20);
+   /* Keep 192 MB reserve below the hard 1,920 MB Apple DART cap so VKD3D-Proton
+    * and UE5 observe CurrentUsage >= Budget and trim upload pools before OOM. */
+   const uint64_t reserve = 192ULL << 20;
+   const uint64_t eff_budget = budget > reserve ? (budget - reserve) : budget;
+
+   uint64_t target;
+   if (nvkmd_nvgpu_vram_shadow_enabled() && pdev->nvkmd->kmd_info.has_get_vram_used) {
+      /* With VRAM-backed host-shadowed HOST_VISIBLE overflow enabled, UPLOAD
+       * allocations spill seamlessly into 12 GB GDDR7 VRAM once DART GART crosses
+       * NVK_VRAM_SHADOW_THRESHOLD_MB, while keeping >= 1 GiB VRAM headroom for
+       * render targets and textures. */
+      const uint64_t gart_headroom = (eff_budget > gart_used) ? (eff_budget - gart_used) : 0ULL;
+      const uint64_t vram_used = nvkmd_pdev_get_vram_used(pdev->nvkmd);
+      const uint64_t vram_avail = (pdev->info.vram_size_B > vram_used)
+                                     ? (pdev->info.vram_size_B - vram_used) : 0ULL;
+      const uint64_t vram_reserve = 1024ULL << 20;
+      const uint64_t vram_headroom = (vram_avail > vram_reserve)
+                                        ? (vram_avail - vram_reserve) : 0ULL;
+      const uint64_t total_headroom = gart_headroom + vram_headroom;
+      target = proc_used + (uint64_t)((double)total_headroom * 0.85);
+   } else {
+      /* Account for other broker clients (e.g. Steam) + internal NVK GART allocs. */
+      const uint64_t other_used = (gart_used > proc_used) ? (gart_used - proc_used) : 0ULL;
+      const uint64_t proc_cap = (eff_budget > other_used) ? (eff_budget - other_used) : 0ULL;
+
+      if (proc_used <= proc_cap) {
+         /* Give 85% of remaining headroom so apps start trimming smoothly. */
+         target = proc_used + (uint64_t)((double)(proc_cap - proc_used) * 0.85);
+      } else {
+         /* Strictly below proc_used: signals active over-budget memory pressure. */
+         target = proc_cap;
+      }
+
+      /* If DART cannot even fit a single 32 MB slab/range, signal pressure early. */
+      if (pdev->nvkmd->ops->get_gart_available) {
+         const uint64_t contiguous = pdev->nvkmd->ops->get_gart_available(pdev->nvkmd);
+         if (contiguous < (32ULL << 20)) {
+            const uint64_t tight = proc_used > (32ULL << 20)
+                                 ? (proc_used - (32ULL << 20)) : contiguous;
+            target = MIN2(target, tight);
+         }
+      }
+   }
+
+   /* Also respect available host OS RAM. */
+   uint64_t sysmem_avail = 0;
+   if (os_get_available_system_memory(&sysmem_avail)) {
+      const uint64_t os_cap = proc_used + (uint64_t)((double)sysmem_avail * 0.75);
+      target = MIN2(target, os_cap);
+   }
+
+   target = MIN2(target, heap->size);
+   /* Vulkan spec requires non-zero heapBudget for valid heaps. */
+   target = MAX2(ROUND_DOWN_TO(target, 1ULL << 20), 4ULL << 20);
+   return MIN2(target, heap->size);
+}
+#endif
 
 static uint64_t
 nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
@@ -1919,8 +1987,16 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
 
    uint32_t sysmem_heap_idx = pdev->mem_heap_count++;
 #ifdef __APPLE__
-   /* Advertise 1.5 GB host-visible heap safely within Apple T8110 DART's ~1.9 GB aperture */
-   heap_size = MIN2(heap_size, 1536ULL << 20);
+   if (nvkmd_nvgpu_vram_shadow_enabled() && pdev->info.vram_size_B > 0) {
+      /* With VRAM-backed host-shadowed HOST_VISIBLE overflow enabled, advertise
+       * up to 6 GiB (or half VRAM, min 2 GiB) so AAA DX12/UE5 titles never hit
+       * Apple T8110 DART's 1.92 GB pinned-sysmem ceiling on UPLOAD heaps. */
+      const uint64_t shadow_cap = MIN2(6ULL << 30, MAX2(2ULL << 30, pdev->info.vram_size_B / 2));
+      heap_size = MIN2(heap_size, shadow_cap);
+   } else {
+      /* Advertise 1,728 MB host-visible heap safely within Apple T8110 DART's 1,920 MB GART budget */
+      heap_size = MIN2(heap_size, 1728ULL << 20);
+   }
 #endif
    pdev->mem_heaps[sysmem_heap_idx] = (struct nvk_memory_heap) {
       .size = heap_size,
@@ -1950,6 +2026,20 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
          .heapIndex = sysmem_heap_idx,
       };
    } else {
+#ifdef __APPLE__
+      /* Expose an uncached HOST_VISIBLE|HOST_COHERENT type BEFORE HOST_CACHED
+       * (strict subset ordering per Vulkan spec) so D3D12_HEAP_TYPE_UPLOAD
+       * allocations select it and can overflow cleanly into VRAM-backed host-
+       * shadowed memory, while D3D12_HEAP_TYPE_READBACK (requiring HOST_CACHED)
+       * always lands in real zero-copy DART GART. */
+      if (nvkmd_nvgpu_vram_shadow_enabled()) {
+         pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
+            .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            .heapIndex = sysmem_heap_idx,
+         };
+      }
+#endif
       /* On discrete GPUs, all sysmem maps are cached+coherent and the GPU
        * snoops the CPU caches when it accesses memory across the PCI bus.
        */
@@ -2147,6 +2237,14 @@ nvk_GetPhysicalDeviceMemoryProperties2(
              * TODO: Include internal allocations?
              */
             p->heapUsage[i] = used;
+
+#ifdef __APPLE__
+            if (heap->available == nvk_get_sysmem_heap_available &&
+                pdev->nvkmd->kmd_info.has_get_gart_used) {
+               p->heapBudget[i] = nvk_get_apple_gart_heap_budget(pdev, heap, used);
+               continue;
+            }
+#endif
 
             /* Set the budget at 90% to avoid thrashing */
             float percent = 0.9f;

@@ -13,6 +13,7 @@
 #include "vk_sync_binary.h"
 
 #include "nvgpu_vk.h"
+#include <pthread.h>
 
 /* Keep NVK GPU VAs in [4 GB .. 960 GB):
  *  - Completely disjoint from libnvgpu_compute internal VAs (256 MB .. 512 MB)
@@ -57,12 +58,22 @@ struct nvkmd_nvgpu_mem {
 
    bool is_gart;
    bool is_bar1;
+   bool is_vram_shadow;
    bool gart_cached;
    uint64_t imported_export_id; /* Non-zero if imported via VK_KHR_external_memory_fd */
    uint64_t phys_or_iova;
    void *gart_cpu_ptr;
    uint8_t pte_kind;
    uint16_t tile_mode;
+
+   /* VRAM-backed host-shadowed HOST_VISIBLE overflow state (is_vram_shadow == true) */
+   struct list_head shadow_link;
+   pthread_mutex_t shadow_lock;
+   void *shadow_client_map;      /* Active client Mach VM alias tracked via PROT_READ traps */
+   uint64_t *shadow_dirty_bits;  /* 1 bit per NVK_VRAM_SHADOW_CHUNK_B (64 KB) chunk */
+   uint32_t shadow_num_chunks;
+   uint32_t shadow_dirty_words;
+   uint32_t shadow_dirty_count;
 };
 
 NVKMD_DECL_SUBCLASS(mem, nvgpu);
@@ -88,8 +99,6 @@ struct nvkmd_nvgpu_exec_ctx {
 };
 
 NVKMD_DECL_SUBCLASS(ctx, nvgpu_exec);
-
-#include <pthread.h>
 
 struct nvkmd_nvgpu_bind_job {
    struct nvkmd_nvgpu_bind_job *next;

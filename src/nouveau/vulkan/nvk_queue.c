@@ -448,6 +448,23 @@ fail:
    return result;
 }
 
+#ifdef __APPLE__
+static VkResult
+nvk_shadow_upload_cb(void *ctx, uint64_t dst_gpu_va,
+                     const void *src_host_ptr, size_t size_B)
+{
+   struct nvk_device *dev = ctx;
+   return nvk_upload_queue_upload(dev, &dev->upload, dst_gpu_va, src_host_ptr, size_B);
+}
+
+static VkResult
+nvk_shadow_sync_cb(void *ctx)
+{
+   struct nvk_device *dev = ctx;
+   return nvk_upload_queue_sync(dev, &dev->upload);
+}
+#endif
+
 static VkResult
 nvk_queue_submit_exec(struct nvk_queue *queue,
                       struct vk_queue_submit *submit)
@@ -464,6 +481,15 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
       result = nvk_queue_slm_state_update(queue, &queue->slm_state);
       if (result != VK_SUCCESS)
          return result;
+
+#ifdef __APPLE__
+      result = nvkmd_nvgpu_sync_shadow_buffers(dev->nvkmd,
+                                               nvk_shadow_upload_cb,
+                                               nvk_shadow_sync_cb,
+                                               dev);
+      if (result != VK_SUCCESS)
+         return result;
+#endif
 
       uint64_t upload_time_point;
       result = nvk_upload_queue_flush(dev, &dev->upload, &upload_time_point);
