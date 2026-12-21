@@ -374,6 +374,7 @@ process_instr(nir_builder *b, nir_instr *instr, void *s)
    case nir_intrinsic_global_atomic_nv:
    case nir_intrinsic_global_atomic_swap_nv:
    case nir_intrinsic_ldc_nv:
+   case nir_intrinsic_ldc_global_nv:
    case nir_intrinsic_ldcx_nv:
    case nir_intrinsic_load_global_nv:
    case nir_intrinsic_load_scratch_nv:

@@ -754,6 +754,7 @@ fail_alloc:
 void
 nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
 {
+   vk_queue_stop_submit_thread(&queue->vk);
    nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
    nvk_mem_stream_finish(dev, &queue->push_stream);
    if (queue->draw_cb0 != NULL) {

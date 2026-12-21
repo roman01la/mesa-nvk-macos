@@ -228,6 +228,12 @@ remove_dead_write_vars_local(nir_shader *shader, nir_block *block,
          break;
       }
 
+      case nir_intrinsic_report_ray_intersection: {
+         clear_unused_for_modes(unused_writes,
+                                nir_var_ray_hit_attrib | nir_var_shader_call_data_in);
+         break;
+      }
+
       case nir_intrinsic_deref_atomic:
       case nir_intrinsic_deref_atomic_swap:
       case nir_intrinsic_load_deref: {
@@ -242,6 +248,13 @@ remove_dead_write_vars_local(nir_shader *shader, nir_block *block,
          /* Cooperative loads can read beyond the base deref. */
          nir_deref_instr *src = nir_src_as_deref(intrin->src[1]);
          clear_unused_for_modes(unused_writes, src->modes);
+         break;
+      }
+
+      case nir_intrinsic_cmat_load_shared_nv:
+      case nir_intrinsic_load_shared:
+      case nir_intrinsic_load_shared_nv: {
+         clear_unused_for_modes(unused_writes, nir_var_mem_shared);
          break;
       }
 

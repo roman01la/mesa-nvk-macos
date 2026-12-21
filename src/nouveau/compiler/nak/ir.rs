@@ -6579,6 +6579,8 @@ impl DisplayOp for OpLd {
         )?;
         if self.offset > 0 {
             write!(f, "+{:#x}", self.offset)?;
+        } else if self.offset < 0 {
+            write!(f, "-{:#x}", -self.offset)?;
         }
         write!(f, "], {}", self.pred)
     }
@@ -6768,6 +6770,8 @@ impl DisplayOp for OpSt {
         )?;
         if self.offset > 0 {
             write!(f, "+{:#x}", self.offset)?;
+        } else if self.offset < 0 {
+            write!(f, "-{:#x}", -self.offset)?;
         }
         write!(f, "] {}", self.data)
     }
@@ -7376,6 +7380,7 @@ impl_display_for_op!(OpTexDepBar);
 pub struct OpCS2R {
     pub dst: Dst,
     pub idx: u8,
+    pub can_reorder: bool,
 }
 
 impl DisplayOp for OpCS2R {
@@ -7594,6 +7599,7 @@ impl_display_for_op!(OpPixLd);
 pub struct OpS2R {
     pub dst: Dst,
     pub idx: u8,
+    pub can_reorder: bool,
 }
 
 impl DisplayOp for OpS2R {
@@ -9960,14 +9966,32 @@ pub trait ShaderModel {
     fn encode_shader(&self, s: &Shader<'_>) -> Vec<u32>;
 }
 
+pub const GPRS_PER_SM: u32 = 65536;
+pub const GPRS_PER_BLOCK: u32 = 65536;
+pub const GPR_ALLOCATION_GRANULARITY: u32 = 8;
+pub const WARP_ALLOCATION_GRANULARITY: u32 = 4;
+pub const SHARED_MEM_ALLOCATION_GRANULARITY: u32 = 256;
+
 pub struct ShaderModelInfo {
     sm: u8,
     warps_per_sm: u8,
+    blocks_per_sm: u8,
+    shared_mem_per_sm: u32,
 }
 
 impl ShaderModelInfo {
-    pub fn new(sm: u8, warps_per_sm: u8) -> Self {
-        ShaderModelInfo { sm, warps_per_sm }
+    pub fn new(
+        sm: u8,
+        warps_per_sm: u8,
+        blocks_per_sm: u8,
+        shared_mem_per_sm: u32,
+    ) -> Self {
+        ShaderModelInfo {
+            sm,
+            warps_per_sm,
+            blocks_per_sm,
+            shared_mem_per_sm,
+        }
     }
 }
 
@@ -10079,23 +10103,63 @@ pub fn gpr_limit_from_local_size(local_size: &[u16; 3]) -> u32 {
     let local_size = local_size[0] * local_size[1] * local_size[2];
     // Warps are allocated in multiples of 4
     // Multiply that by 32 threads/warp
-    let local_size = local_size.next_multiple_of(4 * 32) as u32;
-    let total_regs: u32 = 65536;
+    let local_size = local_size.next_multiple_of(WARP_ALLOCATION_GRANULARITY as u16 * 32) as u32;
 
-    let out = total_regs / local_size;
+    let out = GPRS_PER_BLOCK / local_size;
     // GPRs are allocated in multiples of 8
-    let out = prev_multiple_of(out, 8);
+    let out = prev_multiple_of(out, GPR_ALLOCATION_GRANULARITY);
     min(out, 255)
 }
 
-pub fn max_warps_per_sm(sm: &ShaderModelInfo, gprs: u32) -> u32 {
-    // TODO: Take local_size and shared mem limit into account for compute
-    let total_regs: u32 = 65536;
+pub fn max_warps_per_sm(
+    sm: &ShaderModelInfo,
+    gprs: u32,
+    shared_mem: u32,
+    block_size: u32,
+) -> u32 {
     // GPRs are allocated in multiples of 8
     let gprs = max(gprs, 1);
-    let gprs = gprs.next_multiple_of(8);
-    let max_warps = prev_multiple_of((total_regs / 32) / gprs, 4);
-    min(max_warps, sm.warps_per_sm.into())
+    let gprs = gprs.next_multiple_of(GPR_ALLOCATION_GRANULARITY);
+    let max_warps = min(
+        prev_multiple_of((GPRS_PER_SM / 32) / gprs, WARP_ALLOCATION_GRANULARITY),
+        sm.warps_per_sm.into(),
+    );
+    if block_size == 0 {
+        return max_warps;
+    }
+
+    let warps_per_block = block_size.div_ceil(32);
+    let mut blocks_per_sm = max_warps / warps_per_block;
+    if sm.blocks_per_sm > 0 {
+        blocks_per_sm = min(blocks_per_sm, sm.blocks_per_sm.into());
+    }
+    if shared_mem > 0 && sm.shared_mem_per_sm > 0 {
+        let smem_per_block =
+            shared_mem.next_multiple_of(SHARED_MEM_ALLOCATION_GRANULARITY);
+        blocks_per_sm = min(blocks_per_sm, sm.shared_mem_per_sm / smem_per_block);
+    }
+    blocks_per_sm * warps_per_block
+}
+
+impl ShaderStageInfo {
+    /// Returns `(shared_mem_bytes, workgroup_thread_count)` for occupancy calculations.
+    pub fn occupancy_params(&self) -> (u32, u32) {
+        match self {
+            ShaderStageInfo::Compute(cs) => (
+                cs.smem_size.into(),
+                u32::from(cs.local_size[0])
+                    * u32::from(cs.local_size[1])
+                    * u32::from(cs.local_size[2]),
+            ),
+            ShaderStageInfo::Task(task) => {
+                (task.smem_size.into(), task.local_size.into())
+            }
+            ShaderStageInfo::Mesh(mesh) => {
+                (mesh.smem_size.into(), mesh.local_size.into())
+            }
+            _ => (0, 0),
+        }
+    }
 }
 
 pub struct Shader<'a> {
@@ -10260,9 +10324,12 @@ impl Shader<'_> {
         self.info.writes_global_mem = writes_global_mem;
         self.info.uses_fp64 = uses_fp64;
 
+        let (shared_mem, block_size) = self.info.stage.occupancy_params();
         self.info.max_warps_per_sm = max_warps_per_sm(
             self.sm,
             self.info.num_gprs as u32 + self.sm.hw_reserved_gprs(),
+            shared_mem,
+            block_size,
         );
 
         if self.sm.sm() >= 50 {

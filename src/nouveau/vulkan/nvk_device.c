@@ -269,6 +269,19 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (result != VK_SUCCESS)
          goto fail_nvkmd;
 
+#ifdef __APPLE__
+      /* Keep zero_page in pure VRAM so device init never creates a cached-GART binding. */
+      result = nvkmd_dev_alloc_mem(dev->nvkmd, &pdev->vk.base,
+                                   0x1000, 0, NVKMD_MEM_LOCAL,
+                                   &dev->zero_page);
+      if (result != VK_SUCCESS)
+         goto fail_upload;
+
+      result = nvk_upload_queue_fill(dev, &dev->upload,
+                                     dev->zero_page->va->addr, 0, 0x1000);
+      if (result != VK_SUCCESS)
+         goto fail_zero_page;
+#else
       result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pdev->vk.base,
                                           0x1000, 0, NVKMD_MEM_LOCAL,
                                           NVKMD_MEM_MAP_WR, &dev->zero_page);
@@ -278,6 +291,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       memset(dev->zero_page->map, 0, 0x1000);
       nvkmd_mem_sync_map_to_gpu(dev->zero_page, 0, 0x1000);
       nvkmd_mem_unmap(dev->zero_page, 0);
+#endif
 
       result = nvk_descriptor_table_init(dev, &dev->images,
                                          sizeof(struct nil_descriptor),
@@ -476,6 +490,9 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (!dev)
       return;
+
+   vk_foreach_queue(iter, &dev->vk)
+      vk_queue_stop_submit_thread(iter);
 
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 

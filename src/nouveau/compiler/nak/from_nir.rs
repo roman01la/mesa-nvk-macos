@@ -887,6 +887,19 @@ impl<'a> ShaderFromNir<'a> {
                 });
                 dst.into()
             }
+            nir_op_f2f32
+                if alu.get_src(0).src.bit_size() == 16 && b.sm() >= 80 =>
+            {
+                let dst = b.alloc_ssa(RegFile::GPR);
+                b.push_op(OpHAdd2 {
+                    dst: dst.into(),
+                    srcs: [Src::ZERO.fneg(), restrict_f16v2_src(srcs(0))],
+                    saturate: false,
+                    ftz: self.float_ctl[FloatType::F16].ftz,
+                    f32: true,
+                });
+                dst.into()
+            }
             nir_op_f2f16 | nir_op_f2f16_rtne | nir_op_f2f16_rtz
             | nir_op_f2f32 | nir_op_f2f64 => {
                 let src_bits = alu.get_src(0).src.bit_size();
@@ -3450,7 +3463,8 @@ impl<'a> ShaderFromNir<'a> {
                 let vtx = b.alloc_ssa(RegFile::GPR);
                 b.push_op(OpS2R {
                     dst: vtx.into(),
-                    idx: 0,
+                    idx: NAK_SV_LANE_ID,
+                    can_reorder: true,
                 });
 
                 // This is recorded as a patch output in parse_shader() because
@@ -3568,6 +3582,7 @@ impl<'a> ShaderFromNir<'a> {
                 );
                 let comps = intrin.def.bit_size / 32;
                 let dst = b.alloc_ssa_vec(RegFile::GPR, comps);
+                let can_reorder = (intrin.access() & ACCESS_CAN_REORDER) != 0;
                 if self.sm.sm() >= 50
                     && (idx == NAK_SV_CLOCK || idx == NAK_SV_CLOCK + 1)
                 {
@@ -3575,12 +3590,14 @@ impl<'a> ShaderFromNir<'a> {
                     b.push_op(OpCS2R {
                         dst: dst.clone().into(),
                         idx: idx,
+                        can_reorder,
                     });
                 } else {
                     debug_assert!(intrin.def.bit_size == 32);
                     b.push_op(OpS2R {
                         dst: dst.clone().into(),
                         idx: idx,
+                        can_reorder,
                     });
                 }
                 self.set_dst(&intrin.def, dst);
@@ -3673,6 +3690,31 @@ impl<'a> ShaderFromNir<'a> {
                         mem_type: MemType::from_size(size_B, false),
                     });
                 }
+                self.set_dst(&intrin.def, dst);
+            }
+            nir_intrinsic_ldc_global_nv => {
+                let size_B =
+                    (intrin.def.bit_size() / 8) * intrin.def.num_components();
+                assert!(size_B <= 16);
+
+                let addr = self.get_src(&srcs[0]);
+                let pred = self.get_src(&srcs[1]);
+
+                let offset = if srcs[0].is_zero() {
+                    (intrin.base() as u32).into()
+                } else {
+                    (intrin.base() as i32).into()
+                };
+
+                let dst = b.alloc_ssa_vec(RegFile::UGPR, size_B.div_ceil(4));
+
+                b.push_op(OpLdcg {
+                    dst: dst.clone().into(),
+                    addr,
+                    pred,
+                    offset,
+                    mem_type: MemType::from_size(size_B, false),
+                });
                 self.set_dst(&intrin.def, dst);
             }
             nir_intrinsic_pin_cx_handle_nv => {

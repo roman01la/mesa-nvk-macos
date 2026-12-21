@@ -574,7 +574,7 @@ impl<'a> CopyPropPass<'a> {
                 assert!(dst.comps() == 1);
                 let dst = dst[0];
 
-                if !add.saturate {
+                if !add.saturate && !add.f32 {
                     if add.srcs[0].is_fneg_zero(SrcType::F16v2) {
                         self.add_copy_float(
                             bi,

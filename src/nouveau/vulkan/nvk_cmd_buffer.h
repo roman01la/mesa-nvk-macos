@@ -556,7 +556,8 @@ void nvk_cmd_dispatch_rt(struct nvk_cmd_buffer *cmd,
 
 void nvk_cmd_dispatch_rt_indirect(struct nvk_cmd_buffer *cmd,
                                   struct nvk_shader *shader,
-                                  uint64_t indirect_addr);
+                                  uint64_t indirect_addr,
+                                  bool is_indirect2);
 
 void nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
                             uint64_t dst_addr, uint64_t size,

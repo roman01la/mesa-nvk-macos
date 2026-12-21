@@ -10,6 +10,10 @@ fn should_lower_to_warp(
     instr: &Instr,
     r2ur: &FxHashMap<SSAValue, SSAValue>,
 ) -> bool {
+    if matches!(instr.op, Op::Ldcg(_)) {
+        return false;
+    }
+
     if !sm.op_can_be_uniform(&instr.op) {
         return true;
     }
@@ -91,10 +95,25 @@ impl Shader<'_> {
                             let file = ssa.file();
                             if !file.is_uniform() {
                                 let u = alloc.alloc(file.to_uniform().unwrap());
-                                b.push_op(OpR2UR {
-                                    dst: u.into(),
-                                    src: (*ssa).into(),
-                                });
+                                match file {
+                                    RegFile::GPR => {
+                                        b.push_op(OpR2UR {
+                                            dst: u.into(),
+                                            src: (*ssa).into(),
+                                        });
+                                    }
+                                    RegFile::Pred => {
+                                        b.push_op(OpVote {
+                                            op: VoteOp::Any,
+                                            ballot: Dst::None,
+                                            vote: u.into(),
+                                            pred: (*ssa).into(),
+                                        });
+                                    }
+                                    _ => panic!(
+                                        "Unsupported non-uniform source file {file:?}"
+                                    ),
+                                }
                                 *ssa = u;
                             }
                         });

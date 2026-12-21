@@ -1018,6 +1018,7 @@ nir_get_io_offset_src_number(const nir_intrinsic_instr *instr)
    case nir_intrinsic_load_global_2x32:
    case nir_intrinsic_load_global_constant:
    case nir_intrinsic_load_global_nv:
+   case nir_intrinsic_ldc_global_nv:
    case nir_intrinsic_load_global_cvt_pan:
    case nir_intrinsic_load_global_pan:
    case nir_intrinsic_load_global_transpose_amd:

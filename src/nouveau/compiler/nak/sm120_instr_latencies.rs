@@ -321,9 +321,10 @@ fn op_ureg_latency(
             }
         }
         Op::Vote(_) => Voteu,
-        Op::S2R(_) => ToUr,
+        Op::S2R(_) | Op::CS2R(_) => ToUr,
 
-        Op::Tex(_) | Op::Tld(_) | Op::Tld4(_) | Op::Txq(_) => Tex,
+        Op::Tex(_) | Op::Tld(_) | Op::Tld4(_) | Op::Tmml(_) | Op::Txd(_)
+        | Op::Txq(_) => Tex,
         Op::FRnd(_) => decoupled,
         Op::F2FP(_)
         | Op::FAdd(_)
@@ -332,12 +333,15 @@ fn op_ureg_latency(
         | Op::FSet(_)
         | Op::FSetP(_)
         | Op::FMnMx(_)
+        | Op::FSwzAdd(_)
+        | Op::IMul(_)
         | Op::HAdd2(_)
         | Op::HMul2(_)
         | Op::HSet2(_)
         | Op::HFma2(_)
         | Op::HMnMx2(_)
         | Op::HSetP2(_) => coupled,
+        Op::I2I(_) => decoupled,
         Op::DMul(_) | Op::DFma(_) | Op::DAdd(_) | Op::DSetP(_) => decoupled,
         _ => {
             panic!("Illegal instuction in ureg category {}", op);
@@ -354,12 +358,48 @@ fn op_upred_latency(op: &Op) -> UpredLatencySM100 {
         | Op::Flo(_)
         | Op::IAdd3(_)
         | Op::IAdd3X(_)
+        | Op::IAbs(_)
+        | Op::IDp4(_)
         | Op::IMad(_)
+        | Op::IMad64(_)
+        | Op::IMnMx(_)
         | Op::ISetP(_)
         | Op::Lea(_)
         | Op::LeaX(_)
+        | Op::Lop2(_)
         | Op::Lop3(_)
-        | Op::Mov(_) => Udp,
+        | Op::Mov(_)
+        | Op::PopC(_)
+        | Op::Prmt(_)
+        | Op::Sgxt(_)
+        | Op::Shf(_)
+        | Op::FAdd(_)
+        | Op::FFma(_)
+        | Op::FMnMx(_)
+        | Op::FMul(_)
+        | Op::FSet(_)
+        | Op::F2F(_)
+        | Op::F2FP(_)
+        | Op::F2I(_)
+        | Op::I2F(_)
+        | Op::I2I(_)
+        | Op::FRnd(_)
+        | Op::HAdd2(_)
+        | Op::HFma2(_)
+        | Op::HMul2(_)
+        | Op::HMnMx2(_)
+        | Op::HSet2(_)
+        | Op::R2UR(_)
+        | Op::Redux(_)
+        | Op::S2R(_)
+        | Op::CS2R(_) => Udp,
+        Op::HSetP2(_) => {
+            if uniform_op {
+                Udp
+            } else {
+                Coupled
+            }
+        }
         Op::Bra(_) => BraJmp,
         Op::Ldc(_) | Op::Ldcg(_) => UldcMma,
         Op::PLop3(_) => {

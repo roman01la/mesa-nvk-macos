@@ -2728,8 +2728,21 @@ wsi_common_queue_present(const struct wsi_device *wsi,
     * signal the per-image semaphores/fences.  If a swapchain uses a separate
     * blit queue, we just signal the blit semaphores here and wait to signal
     * the per-image semaphores and fences with the blit.
+    *
+    * When a single swapchain uses a separate blit queue and the caller passed
+    * wait semaphores, forward those waits directly to swapchain->blit.queue so
+    * the present queue (GR0) never stalls on a 0-cmdbuf semaphore acquire.
     */
-   {
+   bool direct_separate_blit = false;
+   if (pPresentInfo->waitSemaphoreCount > 0 &&
+       pPresentInfo->swapchainCount == 1 &&
+       results[0] == VK_SUCCESS) {
+      VK_FROM_HANDLE(wsi_swapchain, sc0, pPresentInfo->pSwapchains[0]);
+      direct_separate_blit = sc0->blit.type != WSI_SWAPCHAIN_NO_BLIT &&
+                             sc0->blit.queue != NULL;
+   }
+
+   if (!direct_separate_blit) {
       STACK_ARRAY(VkCommandBufferSubmitInfo, command_buffer_infos,
                   pPresentInfo->swapchainCount * 2);
       STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
@@ -2807,22 +2820,38 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          }
       }
 
-      const VkSubmitInfo2 submit_info = {
-         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-         .waitSemaphoreInfoCount = pPresentInfo->waitSemaphoreCount,
-         .pWaitSemaphoreInfos = semaphore_wait_infos,
-         .commandBufferInfoCount = command_buffer_count,
-         .pCommandBufferInfos = command_buffer_infos,
-         .signalSemaphoreInfoCount = signal_semaphore_count,
-         .pSignalSemaphoreInfos = signal_semaphore_infos,
-      };
-      VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
-                                                    fence_count, fences);
-      if (result != VK_SUCCESS) {
-         /* If this failed, everything failed */
-         for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-            if (results[i] == VK_SUCCESS)
-               results[i] = result;
+      if (command_buffer_count > 0 || signal_semaphore_count > 0 ||
+          fence_count > 0 || pPresentInfo->waitSemaphoreCount > 0) {
+         struct vk_queue *submit_queue = queue;
+         /* Offload 0-cmdbuf explicit-wait presents (e.g. NO_BLIT / direct
+          * display scanout) onto the driver's async blit/sync queue so GR0
+          * never stalls behind another queue's wait semaphore. */
+         if (command_buffer_count == 0 && pPresentInfo->waitSemaphoreCount > 0 &&
+             wsi->get_blit_queue != NULL) {
+            struct vk_queue *sync_queue =
+               wsi->get_blit_queue(vk_device_to_handle(dev));
+            if (sync_queue != NULL)
+               submit_queue = sync_queue;
+         }
+
+         const VkSubmitInfo2 submit_info = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .waitSemaphoreInfoCount = pPresentInfo->waitSemaphoreCount,
+            .pWaitSemaphoreInfos = semaphore_wait_infos,
+            .commandBufferInfoCount = command_buffer_count,
+            .pCommandBufferInfos = command_buffer_infos,
+            .signalSemaphoreInfoCount = signal_semaphore_count,
+            .pSignalSemaphoreInfos = signal_semaphore_infos,
+         };
+         VkResult result = wsi_queue_submit2_unordered(wsi, submit_queue,
+                                                       &submit_info,
+                                                       fence_count, fences);
+         if (result != VK_SUCCESS) {
+            /* If this failed, everything failed */
+            for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+               if (results[i] == VK_SUCCESS)
+                  results[i] = result;
+            }
          }
       }
 
@@ -2870,8 +2899,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 
       const VkSubmitInfo2 submit_info = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-         .waitSemaphoreInfoCount = 1,
-         .pWaitSemaphoreInfos = &blit_semaphore_info,
+         .waitSemaphoreInfoCount = direct_separate_blit ?
+            pPresentInfo->waitSemaphoreCount : 1,
+         .pWaitSemaphoreInfos = direct_separate_blit ?
+            semaphore_wait_infos : &blit_semaphore_info,
          .commandBufferInfoCount = command_buffer_count,
          .pCommandBufferInfos = command_buffer_infos,
          .signalSemaphoreInfoCount = image_signal_infos[i].semaphore_count,

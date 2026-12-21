@@ -241,6 +241,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
 #endif
       .KHR_push_descriptor = true,
       .KHR_ray_query = info->cls_eng3d >= TURING_A,
+      .KHR_ray_tracing_maintenance1 = info->cls_eng3d >= TURING_A,
       .KHR_ray_tracing_pipeline = info->cls_eng3d >= TURING_A,
       .KHR_relaxed_block_layout = true,
       .KHR_robustness2 = true,
@@ -620,13 +621,13 @@ nvk_get_device_features(const struct nv_device_info *info,
       .shaderFloat8CooperativeMatrix = false,
 
       /* VK_NV_cooperative_matrix2 */
-      .cooperativeMatrixWorkgroupScope = false,
+      .cooperativeMatrixWorkgroupScope = info->cls_eng3d >= TURING_A && !is_tu11x,
       .cooperativeMatrixFlexibleDimensions = info->cls_eng3d >= TURING_A && !is_tu11x,
-      .cooperativeMatrixReductions = false,
-      .cooperativeMatrixConversions = false,
-      .cooperativeMatrixPerElementOperations = false,
-      .cooperativeMatrixTensorAddressing = false,
-      .cooperativeMatrixBlockLoads = false,
+      .cooperativeMatrixReductionsNV = info->cls_eng3d >= TURING_A && !is_tu11x,
+      .cooperativeMatrixConversionsNV = info->cls_eng3d >= TURING_A && !is_tu11x,
+      .cooperativeMatrixPerElementOperationsNV = info->cls_eng3d >= TURING_A && !is_tu11x,
+      .cooperativeMatrixTensorAddressing = info->cls_eng3d >= TURING_A && !is_tu11x,
+      .cooperativeMatrixBlockLoads = info->cls_eng3d >= TURING_A && !is_tu11x,
 
       /* VK_EXT_opacity_micromap */
       .micromapEXT = supported_extensions->EXT_opacity_micromap,
@@ -868,6 +869,10 @@ nvk_get_device_features(const struct nv_device_info *info,
       .rayTracingPipeline = info->cls_eng3d >= TURING_A,
       .rayTracingPipelineTraceRaysIndirect = info->cls_eng3d >= TURING_A,
       .rayTraversalPrimitiveCulling = info->cls_eng3d >= TURING_A,
+
+      /* VK_KHR_ray_tracing_maintenance1 */
+      .rayTracingMaintenance1 = info->cls_eng3d >= TURING_A,
+      .rayTracingPipelineTraceRaysIndirect2 = info->cls_eng3d >= TURING_A,
 
       /* VK_EXT_mesh_shader */
       .taskShader = info->cls_eng3d >= TURING_A,
@@ -1287,9 +1292,9 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* VK_NV_cooperative_matrix2 */
-      .cooperativeMatrixWorkgroupScopeMaxWorkgroupSize = 0,
-      .cooperativeMatrixFlexibleDimensionsMaxDimension = 256,
-      .cooperativeMatrixWorkgroupScopeReservedSharedMemory = 0,
+      .cooperativeMatrixWorkgroupScopeMaxWorkgroupSize = 256,
+      .cooperativeMatrixFlexibleDimensionsMaxDimension = 1024,
+      .cooperativeMatrixWorkgroupScopeReservedSharedMemory = 16384,
 
       /* VK_EXT_opacity_micromap */
       .maxOpacity2StateSubdivisionLevel = 12,
@@ -1945,9 +1950,10 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
       goto fail_disk_cache;
    }
 
+   uint32_t bar_heap_idx = 0;
    if (pdev->info.vram_size_B > 0) {
       uint32_t vram_heap_idx = pdev->mem_heap_count++;
-      uint32_t bar_heap_idx = vram_heap_idx;
+      bar_heap_idx = vram_heap_idx;
       pdev->mem_heaps[vram_heap_idx] = (struct nvk_memory_heap) {
          .size = pdev->info.vram_size_B,
          .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
@@ -2056,9 +2062,6 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
        * requesting DEVICE_LOCAL|HOST_VISIBLE get direct WC BAR1 VRAM. */
       if (pdev->info.vram_size_B > 0 && pdev->info.bar_size_B > 0 &&
           pdev->info.cls_eng3d >= MAXWELL_A) {
-         uint32_t bar_heap_idx = (pdev->info.bar_size_B > 0 &&
-                                  pdev->info.bar_size_B < pdev->info.vram_size_B)
-                                    ? 1 : 0;
          pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
             .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -2071,6 +2074,17 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
+#ifndef NDEBUG
+   /* Verify Vulkan strict-subset ordering: no later memory type may be a
+    * strict subset of an earlier memory type's propertyFlags. */
+   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
+      for (uint32_t j = i + 1; j < pdev->mem_type_count; j++) {
+         const VkMemoryPropertyFlags f_i = pdev->mem_types[i].propertyFlags;
+         const VkMemoryPropertyFlags f_j = pdev->mem_types[j].propertyFlags;
+         assert((f_j & f_i) != f_j || f_i == f_j);
+      }
+   }
+#endif
 
    pdev->queue_families[pdev->queue_family_count++] = (struct nvk_queue_family) {
       .queue_flags = VK_QUEUE_GRAPHICS_BIT |
@@ -2615,41 +2629,52 @@ nvk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
                           pProperties, pPropertyCount);
 
    if (pdev->info.cls_eng3d >= TURING_A) {
+      static const struct {
+         VkScopeKHR scope;
+         uint32_t workgroup_invocations;
+      } scopes[] = {
+         { VK_SCOPE_SUBGROUP_KHR, 32 },
+         { VK_SCOPE_WORKGROUP_KHR, 64 },
+         { VK_SCOPE_WORKGROUP_KHR, 128 },
+         { VK_SCOPE_WORKGROUP_KHR, 256 },
+      };
       const VkComponentTypeKHR res_types[2] = {
          VK_COMPONENT_TYPE_FLOAT16_KHR,
          VK_COMPONENT_TYPE_FLOAT32_KHR,
       };
-      for (unsigned i = 0; i < 2; i++) {
+      for (unsigned s = 0; s < ARRAY_SIZE(scopes); s++) {
+         for (unsigned i = 0; i < 2; i++) {
+            vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
+               *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
+                  .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
+                  .MGranularity = 16,
+                  .NGranularity = 8,
+                  .KGranularity = 16,
+                  .AType = VK_COMPONENT_TYPE_FLOAT16_KHR,
+                  .BType = VK_COMPONENT_TYPE_FLOAT16_KHR,
+                  .CType = res_types[i],
+                  .ResultType = res_types[i],
+                  .saturatingAccumulation = VK_FALSE,
+                  .scope = scopes[s].scope,
+                  .workgroupInvocations = scopes[s].workgroup_invocations,
+               };
+            }
+         }
          vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
             *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
                .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
                .MGranularity = 16,
                .NGranularity = 8,
-               .KGranularity = 16,
-               .AType = VK_COMPONENT_TYPE_FLOAT16_KHR,
-               .BType = VK_COMPONENT_TYPE_FLOAT16_KHR,
-               .CType = res_types[i],
-               .ResultType = res_types[i],
+               .KGranularity = 32,
+               .AType = VK_COMPONENT_TYPE_SINT8_KHR,
+               .BType = VK_COMPONENT_TYPE_SINT8_KHR,
+               .CType = VK_COMPONENT_TYPE_SINT32_KHR,
+               .ResultType = VK_COMPONENT_TYPE_SINT32_KHR,
                .saturatingAccumulation = VK_FALSE,
-               .scope = VK_SCOPE_SUBGROUP_KHR,
-               .workgroupInvocations = 32,
+               .scope = scopes[s].scope,
+               .workgroupInvocations = scopes[s].workgroup_invocations,
             };
          }
-      }
-      vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
-         *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
-            .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
-            .MGranularity = 16,
-            .NGranularity = 8,
-            .KGranularity = 32,
-            .AType = VK_COMPONENT_TYPE_SINT8_KHR,
-            .BType = VK_COMPONENT_TYPE_SINT8_KHR,
-            .CType = VK_COMPONENT_TYPE_SINT32_KHR,
-            .ResultType = VK_COMPONENT_TYPE_SINT32_KHR,
-            .saturatingAccumulation = VK_FALSE,
-            .scope = VK_SCOPE_SUBGROUP_KHR,
-            .workgroupInvocations = 32,
-         };
       }
       /* FP8 fragments require a different lane layout from FP16 MMA. */
    }

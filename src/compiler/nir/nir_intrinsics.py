@@ -3138,6 +3138,12 @@ intrinsic("unpin_cx_handle_nv", src_comp=[1])
 intrinsic("ldcx_nv", dest_comp=0, src_comp=[1, 1],
           indices=[BASE, ACCESS, ALIGN_MUL, ALIGN_OFFSET],
           flags=[CAN_ELIMINATE, CAN_REORDER])
+# src[] = { global_va, guard_predicate }.
+# base = 32 bit offset.
+# returns 0 when guard_predicate is true.
+intrinsic("ldc_global_nv", dest_comp=0, src_comp=[1, 1],
+          indices=[BASE, ACCESS, ALIGN_MUL, ALIGN_OFFSET],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("load_sysval_nv", dest_comp=1, src_comp=[], bit_sizes=[32, 64],
           indices=[ACCESS, BASE, DIVERGENT], flags=[CAN_ELIMINATE])
 # src[] = { offset }.

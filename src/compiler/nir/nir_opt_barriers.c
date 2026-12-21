@@ -244,6 +244,14 @@ nir_opt_acquire_release_barriers_impl(nir_function_impl *impl,
             }
             break;
 
+         case nir_intrinsic_cmat_load_shared_nv:
+            if (last_atomic) {
+               nir_deref_instr *lastdr = nir_src_as_deref(last_atomic->src[0]);
+               if (nir_deref_mode_may_be(lastdr, nir_var_mem_shared))
+                  last_atomic = NULL;
+            }
+            break;
+
          case nir_intrinsic_load_deref:
          case nir_intrinsic_load_deref_block_intel:
          case nir_intrinsic_load_deref_transpose_amd:

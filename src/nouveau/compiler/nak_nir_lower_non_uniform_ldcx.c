@@ -289,20 +289,30 @@ static int
 cmp_handles(const void *_a, const void *_b)
 {
    const struct handle *a = _a, *b = _b;
+   uint64_t uses_a = a->sort_key >> 32;
+   uint64_t uses_b = b->sort_key >> 32;
 
-   if (a->sort_key < b->sort_key)
+   if (uses_a > uses_b)
       return -1;
-   else if (a->sort_key > b->sort_key)
+   else if (uses_a < uses_b)
+      return 1;
+
+   uint32_t idx_a = (uint32_t)a->sort_key;
+   uint32_t idx_b = (uint32_t)b->sort_key;
+   if (idx_a < idx_b)
+      return -1;
+   else if (idx_a > idx_b)
       return 1;
    else
       return 0;
 }
 
 static bool
-sort_and_mark_live_handles(nir_builder *b, struct non_uniform_section *nus)
+sort_and_mark_live_handles(nir_builder *b, struct non_uniform_section *nus,
+                           const struct nak_compiler *nak)
 {
-   /* There are 63 uniform registers and each handle takes 2 */
-   static const unsigned max_live_handles = 31;
+   /* Pre-Blackwell has 63 UGPRs (31 pairs); Blackwell has 80 UGPRs (39 pairs). */
+   const unsigned max_live_handles = nak->sm >= 100 ? 39 : 31;
 
    const unsigned num_handles = nus->live_handles->entries;
    if (num_handles == 0)
@@ -457,7 +467,7 @@ lower_non_uniform_cf_node(nir_builder *b, nir_cf_node *node,
    nir_foreach_block_in_cf_node(block, node)
       progress |= try_hoist_ldcx_handles_block(block, &nus);
 
-   progress |= sort_and_mark_live_handles(b, &nus);
+   progress |= sort_and_mark_live_handles(b, &nus, nak);
 
    nir_foreach_block_in_cf_node_safe(block, node)
       progress |= lower_ldcx_block(b, block, &nus, nak);

@@ -108,6 +108,12 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
             }
         });
 
+        uses.for_each_instr_pred_mut(instr, |u| {
+            if let Some((w_ip, _)) = u.write {
+                g.add_edge(ip, w_ip, EdgeLabel { latency: 0 });
+            }
+        });
+
         // We're iterating in reverse, so writes are logically first
         uses.for_each_instr_dst_mut(instr, |i, c| {
             c.set_write((ip, i));
@@ -265,6 +271,68 @@ impl Shader<'_> {
         self.info.num_static_cycles = 0;
         for f in &mut self.functions {
             self.info.num_static_cycles += f.opt_instr_sched_postpass(self.sm);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_predicate_reads_precede_overwrites() {
+        let sm = ShaderModelInfo::new(75, 48, 16, 65536);
+        for uniform in [false, true] {
+            let rf = if uniform { RegFile::UGPR } else { RegFile::GPR };
+            let pf = if uniform {
+                RegFile::UPred
+            } else {
+                RegFile::Pred
+            };
+            for inverted in [false, true] {
+                let guard = |idx| Pred {
+                    pred_ref: RegRef::new(pf, idx, 1).into(),
+                    pred_inv: inverted,
+                };
+                let mov = |dst, src| {
+                    let mut instr = Instr::new(OpMov {
+                        dst: RegRef::new(rf, dst, 1).into(),
+                        src: RegRef::new(rf, src, 1).into(),
+                        quad_lanes: 0xf,
+                    });
+                    instr.pred = guard(0);
+                    instr
+                };
+                for writer_guard in [None, Some(0), Some(1)] {
+                    let mut write = Instr::new(OpISetP {
+                        dst: RegRef::new(pf, 0, 1).into(),
+                        set_op: PredSetOp::And,
+                        cmp_op: IntCmpOp::Eq,
+                        cmp_type: IntCmpType::U32,
+                        ex: false,
+                        srcs: [RegRef::new(rf, 2, 1).into(), 0.into()],
+                        accum: true.into(),
+                        low_cmp: false.into(),
+                    });
+                    if let Some(idx) = writer_guard {
+                        write.pred = guard(idx);
+                    }
+                    let instrs = vec![mov(0, 1), write, mov(3, 4)];
+                    let (scheduled, _) = sched_buffer(&sm, instrs);
+                    let order: Vec<_> = scheduled
+                        .map(|instr| match instr.op {
+                            Op::Mov(op) => op.dst.as_reg().unwrap().base_idx(),
+                            Op::ISetP(_) => 2,
+                            _ => panic!("Unexpected instruction"),
+                        })
+                        .collect();
+                    assert_eq!(
+                        order,
+                        [0, 2, 3],
+                        "uniform={uniform}, inverted={inverted}, writer_guard={writer_guard:?}"
+                    );
+                }
+            }
         }
     }
 }

@@ -8,26 +8,50 @@
 #include "nvk_entrypoints.h"
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
+#ifdef __APPLE__
+#include <stdlib.h>
+
+static bool
+nvk_cmd_upload_bar1_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("NVK_CMD_UPLOAD_BAR1");
+      cached = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+   }
+   return cached != 0;
+}
+#endif
 
 static VkResult
 nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_mem **mem_out)
 {
    struct nvk_device *dev = nvk_cmd_pool_device(pool);
    struct nvk_cmd_mem *mem;
-   VkResult result;
+   VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    mem = vk_zalloc(&pool->vk.alloc, sizeof(*mem), 8,
                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (mem == NULL)
       return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   const uint32_t flags = force_gart ? NVKMD_MEM_GART
-                                     : NVKMD_MEM_LOCAL;
+#ifdef __APPLE__
+   if (!force_gart && nvk_cmd_upload_bar1_enabled()) {
+      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
+                                          NVK_CMD_MEM_SIZE, 0,
+                                          NVKMD_MEM_VRAM, NVKMD_MEM_MAP_WR,
+                                          &mem->mem);
+   }
+#endif
+   if (result != VK_SUCCESS) {
+      const uint32_t flags = force_gart ? NVKMD_MEM_GART
+                                        : NVKMD_MEM_LOCAL;
 
-   result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
-                                       NVK_CMD_MEM_SIZE, 0,
-                                       flags, NVKMD_MEM_MAP_WR,
-                                       &mem->mem);
+      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
+                                          NVK_CMD_MEM_SIZE, 0,
+                                          flags, NVKMD_MEM_MAP_WR,
+                                          &mem->mem);
+   }
    if (result != VK_SUCCESS) {
       vk_free(&pool->vk.alloc, mem);
       return result;

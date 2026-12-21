@@ -302,53 +302,6 @@ lower_load_intrinsic(nir_builder *b, nir_intrinsic_instr *load,
       return true;
    }
 
-   case nir_intrinsic_load_global_constant_bounded:
-      /* Handled inside nak_nir_lower_load_store */
-      if (pdev->info.sm >= 73)
-         return false;
-      FALLTHROUGH;
-   case nir_intrinsic_load_global_constant_offset: {
-      b->cursor = nir_before_instr(&load->instr);
-
-      nir_def *base_addr = load->src[0].ssa;
-      nir_def *offset = load->src[1].ssa;
-
-      nir_def *zero = NULL;
-      if (load->intrinsic == nir_intrinsic_load_global_constant_bounded) {
-         nir_def *bound = load->src[2].ssa;
-
-         unsigned bit_size = load->def.bit_size;
-         assert(bit_size >= 8 && bit_size % 8 == 0);
-         unsigned byte_size = bit_size / 8;
-
-         zero = nir_imm_zero(b, load->num_components, bit_size);
-
-         unsigned load_size = byte_size * load->num_components;
-
-         nir_def *sat_offset =
-            nir_umin(b, offset, nir_imm_int(b, UINT32_MAX - (load_size - 1)));
-         nir_def *in_bounds =
-            nir_ult(b, nir_iadd_imm(b, sat_offset, load_size - 1), bound);
-
-         nir_push_if(b, in_bounds);
-      }
-
-      nir_def *val =
-         nir_load_global_constant(b, load->def.num_components,
-                                        load->def.bit_size,
-                                        nir_iadd(b, base_addr, nir_u2u64(b, offset)),
-                                        .align_mul = nir_intrinsic_align_mul(load),
-                                        .align_offset = nir_intrinsic_align_offset(load));
-
-      if (load->intrinsic == nir_intrinsic_load_global_constant_bounded) {
-         nir_pop_if(b, NULL);
-         val = nir_if_phi(b, val, zero);
-      }
-
-      nir_def_rewrite_uses(&load->def, val);
-      return true;
-   }
-
    default:
       return false;
    }

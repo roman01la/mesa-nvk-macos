@@ -499,7 +499,8 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
-       (stages & VK_PIPELINE_STAGE_2_COPY_BIT))
+       (stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR)))
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
    if (access & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
@@ -531,7 +532,8 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
                   NVK_BARRIER_INVALIDATE_QMD_DATA;
 
    if (access & (VK_ACCESS_2_UNIFORM_READ_BIT |
-                 VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT))
+                 VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+                 VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR))
       barriers |= NVK_BARRIER_INVALIDATE_SHADER_DATA |
                   NVK_BARRIER_INVALIDATE_CONSTANT;
 
@@ -551,7 +553,8 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
       barriers |= NVK_BARRIER_INVALIDATE_TEX_DATA;
 
    if ((access & VK_ACCESS_2_TRANSFER_READ_BIT) &&
-       (stages & VK_PIPELINE_STAGE_2_COPY_BIT))
+       (stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR)))
       barriers |= NVK_BARRIER_INVALIDATE_TEX_DATA |
                   NVK_BARRIER_INVALIDATE_SHADER_DATA;
 

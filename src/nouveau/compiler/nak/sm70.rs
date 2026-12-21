@@ -146,7 +146,19 @@ impl ShaderModel for ShaderModel70 {
             | Op::Unpin(_)
             | Op::Ldcg(_) => true,
             Op::F2FP(_) => self.sm() >= 86,
-            Op::Ldc(op) => op.offset.is_zero(),
+            Op::Ldc(op) => {
+                op.mode == LdcMode::Indexed
+                    && (op.offset.is_zero()
+                        || self.sm >= 120
+                        || (self.sm >= 100
+                            && matches!(
+                                op.cb.src_ref,
+                                SrcRef::CBuf(CBufRef {
+                                    buf: CBuf::Binding(_),
+                                    ..
+                                })
+                            )))
+            }
             Op::FAdd(_)
             | Op::FFma(_)
             | Op::FMnMx(_)

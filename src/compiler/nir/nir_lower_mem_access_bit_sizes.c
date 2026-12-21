@@ -529,6 +529,7 @@ intrin_to_variable_mode(nir_intrinsic_op intrin)
 
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_ldc_nv:
+   case nir_intrinsic_ldc_global_nv:
    case nir_intrinsic_ldcx_nv:
       return nir_var_mem_ubo;
 
@@ -596,6 +597,7 @@ lower_mem_access_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
    case nir_intrinsic_load_scratch:
    case nir_intrinsic_load_task_payload:
    case nir_intrinsic_ldc_nv:
+   case nir_intrinsic_ldc_global_nv:
    case nir_intrinsic_ldcx_nv:
    case nir_intrinsic_load_kernel_input:
       return lower_mem_load(b, intrin, state->callback, state->cb_data);

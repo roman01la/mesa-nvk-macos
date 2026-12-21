@@ -38,17 +38,61 @@ typedef struct {
    unsigned array_length;
 } rq_variable;
 
-struct nvk_ray_flags {
-   nir_def *force_opaque;
-   nir_def *force_not_opaque;
-   nir_def *terminate_on_first_hit;
-   nir_def *no_cull_front;
-   nir_def *no_cull_back;
-   nir_def *no_cull_opaque;
-   nir_def *no_cull_no_opaque;
-   nir_def *no_skip_triangles;
-   nir_def *no_skip_aabbs;
-};
+static inline nir_def *
+nvk_ray_flag_force_opaque(nir_builder *b, nir_def *flags)
+{
+   return nir_test_mask(b, flags, SpvRayFlagsOpaqueKHRMask);
+}
+
+static inline nir_def *
+nvk_ray_flag_force_not_opaque(nir_builder *b, nir_def *flags)
+{
+   return nir_test_mask(b, flags, SpvRayFlagsNoOpaqueKHRMask);
+}
+
+static inline nir_def *
+nvk_ray_flag_terminate_on_first_hit(nir_builder *b, nir_def *flags)
+{
+   return nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
+}
+
+static inline nir_def *
+nvk_ray_flag_no_cull_front(nir_builder *b, nir_def *flags)
+{
+   return nir_ieq_imm(
+      b, nir_iand_imm(b, flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask), 0);
+}
+
+static inline nir_def *
+nvk_ray_flag_no_cull_back(nir_builder *b, nir_def *flags)
+{
+   return nir_ieq_imm(
+      b, nir_iand_imm(b, flags, SpvRayFlagsCullBackFacingTrianglesKHRMask), 0);
+}
+
+static inline nir_def *
+nvk_ray_flag_no_cull_opaque(nir_builder *b, nir_def *flags)
+{
+   return nir_ieq_imm(b, nir_iand_imm(b, flags, SpvRayFlagsCullOpaqueKHRMask), 0);
+}
+
+static inline nir_def *
+nvk_ray_flag_no_cull_no_opaque(nir_builder *b, nir_def *flags)
+{
+   return nir_ieq_imm(b, nir_iand_imm(b, flags, SpvRayFlagsCullNoOpaqueKHRMask), 0);
+}
+
+static inline nir_def *
+nvk_ray_flag_no_skip_triangles(nir_builder *b, nir_def *flags)
+{
+   return nir_ieq_imm(b, nir_iand_imm(b, flags, SpvRayFlagsSkipTrianglesKHRMask), 0);
+}
+
+static inline nir_def *
+nvk_ray_flag_no_skip_aabbs(nir_builder *b, nir_def *flags)
+{
+   return nir_ieq_imm(b, nir_iand_imm(b, flags, SpvRayFlagsSkipAABBsKHRMask), 0);
+}
 
 struct nvk_leaf_intersection {
    nir_def *node_addr;
@@ -82,13 +126,11 @@ struct nvk_ray_traversal_args;
 
 typedef void (*nvk_aabb_intersection_cb)(nir_builder *b,
                                          struct nvk_leaf_intersection *intersection,
-                                         const struct nvk_ray_traversal_args *args,
-                                         const struct nvk_ray_flags *ray_flags);
+                                         const struct nvk_ray_traversal_args *args);
 
 typedef void (*nvk_triangle_intersection_cb)(nir_builder *b,
                                              struct nvk_triangle_intersection *intersection,
-                                             const struct nvk_ray_traversal_args *args,
-                                             const struct nvk_ray_flags *ray_flags);
+                                             const struct nvk_ray_traversal_args *args);
 
 struct nvk_ray_traversal_args {
    nir_def *root_bvh_base;
@@ -163,11 +205,11 @@ nvk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tm
    const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
 
    nir_variable *distances =
-      nir_variable_create(b->shader, nir_var_shader_temp, vec2_type, "rq_box_dist");
+      nir_local_variable_create(b->impl, vec2_type, "rq_box_dist");
    nir_store_var(b, distances, nir_imm_vec2(b, INFINITY, INFINITY), 0x3);
 
    nir_variable *child_indices =
-      nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "rq_box_child");
+      nir_local_variable_create(b->impl, uvec2_type, "rq_box_child");
    nir_store_var(b, child_indices, nir_imm_ivec2(b, NVK_BVH_INVALID_NODE, NVK_BVH_INVALID_NODE), 0x3);
 
    inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0.0f), nir_imm_float(b, FLT_MAX), inv_dir);
@@ -286,7 +328,7 @@ nvk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
       ),
    };
 
-   nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "rq_tri_res");
+   nir_variable *result = nir_local_variable_create(b->impl, vec4_type, "rq_tri_res");
    nir_store_var(b, result, nir_imm_vec4(b, INFINITY, 1.0f, 0.0f, 0.0f), 0xf);
 
    /* Watertight Ray/Triangle intersection (Woop, Benthin, Wald 2013) */
@@ -395,19 +437,18 @@ nvk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data,
 
 static nir_def *
 nvk_build_hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags,
-                        const struct nvk_ray_flags *ray_flags, nir_def *geometry_id_and_flags)
+                        nir_def *flags, nir_def *geometry_id_and_flags)
 {
    nir_def *opaque = nir_uge_imm(b, nir_ior(b, geometry_id_and_flags, sbt_offset_and_flags),
                                  NVK_INSTANCE_FORCE_OPAQUE | NVK_INSTANCE_NO_FORCE_NOT_OPAQUE);
-   opaque = nir_bcsel(b, ray_flags->force_opaque, nir_imm_true(b), opaque);
-   opaque = nir_bcsel(b, ray_flags->force_not_opaque, nir_imm_false(b), opaque);
+   opaque = nir_bcsel(b, nvk_ray_flag_force_opaque(b, flags), nir_imm_true(b), opaque);
+   opaque = nir_bcsel(b, nvk_ray_flag_force_not_opaque(b, flags), nir_imm_false(b), opaque);
    return opaque;
 }
 
 static void
 nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *args,
-                        const struct nvk_ray_flags *ray_flags, nir_def *result,
-                        nir_def *node_addr, nir_def **node_data)
+                        nir_def *result, nir_def *node_addr, nir_def **node_data)
 {
    if (!args->triangle_cb)
       return;
@@ -423,9 +464,11 @@ nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *arg
                                           NVK_INSTANCE_TRIANGLE_FLIP_FACING);
       intersection.frontface = nir_ixor(b, intersection.frontface, switch_ccw);
 
-      nir_def *not_cull = ray_flags->no_skip_triangles;
+      nir_def *not_cull = nvk_ray_flag_no_skip_triangles(b, args->flags);
       nir_def *not_facing_cull =
-         nir_bcsel(b, intersection.frontface, ray_flags->no_cull_front, ray_flags->no_cull_back);
+         nir_bcsel(b, intersection.frontface,
+                   nvk_ray_flag_no_cull_front(b, args->flags),
+                   nvk_ray_flag_no_cull_back(b, args->flags));
 
       not_cull =
          nir_iand(b, not_cull,
@@ -441,7 +484,7 @@ nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *arg
          intersection.base.geometry_id_and_flags =
             nvk_load_node_data(b, node_addr, node_data, offsetof(struct nvk_bvh_triangle_node, geometry_id_and_flags));
          intersection.base.opaque =
-            nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
+            nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), args->flags,
                                     intersection.base.geometry_id_and_flags);
 
          /* Skip triangles marked fully transparent by VK_EXT_opacity_micromap
@@ -449,14 +492,16 @@ nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *arg
          nir_def *omm_transparent =
             nir_test_mask(b, intersection.base.geometry_id_and_flags,
                           NVK_GEOMETRY_OMM_TRANSPARENT);
-         nir_def *omm_skip = nir_iand(b, omm_transparent, nir_inot(b, ray_flags->force_opaque));
+         nir_def *omm_skip =
+            nir_iand(b, omm_transparent, nir_inot(b, nvk_ray_flag_force_opaque(b, args->flags)));
 
-         not_cull = nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque,
-                              ray_flags->no_cull_no_opaque);
+         not_cull = nir_bcsel(b, intersection.base.opaque,
+                              nvk_ray_flag_no_cull_opaque(b, args->flags),
+                              nvk_ray_flag_no_cull_no_opaque(b, args->flags));
          not_cull = nir_iand(b, not_cull, nir_inot(b, omm_skip));
          nir_push_if(b, not_cull);
          {
-            args->triangle_cb(b, &intersection, args, ray_flags);
+            args->triangle_cb(b, &intersection, args);
          }
          nir_pop_if(b, NULL);
       }
@@ -467,8 +512,7 @@ nvk_build_triangle_case(nir_builder *b, const struct nvk_ray_traversal_args *arg
 
 static void
 nvk_build_aabb_case(nir_builder *b, const struct nvk_ray_traversal_args *args,
-                    const struct nvk_ray_flags *ray_flags, nir_def *node_addr,
-                    nir_def **node_data)
+                    nir_def *node_addr, nir_def **node_data)
 {
    if (!args->aabb_cb)
       return;
@@ -480,14 +524,16 @@ nvk_build_aabb_case(nir_builder *b, const struct nvk_ray_traversal_args *args,
    intersection.geometry_id_and_flags =
       nvk_load_node_data(b, node_addr, node_data, offsetof(struct nvk_bvh_aabb_node, geometry_id_and_flags));
    intersection.opaque = nvk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
-                                                 ray_flags, intersection.geometry_id_and_flags);
+                                                 args->flags, intersection.geometry_id_and_flags);
 
    nir_def *not_cull =
-      nir_bcsel(b, intersection.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque);
-   not_cull = nir_iand(b, not_cull, ray_flags->no_skip_aabbs);
+      nir_bcsel(b, intersection.opaque,
+                nvk_ray_flag_no_cull_opaque(b, args->flags),
+                nvk_ray_flag_no_cull_no_opaque(b, args->flags));
+   not_cull = nir_iand(b, not_cull, nvk_ray_flag_no_skip_aabbs(b, args->flags));
    nir_push_if(b, not_cull);
    {
-      args->aabb_cb(b, &intersection, args, ray_flags);
+      args->aabb_cb(b, &intersection, args);
    }
    nir_pop_if(b, NULL);
 }
@@ -515,7 +561,7 @@ nvk_build_pop_stack(nir_builder *b, const struct nvk_ray_traversal_args *args)
  */
 static void
 nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
-            const struct nvk_ray_flags *flags, nir_def *base, nir_def *node)
+            nir_def *base, nir_def *node)
 {
    const uint32_t allowed = SpvRayFlagsOpaqueKHRMask |
       SpvRayFlagsTerminateOnFirstHitKHRMask | SpvRayFlagsSkipClosestHitShaderKHRMask |
@@ -530,7 +576,7 @@ nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
       nir_def *top = nir_ieq(b, base, args->root_bvh_base);
       nir_def *inst_flags = nir_load_deref(b, args->vars.sbt_offset_and_flags);
       nir_def *opaque = nir_bcsel(b, top, nir_imm_true(b),
-         nir_ior(b, flags->force_opaque,
+         nir_ior(b, nvk_ray_flag_force_opaque(b, args->flags),
                  nir_test_mask(b, inst_flags, NVK_INSTANCE_NO_FORCE_NOT_OPAQUE)));
       nir_def *root = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, ttu_root));
       nir_def *size = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, compacted_size));
@@ -540,7 +586,7 @@ nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
       nir_def *inv_err = nir_iand_imm(b, inv, ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY);
       nir_def *needs_fo = nir_test_mask(b, inv, NVK_TTU_FLAG_FORCE_OPAQUE_ONLY);
       valid = nir_iand(b, valid, nir_ieq_imm(b, inv_err, 0));
-      valid = nir_iand(b, valid, nir_ior(b, nir_inot(b, needs_fo), flags->force_opaque));
+      valid = nir_iand(b, valid, nir_ior(b, nir_inot(b, needs_fo), nvk_ray_flag_force_opaque(b, args->flags)));
 
       nir_push_if(b, nir_iand(b, valid, opaque));
       {
@@ -550,10 +596,9 @@ nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
          nir_def *origin = nir_load_deref(b, args->vars.origin);
          nir_def *dir = nir_load_deref(b, args->vars.dir);
          nir_def *tmax = nir_load_deref(b, args->vars.tmax);
-         nir_def *use_term = nir_iand(b, flags->terminate_on_first_hit,
-                                      nir_iand(b, flags->no_cull_back, flags->no_cull_front));
-         nir_def *count = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, instance_count));
-         nir_def *start = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, leaf_nodes_offset));
+         nir_def *use_term = nir_iand(b, nvk_ray_flag_terminate_on_first_hit(b, args->flags),
+                                      nir_iand(b, nvk_ray_flag_no_cull_back(b, args->flags),
+                                               nvk_ray_flag_no_cull_front(b, args->flags)));
 
          nir_variable *ttu_tmin = nir_local_variable_create(b->impl, glsl_uint_type(), "ttu_tmin");
          nir_variable *ttu_skips = nir_local_variable_create(b->impl, glsl_uint_type(), "ttu_skips");
@@ -577,6 +622,7 @@ nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
             /* Bounds-check hardware IDs before deriving any global addresses.
              * If the record or interval cannot be interpreted, replay this
              * subtree using its original software root. */
+            nir_def *count = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, instance_count));
             nir_def *ok = nir_ult(b, hit.instance, nir_bcsel(b, top, count, nir_imm_int(b, 1)));
             ok = nir_iand(b, ok, hit.direct);
             ok = nir_iand(b, ok, nir_fge(b, hit.t, cur_tmin));
@@ -585,6 +631,7 @@ nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
             nir_jump(b, nir_jump_break);
             nir_pop_if(b, NULL);
 
+            nir_def *start = nvk_load_node_data(b, base, NULL, offsetof(struct nvk_bvh_header, leaf_nodes_offset));
             nir_def *rel = nir_iadd(b, start, nir_imul_imm(b, hit.instance, sizeof(struct nvk_bvh_instance_node)));
             nir_def *inst = nir_bcsel(b, top, nir_iadd(b, base, nir_u2u64(b, rel)),
                                       nir_load_deref(b, args->vars.instance_addr));
@@ -592,7 +639,9 @@ nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
             nir_def *frontface = nir_ixor(b, hit.frontface, nir_test_mask(b, sbt, NVK_INSTANCE_TRIANGLE_FLIP_FACING));
             nir_def *cull_disabled = nir_test_mask(b, sbt, NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE);
             nir_def *keep_face = nir_ior(b, cull_disabled,
-               nir_bcsel(b, frontface, flags->no_cull_front, flags->no_cull_back));
+               nir_bcsel(b, frontface,
+                         nvk_ray_flag_no_cull_front(b, args->flags),
+                         nvk_ray_flag_no_cull_back(b, args->flags)));
             keep_face = nir_iand(b, keep_face, nir_flt(b, args->tmin, hit.t));
 
             nir_push_if(b, keep_face);
@@ -621,7 +670,7 @@ nvk_try_ttu(nir_builder *b, const struct nvk_ray_traversal_args *args,
                   .frontface = frontface,
                };
                nir_store_var(b, ttu_done, nir_imm_true(b), 0x1);
-               args->triangle_cb(b, &result, args, flags);
+               args->triangle_cb(b, &result, args);
                nir_jump(b, nir_jump_break);
             }
             nir_pop_if(b, NULL);
@@ -664,24 +713,6 @@ nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *arg
 
    nir_def *vec3ones = nir_imm_vec3(b, 1.0f, 1.0f, 1.0f);
 
-   struct nvk_ray_flags ray_flags = {
-      .force_opaque = nir_test_mask(b, args->flags, SpvRayFlagsOpaqueKHRMask),
-      .force_not_opaque = nir_test_mask(b, args->flags, SpvRayFlagsNoOpaqueKHRMask),
-      .terminate_on_first_hit =
-         nir_test_mask(b, args->flags, SpvRayFlagsTerminateOnFirstHitKHRMask),
-      .no_cull_front = nir_ieq_imm(
-         b, nir_iand_imm(b, args->flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask), 0),
-      .no_cull_back =
-         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullBackFacingTrianglesKHRMask), 0),
-      .no_cull_opaque =
-         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullOpaqueKHRMask), 0),
-      .no_cull_no_opaque =
-         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsCullNoOpaqueKHRMask), 0),
-      .no_skip_triangles =
-         nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipTrianglesKHRMask), 0),
-      .no_skip_aabbs = nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
-   };
-
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
@@ -716,7 +747,7 @@ nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *arg
 
       nir_def *base = nir_load_deref(b, args->vars.bvh_base);
       if (gb205_ttu)
-         nvk_try_ttu(b, args, &ray_flags, base, bvh_node);
+         nvk_try_ttu(b, args, base, bvh_node);
 
       nir_def *node_addr = nir_iadd(b, base,
                                     nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
@@ -744,7 +775,7 @@ nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *arg
          {
             nir_push_if(b, nir_ieq_imm(b, node_type, nvk_bvh_node_aabb));
             {
-               nvk_build_aabb_case(b, args, &ray_flags, node_addr, node_data);
+               nvk_build_aabb_case(b, args, node_addr, node_data);
             }
             nir_push_else(b, NULL);
             {
@@ -809,7 +840,7 @@ nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *arg
             nir_load_deref(b, args->vars.origin),
             nir_load_deref(b, args->vars.dir));
 
-         nvk_build_triangle_case(b, args, &ray_flags, result, node_addr, node_data);
+         nvk_build_triangle_case(b, args, result, node_addr, node_data);
       }
       nir_pop_if(b, NULL);
    }
@@ -1170,8 +1201,7 @@ struct traversal_data {
 
 static void
 handle_candidate_aabb(nir_builder *b, struct nvk_leaf_intersection *intersection,
-                      const struct nvk_ray_traversal_args *args,
-                      UNUSED const struct nvk_ray_flags *ray_flags)
+                      const struct nvk_ray_traversal_args *args)
 {
    struct traversal_data *data = args->data;
    struct ray_query_vars *vars = data->vars;
@@ -1189,8 +1219,7 @@ handle_candidate_aabb(nir_builder *b, struct nvk_leaf_intersection *intersection
 
 static void
 handle_candidate_triangle(nir_builder *b, struct nvk_triangle_intersection *intersection,
-                          const struct nvk_ray_traversal_args *args,
-                          UNUSED const struct nvk_ray_flags *ray_flags)
+                          const struct nvk_ray_traversal_args *args)
 {
    struct traversal_data *data = args->data;
    struct ray_query_vars *vars = data->vars;

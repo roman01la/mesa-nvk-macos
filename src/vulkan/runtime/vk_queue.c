@@ -846,6 +846,9 @@ vk_queue_start_submit_thread(struct vk_queue *queue)
 void
 vk_queue_stop_submit_thread(struct vk_queue *queue)
 {
+   if (queue->submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED)
+      return;
+
    vk_queue_drain(queue);
 
    /* Kick the thread to disable it */

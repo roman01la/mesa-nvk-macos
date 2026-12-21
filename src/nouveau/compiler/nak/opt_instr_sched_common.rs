@@ -81,6 +81,15 @@ pub enum SideEffect {
     Barrier,
 }
 
+impl From<MemOrder> for SideEffect {
+    fn from(order: MemOrder) -> Self {
+        match order {
+            MemOrder::Constant => SideEffect::None,
+            MemOrder::Weak | MemOrder::Strong(_) => SideEffect::Memory,
+        }
+    }
+}
+
 pub fn side_effect_type(op: &Op) -> SideEffect {
     match op {
         // Float ALU
@@ -160,19 +169,19 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
         | Op::Tld4(_)
         | Op::Tmml(_)
         | Op::Txd(_)
-        | Op::Txq(_) => SideEffect::Memory,
+        | Op::Txq(_) => SideEffect::None,
 
         // Surface ops
-        Op::SuLd(_)
-        | Op::SuSt(_)
+        Op::SuLd(op) => op.mem_order.into(),
+        Op::SuSt(_)
         | Op::SuAtom(_)
         | Op::SuLdGa(_)
         | Op::SuStGa(_) => SideEffect::Memory,
 
         // Memory ops
         Op::Ipa(_) | Op::Ldc(_) | Op::Ldcg(_) => SideEffect::None,
-        Op::Ld(_)
-        | Op::Ldsm(_)
+        Op::Ld(op) => op.access.order.into(),
+        Op::Ldsm(_)
         | Op::LdSharedLock(_)
         | Op::St(_)
         | Op::StSCheckUnlock(_)
@@ -218,13 +227,23 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
         // Miscellaneous ops
         Op::Bar(_)
         | Op::TexDepBar(_)
-        | Op::CS2R(_)
-        | Op::Isberd(_)
-        | Op::Isbewr(_)
-        | Op::ViLd(_)
         | Op::Kill(_)
-        | Op::S2R(_)
         | Op::Nanosleep(_) => SideEffect::Barrier,
+        Op::Isberd(_) | Op::Isbewr(_) | Op::ViLd(_) => SideEffect::Memory,
+        Op::CS2R(op) => {
+            if op.can_reorder {
+                SideEffect::None
+            } else {
+                SideEffect::Barrier
+            }
+        }
+        Op::S2R(op) => {
+            if op.can_reorder {
+                SideEffect::None
+            } else {
+                SideEffect::Barrier
+            }
+        }
         Op::PixLd(_) | Op::Vote(_) | Op::Match(_) => SideEffect::None,
         Op::Nop(OpNop { label, .. }) => {
             if label.is_none() {

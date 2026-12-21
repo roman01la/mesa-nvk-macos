@@ -61,6 +61,10 @@ enum nvkmd_mem_flags {
 
    /** Eligible for VRAM-backed host-shadowed overflow on Apple Silicon DART. */
    NVKMD_MEM_ALLOW_VRAM_SHADOW = 1 << 7,
+
+   /** This GART memory object is GPU-read-only and L2-cached (PCF=0x18;
+    * needs pre-exec L2 sysmem invalidate only, no post-exec WFI+L2 flush). */
+   NVKMD_MEM_GART_CACHED_RO = 1 << 8,
 };
 
 #define NVKMD_MEM_PLACEMENT_FLAGS \

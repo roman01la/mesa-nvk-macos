@@ -423,6 +423,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_multisampled_pan:
    case nir_intrinsic_load_rt_conversion_pan:
    case nir_intrinsic_subgroup_barrier_index_intel:
+   case nir_intrinsic_ldc_global_nv:
    case nir_intrinsic_load_fs_meta_pco:
    case nir_intrinsic_load_sysval_etna:
       is_divergent = false;
@@ -1578,6 +1579,25 @@ visit_if_merge_phi(nir_phi_instr *phi, bool if_cond_divergent, bool ignore_undef
    return false;
 }
 
+static bool
+defs_equal(nir_def *a, nir_def *b)
+{
+   /* Only call this helper if it's plausible they might be the same */
+   assert(a->num_components == b->num_components);
+   assert(a->bit_size == b->bit_size);
+
+   if (a == b)
+      return true;
+
+   /* It's not practical to do a complete CSE here but we can check for
+    * identical load_const.
+    */
+   if (nir_def_is_const(a) && nir_def_is_const(b))
+      return nir_instrs_equal(nir_def_instr(a), nir_def_instr(b));
+
+   return false;
+}
+
 /* There are 3 types of phi instructions:
  * (2) mu: which only exist at loop headers,
  *     merge initial and loop-carried values.
@@ -1607,7 +1627,7 @@ visit_loop_header_phi(nir_phi_instr *phi, nir_block *preheader, bool divergent_c
       /* check if all loop-carried values are from the same ssa-def */
       if (!same)
          same = src->src.ssa;
-      else if (same != src->src.ssa) {
+      else if (!defs_equal(same, src->src.ssa)) {
          phi->def.divergent = true;
          return true;
       }
@@ -1647,7 +1667,7 @@ visit_loop_exit_phi(nir_phi_instr *phi, nir_loop *loop)
       /* check if all loop-exit values are from the same ssa-def */
       if (!same)
          same = src->src.ssa;
-      else if (same != src->src.ssa) {
+      else if (!defs_equal(same, src->src.ssa)) {
          phi->def.divergent = true;
          return true;
       }

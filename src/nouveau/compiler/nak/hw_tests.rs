@@ -40,9 +40,20 @@ impl RunSingleton {
             };
 
             let run = Runner::new(dev_id);
-            let sm_nr = run.dev_info().sm;
-            let sm =
-                ShaderModelInfo::new(sm_nr, run.dev_info().max_warps_per_mp);
+            let dev = run.dev_info();
+            let max_shared_mem = if dev.sm_smem_size_count > 0 {
+                u32::from(
+                    dev.sm_smem_sizes_kB[usize::from(dev.sm_smem_size_count - 1)],
+                ) * 1024
+            } else {
+                0
+            };
+            let sm = ShaderModelInfo::new(
+                dev.sm,
+                dev.max_warps_per_mp,
+                dev.max_blocks_per_mp,
+                max_shared_mem,
+            );
             RunSingleton { sm, run }
         })
     }
@@ -71,12 +82,14 @@ impl<'a> TestShaderBuilder<'a> {
         b.push_op(OpS2R {
             dst: lane.into(),
             idx: NAK_SV_LANE_ID,
+            can_reorder: false,
         });
 
         let cta = b.alloc_ssa(RegFile::GPR);
         b.push_op(OpS2R {
             dst: cta.into(),
             idx: NAK_SV_CTAID,
+            can_reorder: false,
         });
 
         let invoc_id = b.alloc_ssa(RegFile::GPR);
@@ -1768,6 +1781,7 @@ fn test_op_ldsm() {
     b.push_op(OpS2R {
         dst: lane_id.into(),
         idx: NAK_SV_LANE_ID,
+        can_reorder: false,
     });
     let offset = b.imul(lane_id.into(), 16.into());
     b.push_op(OpSt {

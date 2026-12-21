@@ -6235,7 +6235,12 @@ nvk_cmd_begin_cond_render_copy_engine(struct nvk_cmd_buffer *cmd,
     * input value into one operand and zero into the other operatnd.
     */
    if (cmd->cond_render_mem == NULL) {
-      VkResult result = nvk_cmd_buffer_alloc_mem(cmd, false,
+      VkResult result = nvk_cmd_buffer_alloc_mem(cmd,
+#ifdef __APPLE__
+                                                 true /* GPU-written scratch: uncached coherent */,
+#else
+                                                 false,
+#endif
                                                  &cmd->cond_render_mem);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);

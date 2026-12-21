@@ -338,11 +338,17 @@ typedef enum {
  */
 struct nir_cmat_tensor_load {
    uint32_t tensor_view:1;
-   uint32_t split_row_index:15;
+   uint32_t split_row_index:10;
+   uint32_t inner_rows:5;
    uint32_t view_has_dims:1;
-   uint32_t split_col_index:15;
+   uint32_t split_col_index:10;
+   uint32_t inner_cols:5;
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    uint8_t layout_clamp_mode; /* nir_tensor_clamp_mode */
+   bool wg;
+   /* 0 = none, 1 = params[4] is u32 dynamic row element offset,
+    * 2 = params[4] is u32 dynamic col element offset (unclipped loads only). */
+   uint8_t dyn_offset_mode;
 };
 
 #define nir_const_value_to_array(arr, c, components, m) \
@@ -6229,6 +6235,8 @@ nir_get_io_base_size_nv(const nir_intrinsic_instr *intr)
    case nir_intrinsic_store_shared_nv:
    case nir_intrinsic_store_shared_unlock_nv:
       return 24;
+   case nir_intrinsic_ldc_global_nv:
+      return 32;
    case nir_intrinsic_global_atomic_nv:
       /* TODO: SM100+ only has 23 bits for the UGPR + GPR form */
       return 23;
@@ -7793,7 +7801,15 @@ struct nir_lower_coopmat_args {
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
+   unsigned shared_row_pad_bytes;
+   unsigned max_shared_scratch_bytes;
+   bool stage_wg_ab;
+   unsigned stage_target_shared_bytes;
+   bool direct_unshared_a_shuffle_8x8;
 };
+
+/* Returns zero for a workgroup-scope matrix with a partial subgroup. */
+unsigned nir_cooperative_matrix_subgroup_count(const nir_shader *shader);
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,
                                                       const struct nir_lower_coopmat_args *args);
@@ -7823,14 +7839,20 @@ struct nir_calc_tensor_info {
    nir_def *clip_col_span;
    nir_def *view_dims;
    nir_def *view_strides;
+   uint32_t rows;
    uint32_t cols;
    uint32_t row_imm_offset;
    uint32_t col_imm_offset;
+   nir_def *row_dyn_offset;
+   nir_def *col_dyn_offset;
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    bool view_has_dims;
    bool use_vec_decode;
    struct glsl_cmat_description desc;
    nir_tensor_clamp_mode clamp_mode;
+   uint16_t inner_rows;
+   uint16_t inner_cols;
+   bool wg;
    nir_if *clipped_if;
    nir_def *do_clamp;
    nir_function *decode_fnptr;

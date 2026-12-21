@@ -1318,7 +1318,13 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
    while (util_dynarray_num_elements(&cmd->copy_memory_indirect_temps,
                                      struct nvk_cmd_mem*) < num_buffers) {
       struct nvk_cmd_mem *temp_mem;
-      result = nvk_cmd_buffer_alloc_mem(cmd, false, &temp_mem);
+      result = nvk_cmd_buffer_alloc_mem(cmd,
+#ifdef __APPLE__
+                                        true /* GPU-written scratch: uncached coherent */,
+#else
+                                        false,
+#endif
+                                        &temp_mem);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;

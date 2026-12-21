@@ -118,7 +118,11 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
    if (result != VK_SUCCESS)
       return result;
 
+#ifdef __APPLE__
+   pdev->wsi_device.supports_scanout = true;
+#else
    pdev->wsi_device.supports_scanout = false;
+#endif
    pdev->wsi_device.supports_modifiers =
       pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
 #ifdef __APPLE__

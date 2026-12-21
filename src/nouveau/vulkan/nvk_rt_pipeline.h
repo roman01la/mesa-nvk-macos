@@ -20,7 +20,8 @@ struct nvk_shader;
 #define NVK_RT_HANDLE_SIZE      32u
 #define NVK_RT_BASE_ALIGN       64u
 #define NVK_RT_HIT_ATTRIB_SIZE  32u
-#define NVK_RT_MAX_RECURSION    4u
+#define NVK_RT_MAX_RECURSION    16u
+#define NVK_RT_MAX_CALLABLE_DEPTH 8u
 
 #define NVK_RT_GROUP_FLAG_PROCEDURAL (1u << 0)
 
@@ -38,6 +39,7 @@ static_assert(sizeof(struct nvk_rt_group_handle) == NVK_RT_HANDLE_SIZE,
 struct nvk_rt_stage {
    mesa_shader_stage stage;
    uint32_t stage_id;
+   uint32_t stack_size;
    struct nir_shader *nir;
 };
 

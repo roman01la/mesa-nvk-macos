@@ -59,7 +59,7 @@ struct nvkmd_nvgpu_mem {
    bool is_gart;
    bool is_bar1;
    bool is_vram_shadow;
-   bool gart_cached;
+   uint8_t gart_cache_mode;
    uint64_t imported_export_id; /* Non-zero if imported via VK_KHR_external_memory_fd */
    uint64_t phys_or_iova;
    void *gart_cpu_ptr;
@@ -74,6 +74,18 @@ struct nvkmd_nvgpu_mem {
    uint32_t shadow_num_chunks;
    uint32_t shadow_dirty_words;
    uint32_t shadow_dirty_count;
+   int shadow_shm_fd;            /* Unlinked POSIX shm FD for cross-process thunk sharing (-1 if anon) */
+   uint64_t shadow_shm_total_B;  /* Total bytes of shm segment (data_aligned + meta_aligned) */
+   uint64_t shadow_ext_meta_off; /* Byte offset of struct nvk_shadow_ext_meta in shm segment */
+};
+
+#define NVK_SHADOW_EXT_META_MAGIC 0x4E565348U /* "NVSH" */
+struct nvk_shadow_ext_meta {
+   uint32_t magic;
+   uint32_t num_chunks;
+   uint32_t dirty_words;
+   uint32_t has_dirty;
+   uint64_t dirty_bits[];
 };
 
 NVKMD_DECL_SUBCLASS(mem, nvgpu);

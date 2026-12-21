@@ -1322,6 +1322,9 @@ impl SM70Op for OpHAdd2 {
     }
 
     fn encode(&self, e: &mut SM70Encoder<'_>) {
+        if self.f32 {
+            assert!(self.srcs[0].is_fneg_zero(SrcType::F16v2));
+        }
         if src_is_zero_or_gpr(&self.srcs[1]) {
             e.encode_fp16v2_alu(
                 0x030,

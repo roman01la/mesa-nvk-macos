@@ -859,6 +859,10 @@ validate_intrinsic_instr(nir_intrinsic_instr *instr, validate_state *state)
       break;
    }
 
+   case nir_intrinsic_ldc_global_nv:
+      validate_assert(state, instr->src[1].ssa->bit_size == 1);
+      break;
+
    case nir_intrinsic_global_atomic_nv:
    case nir_intrinsic_global_atomic_swap_nv:
    case nir_intrinsic_shared_atomic_nv:

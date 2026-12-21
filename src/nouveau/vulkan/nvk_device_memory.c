@@ -10,7 +10,20 @@
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
 #ifdef __APPLE__
+#include "nvk_buffer.h"
 #include "vulkan/wsi/wsi_common.h"
+#include <stdlib.h>
+
+static bool
+nvk_upload_gart_ro_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("NVK_UPLOAD_GART_RO");
+      cached = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+   }
+   return cached != 0;
+}
 #endif
 
 #include "util/u_atomic.h"
@@ -220,15 +233,40 @@ nvk_AllocateMemory(VkDevice device,
 
 #ifdef __APPLE__
    /* Enable GPU L2 caching (PCF=0x18) for non-shared, non-WSI, non-dedicated-image
-    * host-visible allocations (e.g. VKD3D-Proton UPLOAD dynamic VBs/CBs/
-    * descriptor heaps). Dedicated VkImages (including Metal WSI swapchains),
-    * Metal WSI blit staging buffers (VkBuffer with WSI_MEMORY_ALLOCATE_INFO_MESA),
-    * and exported/imported shared buffers stay uncached coherent (PCF=0x19). */
+    * host-visible UPLOAD allocations (e.g. VKD3D-Proton dynamic VBs/CBs/descriptor
+    * buffers). When the dedicated non-HOST_CACHED UPLOAD memory type is exposed
+    * (default), keep HOST_CACHED READBACK allocations uncached coherent (PCF=0x19)
+    * so GPU->CPU readbacks stream straight to host RAM without polluting L2.
+    * Dedicated VkImages, Metal WSI blit staging buffers, and shared buffers also
+    * stay uncached coherent (PCF=0x19). */
    const struct wsi_memory_allocate_info *wsi_info =
       vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
-   if (wsi_info == NULL && (flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
+   const bool is_readback_type =
+      nvkmd_nvgpu_vram_shadow_enabled() &&
+      (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+   if (wsi_info == NULL && !is_readback_type &&
+       (flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
        !(dedicated_info && dedicated_info->image != VK_NULL_HANDLE)) {
-      flags |= NVKMD_MEM_GART_CACHED;
+      bool gpu_ro = false;
+      if (dedicated_info && dedicated_info->buffer != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(nvk_buffer, buffer, dedicated_info->buffer);
+         const VkBufferUsageFlags write_usages =
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+         if ((buffer->vk.usage & write_usages) == 0)
+            gpu_ro = true;
+      }
+      if (!gpu_ro && nvk_upload_gart_ro_enabled() &&
+          nvkmd_nvgpu_vram_shadow_enabled() &&
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+         gpu_ro = true;
+      }
+      flags |= gpu_ro ? NVKMD_MEM_GART_CACHED_RO : NVKMD_MEM_GART_CACHED;
       /* Allow VRAM-backed host-shadowed overflow ONLY for non-HOST_CACHED,
        * non-WSI UPLOAD allocations so GPU->CPU READBACK & Metal WSI staging
        * buffers always stay in real zero-copy DART GART. */

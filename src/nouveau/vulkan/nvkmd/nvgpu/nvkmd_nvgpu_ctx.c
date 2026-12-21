@@ -185,13 +185,14 @@ nvkmd_nvgpu_bind_exec_batch(struct nvkmd_nvgpu_dev *dev,
       struct nvkmd_nvgpu_va *va = nvkmd_nvgpu_va(b->va);
       if (b->op == NVKMD_BIND_OP_BIND) {
          struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(b->mem);
-         if (nvgpu_vk_va_bind(dev->nvgpu,
-                              va->base.addr + b->va_offset_B,
-                              mem->phys_or_iova + b->mem_offset_B,
-                              b->range_B,
-                              mem->is_gart,
-                              va->base.pte_kind,
-                              false) != 0) {
+         if (nvgpu_vk_va_bind_mode(dev->nvgpu,
+                                   va->base.addr + b->va_offset_B,
+                                   mem->phys_or_iova + b->mem_offset_B,
+                                   b->range_B,
+                                   mem->is_gart,
+                                   mem->gart_cache_mode,
+                                   va->base.pte_kind,
+                                   false) != 0) {
             result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
             break;
          }
@@ -207,8 +208,11 @@ nvkmd_nvgpu_bind_exec_batch(struct nvkmd_nvgpu_dev *dev,
          }
       }
    }
-   if (bind_count > 0)
+   if (bind_count > 0) {
       nvgpu_vk_tlb_invalidate(dev->nvgpu);
+      if (nvgpu_vk_flush_binds(dev->nvgpu) != 0 && result == VK_SUCCESS)
+         result = VK_ERROR_DEVICE_LOST;
+   }
 
    /* 3. Signal output timeline semaphores on CPU (unblocks downstream GPU & CPU waits) */
    if (result == VK_SUCCESS) {

@@ -18,6 +18,7 @@
 #include "vk_format.h"
 #include "nil.h"
 #include "vk_enum_defines.h"
+#include "wsi_common.h"
 
 #include "clb097.h"
 #include "clb197.h"
@@ -831,12 +832,18 @@ nvk_GetPhysicalDeviceSparseImageFormatProperties2(
 
 static bool
 nvk_image_can_compress(const struct nvk_physical_device *pdev,
-                       const struct nvk_image *image)
+                       const struct nvk_image *image,
+                       const VkImageCreateInfo *pCreateInfo)
 {
    if (pdev->debug_flags & NVK_DEBUG_NO_COMPRESSION)
       return false;
 
    if (!pdev->nvkmd->kmd_info.has_compression)
+      return false;
+
+   const struct wsi_image_create_info *wsi_info =
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+   if (wsi_info && wsi_info->scanout)
       return false;
 
    /* Our host copy code does not understand compression */
@@ -958,7 +965,7 @@ nvk_image_init(struct nvk_device *dev,
     * in GetImageMemoryRequirements() we are able to detect it and specify that
     * we prefer a dedicated allocation for it.
     */
-   image->can_compress = nvk_image_can_compress(pdev, image);
+   image->can_compress = nvk_image_can_compress(pdev, image, pCreateInfo);
    if (!image->can_compress)
       usage |= NIL_IMAGE_USAGE_UNCOMPRESSED_BIT;
 

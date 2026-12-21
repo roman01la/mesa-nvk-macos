@@ -169,7 +169,8 @@ nvk_cubin_function_init(struct nvk_device *dev,
       return result;
 
    function->upload_size = function->info->code_size;
-   function->max_warps_per_sm = nak_max_warps_per_sm(function->info->gpr_count, nak);
+   function->max_warps_per_sm = nak_max_warps_per_sm(
+      function->info->gpr_count, function->info->static_smem_size, 0, nak);
 
    if (function->info->const2_ptr && function->info->const2_size > 0) {
       size_t c2_aligned = align(function->info->const2_size, 0x100);
@@ -353,7 +354,6 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
    shader.info.sm = function->module->info->sm;
    shader.info.num_gprs = function_info->gpr_count;
    shader.info.num_control_barriers = function_info->num_control_barriers;
-   shader.info.max_warps_per_sm = function->max_warps_per_sm;
    shader.info.slm_size = function_info->slm_size;
    shader.info.crs_size = function_info->crs_size;
    shader.info.cs.local_size[0] = pLaunchInfo->blockDimX;
@@ -361,6 +361,13 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
    shader.info.cs.local_size[2] = pLaunchInfo->blockDimZ;
    shader.info.cs.smem_size =
       function_info->static_smem_size + pLaunchInfo->sharedMemBytes;
+   const struct nvk_physical_device *pdev =
+      nvk_device_physical(nvk_cmd_buffer_device(cmd));
+   const uint32_t workgroup_size =
+      pLaunchInfo->blockDimX * pLaunchInfo->blockDimY * pLaunchInfo->blockDimZ;
+   shader.info.max_warps_per_sm = nak_max_warps_per_sm(
+      function_info->gpr_count, shader.info.cs.smem_size,
+      workgroup_size, pdev->nak);
    if (function->const2_size > 0) {
       shader.data_addr = function->const2_addr;
       shader.data_size = (uint32_t)function->const2_size;

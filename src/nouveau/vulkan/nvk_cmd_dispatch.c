@@ -675,13 +675,14 @@ nvk_cmd_dispatch_rt(struct nvk_cmd_buffer *cmd,
 
 struct nvk_rt_indirect_prep_push {
    uint64_t indirect_addr;
-   uint64_t root_launch_size_addr;
+   uint64_t root_rt_addr;
    uint64_t qmd_x_addr;
    uint64_t qmd_y_addr;
    uint64_t qmd_z_addr;
    uint32_t local_x;
    uint32_t local_y;
    uint32_t yz_is_16bit;
+   uint32_t is_indirect2;
 };
 
 static struct nvk_shader *
@@ -699,8 +700,8 @@ nvk_get_rt_indirect_prep_shader(struct nvk_device *dev)
 
    nir_def *indirect_addr = nir_load_push_constant(
       &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, indirect_addr)));
-   nir_def *root_launch_addr = nir_load_push_constant(
-      &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, root_launch_size_addr)));
+   nir_def *root_rt_addr = nir_load_push_constant(
+      &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, root_rt_addr)));
    nir_def *qmd_x_addr = nir_load_push_constant(
       &b, 1, 64, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, qmd_x_addr)));
    nir_def *qmd_y_addr = nir_load_push_constant(
@@ -713,17 +714,80 @@ nvk_get_rt_indirect_prep_shader(struct nvk_device *dev)
       &b, 1, 32, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, local_y)));
    nir_def *yz_16 = nir_load_push_constant(
       &b, 1, 32, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, yz_is_16bit)));
+   nir_def *is_ind2 = nir_load_push_constant(
+      &b, 1, 32, nir_imm_int(&b, offsetof(struct nvk_rt_indirect_prep_push, is_indirect2)));
 
-   nir_def *dims = nir_load_global(&b, 3, 32, indirect_addr, .align_mul = 4);
-   nir_store_global(&b, dims, root_launch_addr, .align_mul = 4);
+   const uint32_t rt_base = offsetof(struct nvk_root_descriptor_table, rt);
+   const uint32_t off_rgen_addr = offsetof(struct nvk_root_descriptor_table, rt.raygen_addr) - rt_base;
+   const uint32_t off_miss_addr = offsetof(struct nvk_root_descriptor_table, rt.miss_addr) - rt_base;
+   const uint32_t off_hit_addr = offsetof(struct nvk_root_descriptor_table, rt.hit_addr) - rt_base;
+   const uint32_t off_call_addr = offsetof(struct nvk_root_descriptor_table, rt.callable_addr) - rt_base;
+   const uint32_t off_miss_stride = offsetof(struct nvk_root_descriptor_table, rt.miss_stride) - rt_base;
+   const uint32_t off_hit_stride = offsetof(struct nvk_root_descriptor_table, rt.hit_stride) - rt_base;
+   const uint32_t off_call_stride = offsetof(struct nvk_root_descriptor_table, rt.callable_stride) - rt_base;
+   const uint32_t off_launch_size = offsetof(struct nvk_root_descriptor_table, rt.launch_size) - rt_base;
+
+   nir_variable *dims_var = nir_local_variable_create(b.impl, glsl_vector_type(GLSL_TYPE_UINT, 3), "rt_dims");
+   nir_variable *rgen_ok_var = nir_local_variable_create(b.impl, glsl_bool_type(), "rt_rgen_ok");
+
+   nir_push_if(&b, nir_ine_imm(&b, is_ind2, 0));
+   {
+      /* VkTraceRaysIndirectCommand2KHR (104 bytes) */
+      nir_def *rgen_addr = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 0), .align_mul = 8);
+      nir_def *rgen_size = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 8), .align_mul = 8);
+      nir_def *rgen_valid = nir_iand(&b, nir_ine_imm(&b, rgen_addr, 0),
+                                         nir_ine_imm(&b, rgen_size, 0));
+      nir_store_global(&b, nir_bcsel(&b, rgen_valid, rgen_addr, nir_imm_int64(&b, 0)),
+                       nir_iadd_imm(&b, root_rt_addr, off_rgen_addr), .align_mul = 8);
+      nir_store_var(&b, rgen_ok_var, rgen_valid, 1);
+
+      nir_def *miss_addr = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 16), .align_mul = 8);
+      nir_def *miss_size = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 24), .align_mul = 8);
+      nir_def *miss_stride = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 32), .align_mul = 8);
+      nir_store_global(&b, nir_bcsel(&b, nir_ine_imm(&b, miss_size, 0), miss_addr, nir_imm_int64(&b, 0)),
+                       nir_iadd_imm(&b, root_rt_addr, off_miss_addr), .align_mul = 8);
+      nir_store_global(&b, nir_u2u32(&b, miss_stride),
+                       nir_iadd_imm(&b, root_rt_addr, off_miss_stride), .align_mul = 4);
+
+      nir_def *hit_addr = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 40), .align_mul = 8);
+      nir_def *hit_size = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 48), .align_mul = 8);
+      nir_def *hit_stride = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 56), .align_mul = 8);
+      nir_store_global(&b, nir_bcsel(&b, nir_ine_imm(&b, hit_size, 0), hit_addr, nir_imm_int64(&b, 0)),
+                       nir_iadd_imm(&b, root_rt_addr, off_hit_addr), .align_mul = 8);
+      nir_store_global(&b, nir_u2u32(&b, hit_stride),
+                       nir_iadd_imm(&b, root_rt_addr, off_hit_stride), .align_mul = 4);
+
+      nir_def *call_addr = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 64), .align_mul = 8);
+      nir_def *call_size = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 72), .align_mul = 8);
+      nir_def *call_stride = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, indirect_addr, 80), .align_mul = 8);
+      nir_store_global(&b, nir_bcsel(&b, nir_ine_imm(&b, call_size, 0), call_addr, nir_imm_int64(&b, 0)),
+                       nir_iadd_imm(&b, root_rt_addr, off_call_addr), .align_mul = 8);
+      nir_store_global(&b, nir_u2u32(&b, call_stride),
+                       nir_iadd_imm(&b, root_rt_addr, off_call_stride), .align_mul = 4);
+
+      nir_def *d2 = nir_load_global(&b, 3, 32, nir_iadd_imm(&b, indirect_addr, 88), .align_mul = 4);
+      nir_store_var(&b, dims_var, d2, 0x7);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *d1 = nir_load_global(&b, 3, 32, indirect_addr, .align_mul = 4);
+      nir_store_var(&b, dims_var, d1, 0x7);
+      nir_store_var(&b, rgen_ok_var, nir_imm_true(&b), 1);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *dims = nir_load_var(&b, dims_var);
+   nir_def *rgen_ok = nir_load_var(&b, rgen_ok_var);
+   nir_store_global(&b, dims, nir_iadd_imm(&b, root_rt_addr, off_launch_size), .align_mul = 4);
 
    nir_def *w = nir_channel(&b, dims, 0);
    nir_def *h = nir_channel(&b, dims, 1);
    nir_def *d = nir_channel(&b, dims, 2);
 
-   nir_def *non_empty = nir_iand(&b, nir_ine_imm(&b, w, 0),
+   nir_def *non_empty = nir_iand(&b, rgen_ok,
+                        nir_iand(&b, nir_ine_imm(&b, w, 0),
                         nir_iand(&b, nir_ine_imm(&b, h, 0),
-                                     nir_ine_imm(&b, d, 0)));
+                                     nir_ine_imm(&b, d, 0))));
    nir_def *gx = nir_bcsel(&b, non_empty,
                            nir_udiv(&b, nir_iadd(&b, w, nir_iadd_imm(&b, local_x, -1)), local_x),
                            nir_imm_int(&b, 0));
@@ -756,7 +820,8 @@ nvk_get_rt_indirect_prep_shader(struct nvk_device *dev)
 void
 nvk_cmd_dispatch_rt_indirect(struct nvk_cmd_buffer *cmd,
                              struct nvk_shader *shader,
-                             uint64_t indirect_addr)
+                             uint64_t indirect_addr,
+                             bool is_indirect2)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
@@ -793,14 +858,15 @@ nvk_cmd_dispatch_rt_indirect(struct nvk_cmd_buffer *cmd,
 
    struct nvk_rt_indirect_prep_push push = {
       .indirect_addr = indirect_addr,
-      .root_launch_size_addr = root_desc_addr +
-         offsetof(struct nvk_root_descriptor_table, rt.launch_size),
+      .root_rt_addr = root_desc_addr +
+         offsetof(struct nvk_root_descriptor_table, rt),
       .qmd_x_addr = qmd_addr + qmd_layout.x_start / 8,
       .qmd_y_addr = qmd_addr + qmd_layout.y_start / 8,
       .qmd_z_addr = qmd_addr + qmd_layout.z_start / 8,
       .local_x = MAX2(shader->info.cs.local_size[0], 1u),
       .local_y = MAX2(shader->info.cs.local_size[1], 1u),
       .yz_is_16bit = yz_is_16bit ? 1u : 0u,
+      .is_indirect2 = is_indirect2 ? 1u : 0u,
    };
    nvk_cmd_dispatch_shader(cmd, prep, &push, sizeof(push), 1, 1, 1);
 

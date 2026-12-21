@@ -230,7 +230,7 @@ if host_machine.system() == 'darwin'
   )
   nvk_c_only_deps += [dep_nvgpu_compute_inc]
   nvk_link_deps += [dep_nvgpu_compute_link]
-  nvk_files += files('nvk_wsi_display.c', 'nvk_shader_offload.c')
+  nvk_files += files('nvk_wsi_display.c', 'nvk_shader_offload.c', 'nvk_macos_host_bridge.c')
 else
   nvk_deps += [dep_libdrm, dep_elf, idep_nouveau_ws]
 endif

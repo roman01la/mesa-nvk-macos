@@ -26,28 +26,53 @@ const TARGET_FREE: i32 = 4;
 /// one more register causes occupancy to plummet. This function figures out how
 /// many GPRs you can use without costing occupancy, assuming you always need at
 /// least `x` GPRs.
-fn next_occupancy_cliff(sm: &ShaderModelInfo, x: u32) -> u32 {
-    let total_regs: u32 = 65536;
-    let threads = max_warps_per_sm(sm, x) * 32;
-
-    // This function doesn't actually model the maximum number of registers
-    // correctly - callers need to worry about that separately. We do,
-    // however, want to avoid a divide by zero.
-    let threads = max(threads, 1);
-
-    prev_multiple_of(total_regs / threads, 8)
+fn next_occupancy_cliff(
+    sm: &ShaderModelInfo,
+    x: u32,
+    shared_mem: u32,
+    block_size: u32,
+) -> u32 {
+    let warps = max_warps_per_sm(sm, x, shared_mem, block_size);
+    if warps == 0 {
+        return 255;
+    }
+    let alloc_warps = warps.next_multiple_of(WARP_ALLOCATION_GRANULARITY);
+    prev_multiple_of(
+        GPRS_PER_SM / (alloc_warps * 32),
+        GPR_ALLOCATION_GRANULARITY,
+    )
 }
 
 #[cfg(test)]
 #[test]
 fn test_next_occupancy_cliff() {
     for max_hw_warps in [32, 48, 64] {
-        let sm = ShaderModelInfo::new(75, max_hw_warps);
-        for x in 0..255 {
-            let y = next_occupancy_cliff(&sm, x);
-            assert!(y >= x);
-            assert_eq!(max_warps_per_sm(&sm, x), max_warps_per_sm(&sm, y));
-            assert!(max_warps_per_sm(&sm, y) > max_warps_per_sm(&sm, y + 1));
+        let sm = ShaderModelInfo::new(75, max_hw_warps, 16, 65536);
+        for (shared_mem, block_size) in [
+            (0, 0),
+            (0, 32),
+            (0, 64),
+            (0, 96),
+            (0, 128),
+            (0, 160),
+            (0, 192),
+            (0, 256),
+            (0, 512),
+            (16384, 128),
+            (16384, 256),
+            (49152, 256),
+        ] {
+            for x in 0..255 {
+                let y = next_occupancy_cliff(&sm, x, shared_mem, block_size);
+                assert!(y >= x);
+                let w_x = max_warps_per_sm(&sm, x, shared_mem, block_size);
+                assert_eq!(w_x, max_warps_per_sm(&sm, y, shared_mem, block_size));
+                if w_x > 0 {
+                    assert!(
+                        w_x > max_warps_per_sm(&sm, y + 1, shared_mem, block_size)
+                    );
+                }
+            }
         }
     }
 }
@@ -56,10 +81,14 @@ fn next_occupancy_cliff_with_reserved(
     sm: &ShaderModelInfo,
     gprs: i32,
     reserved: i32,
+    shared_mem: u32,
+    block_size: u32,
 ) -> i32 {
     i32::try_from(next_occupancy_cliff(
         sm,
         (gprs + reserved).try_into().unwrap(),
+        shared_mem,
+        block_size,
     ))
     .unwrap()
         - reserved
@@ -793,11 +822,18 @@ fn get_schedule_types(
     min_gpr_target: i32,
     max_gpr_target: i32,
     reserved_gprs: i32,
+    shared_mem: u32,
+    block_size: u32,
 ) -> Vec<ScheduleType> {
     let mut out = Vec::new();
 
-    let mut gpr_target =
-        next_occupancy_cliff_with_reserved(sm, min_gpr_target, reserved_gprs);
+    let mut gpr_target = next_occupancy_cliff_with_reserved(
+        sm,
+        min_gpr_target,
+        reserved_gprs,
+        shared_mem,
+        block_size,
+    );
     while gpr_target < max_regs[RegFile::GPR] {
         out.push(ScheduleType::RegLimit(gpr_target.try_into().unwrap()));
 
@@ -812,6 +848,8 @@ fn get_schedule_types(
             sm,
             gpr_target + 1,
             reserved_gprs,
+            shared_mem,
+            block_size,
         );
     }
 
@@ -834,6 +872,8 @@ impl Function {
         &mut self,
         sm: &ShaderModelInfo,
         max_regs: PerRegFile<i32>,
+        shared_mem: u32,
+        block_size: u32,
     ) {
         let liveness = SimpleLiveness::for_function(self);
         let mut live_out_sets: Vec<LiveSet> = Vec::new();
@@ -951,6 +991,8 @@ impl Function {
             min_gpr_target,
             max_gpr_target,
             reserved_gprs,
+            shared_mem,
+            block_size,
         );
         schedule_types.reverse();
 
@@ -1064,8 +1106,14 @@ impl Shader<'_> {
         }
         max_regs[RegFile::GPR] -= SW_RESERVED_GPRS;
 
+        let (shared_mem, block_size) = self.info.stage.occupancy_params();
         for f in &mut self.functions {
-            f.opt_instr_sched_prepass(self.sm, max_regs);
+            f.opt_instr_sched_prepass(
+                self.sm,
+                max_regs,
+                shared_mem,
+                block_size,
+            );
         }
     }
 }

@@ -758,6 +758,13 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
                            desc_ubo_offset,
                            .align_mul = desc_align_mul,
                            .align_offset = desc_align_offset);
+      } else if (ctx->dev_info->sm >= 75) {
+         nir_def *set_addr = load_descriptor_set_addr(b, set, ctx);
+         set_addr = nir_iadd(b, set_addr, nir_u2u64(b, desc_ubo_offset));
+         return nir_ldc_global_nv(b, num_components, bit_size,
+                                  set_addr, nir_imm_bool(b, false),
+                                  .align_mul = desc_align_mul,
+                                  .align_offset = desc_align_offset);
       } else {
          nir_def *set_addr = load_descriptor_set_addr(b, set, ctx);
          return nir_load_global_constant_offset(b, num_components, bit_size,
@@ -1502,7 +1509,20 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
    }
    nir_push_else(b, NULL);
    {
-      if (size != NULL) {
+      if (ctx->dev_info->sm >= 75) {
+         nir_def *pred;
+         nir_def *addr = nir_iadd(b, base, nir_u2u64(b, offset));
+         if (size != NULL) {
+            pred = nir_ior(b, nir_ult_imm(b, size, 16),
+                           nir_uge(b, offset,
+                                   nir_usub_sat(b, size, nir_imm_int(b, 15))));
+         } else {
+            pred = nir_imm_bool(b, false);
+         }
+         desc_global = nir_ldc_global_nv(b, 4, 32, addr, pred,
+                                         .align_mul = 16,
+                                         .align_offset = 0);
+      } else if (size != NULL) {
          desc_global = nir_load_global_constant_bounded(b, 4, 32, base,
                                                         offset, size,
                                                         .align_mul = 16,
