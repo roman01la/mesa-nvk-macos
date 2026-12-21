@@ -79,8 +79,11 @@ struct nvk_root_descriptor_table {
       uint32_t _pad1;
    } rt;
 
+   /* Opt-in NVK_DIAG_TTU_RUNTIME=1 counter buffer VA */
+   uint64_t diag_ttu_addr;
+
    /* enfore total structure alignment to 0x100 as needed pre pascal */
-   uint8_t __padding[0x60];
+   uint8_t __padding[0x58];
 
    /*
     * Arrays with dynamic (shader-provided) indices need to fit in a single

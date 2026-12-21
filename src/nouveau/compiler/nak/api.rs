@@ -334,7 +334,14 @@ impl ShaderBin {
                             early_fragment_tests: fs_info.early_fragment_tests,
                             z_min_bounded: fs_info.z_min_bounded,
                             z_max_bounded: fs_info.z_max_bounded,
-                            _pad: [0; 133],
+                            can_elide_colorless: !fs_io_info.writes_depth
+                                && !fs_io_info.writes_sample_mask
+                                && !fs_info.uses_kill
+                                && !fs_info.post_depth_coverage
+                                && !fs_info.reads_interlock_ticket
+                                && !info.writes_global_mem
+                                && !fs_key.is_some_and(|k| k.zs_self_dep),
+                            _pad: [0; 132],
                         },
                     }
                 }

@@ -436,6 +436,16 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
             memset(dev->diag_as_mem->map, 0, 64u * 64u);
          }
       }
+      const char *ttu_diag = getenv("NVK_DIAG_TTU_RUNTIME");
+      if (ttu_diag && ttu_diag[0] == '1') {
+         if (nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+                                        256u, 0 /* align_B */,
+                                        NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP,
+                                        NVKMD_MEM_MAP_RDWR,
+                                        &dev->diag_ttu_mem) == VK_SUCCESS) {
+            memset(dev->diag_ttu_mem->map, 0, 256u);
+         }
+      }
    }
 #endif
    *pDevice = nvk_device_to_handle(dev);
@@ -540,6 +550,11 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          nvkmd_mem_unref(dev->diag_as_mem);
          dev->diag_as_mem = NULL;
       }
+      if (dev->diag_ttu_mem) {
+         nvk_ttu_diag_flush(dev, true);
+         nvkmd_mem_unref(dev->diag_ttu_mem);
+         dev->diag_ttu_mem = NULL;
+      }
 #endif
 
       nvk_slm_area_finish(&dev->slm);
@@ -558,6 +573,51 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
 }
+
+#ifdef __APPLE__
+void
+nvk_ttu_diag_flush(struct nvk_device *dev, bool force)
+{
+   if (!dev || !dev->diag_ttu_mem || !dev->diag_ttu_mem->map)
+      return;
+   if (!force && dev->diag_ttu_prints >= 64u)
+      return;
+
+   const volatile uint64_t *c = (const volatile uint64_t *)dev->diag_ttu_mem->map;
+   uint64_t v[16];
+   uint64_t tot = 0;
+   for (unsigned i = 0; i < 16; i++) {
+      v[i] = c[i];
+      tot += v[i];
+   }
+   if (tot == 0 && !force)
+      return;
+
+   const uint64_t roots = v[0] + v[1];
+   const uint64_t ttu_done = v[7] + v[8] + v[10];
+   const double done_pct = roots ? (100.0 * (double)ttu_done / (double)roots) : 0.0;
+   const double sw_per_root = roots ? ((double)v[14] / (double)roots) : 0.0;
+
+   fprintf(stderr,
+           "[ttu-rt-diag%s #%u] root_tlas=%llu root_blas=%llu "
+           "fail_flags=%llu fail_mask0=%llu fail_valid=%llu fail_opaque=%llu "
+           "invoked=%llu miss=%llu hit=%llu retry=%llu tmax_done=%llu "
+           "fail_ok=%llu fail_prim=%llu fail_skips=%llu sw_iters=%llu "
+           "ttu_done=%.2f%% sw_per_root=%.2f\n",
+           force ? ":final" : "",
+           dev->diag_ttu_prints++,
+           (unsigned long long)v[0], (unsigned long long)v[1],
+           (unsigned long long)v[2], (unsigned long long)v[3],
+           (unsigned long long)v[4], (unsigned long long)v[5],
+           (unsigned long long)v[6], (unsigned long long)v[7],
+           (unsigned long long)v[8], (unsigned long long)v[9],
+           (unsigned long long)v[10], (unsigned long long)v[11],
+           (unsigned long long)v[12], (unsigned long long)v[13],
+           (unsigned long long)v[14],
+           done_pct, sw_per_root);
+   fflush(stderr);
+}
+#endif
 
 VkResult
 nvk_device_ensure_slm(struct nvk_device *dev,

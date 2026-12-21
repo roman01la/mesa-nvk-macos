@@ -425,7 +425,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .NV_compute_shader_derivatives = info->cls_eng3d >= TURING_A,
       .NV_cooperative_matrix2 = has_cmat,
       .NV_low_latency2 = (instance->experimental_flags & NVK_EXPERIMENTAL_LOW_LATENCY) != 0,
-      .NV_optical_flow = info->sm >= 120 && !getenv("NVGPU_NO_ASYNC_COMPUTE"),
+      .NV_optical_flow = info->sm >= 120,
       .NV_ray_tracing_invocation_reorder = false,
       .NV_shader_atomic_float16_vector = info->cls_eng3d >= TURING_A,
       .NV_shader_sm_builtins = true,
@@ -2086,17 +2086,27 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
    }
 #endif
 
+#ifdef __APPLE__
+   const char *ac_env = getenv("NVGPU_ASYNC_COMPUTE");
+   const bool enable_async_compute = ac_env && ac_env[0] == '1';
+#endif
    pdev->queue_families[pdev->queue_family_count++] = (struct nvk_queue_family) {
       .queue_flags = VK_QUEUE_GRAPHICS_BIT |
                      VK_QUEUE_COMPUTE_BIT |
                      VK_QUEUE_TRANSFER_BIT |
-                     VK_QUEUE_SPARSE_BINDING_BIT,
+                     VK_QUEUE_SPARSE_BINDING_BIT
+#ifdef __APPLE__
+                     | (pdev->info.sm >= 120 && !enable_async_compute ?
+                        VK_QUEUE_OPTICAL_FLOW_BIT_NV : 0)
+#endif
+                     ,
       .queue_count = 1,
    };
 #ifdef __APPLE__
-   /* Dedicated Async Compute queue family (own hardware GR0 TSG + GPFIFO so
-    * DX12 / VKD3D-Proton COMPUTE queues overlap concurrently with 3D). */
-   if (!getenv("NVGPU_NO_ASYNC_COMPUTE")) {
+   /* Dedicated Async Compute queue family (own hardware GR0 TSG + GPFIFO).
+    * Disabled by default because sharing SMs/caches with GR0 thrashes both
+    * queues; opt in via NVGPU_ASYNC_COMPUTE=1. */
+   if (enable_async_compute) {
       pdev->queue_families[pdev->queue_family_count++] = (struct nvk_queue_family) {
          .queue_flags = VK_QUEUE_COMPUTE_BIT |
                         VK_QUEUE_TRANSFER_BIT |

@@ -504,6 +504,31 @@ nak_nir_lower_fp8(nir_shader *nir)
                                        nir_metadata_control_flow, NULL);
 }
 
+static bool
+nak_nir_lower_small_indirect_temp_arrays(nir_shader *nir)
+{
+   struct set *vars = NULL;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_function_temp_variable(var, impl) {
+         if (!glsl_type_is_array(var->type))
+            continue;
+         /* Only promote tiny arrays (<= 8 dwords = 32 B, e.g. float[4..8],
+          * vec2[4], vec4[2]) so vec4[4+] stays in L1 SLM without pushing
+          * VS/FS across 64-GPR occupancy cliffs. */
+         if (glsl_count_dword_slots(var->type, false) <= 8) {
+            if (!vars)
+               vars = _mesa_pointer_set_create(NULL);
+            _mesa_set_add(vars, var);
+         }
+      }
+   }
+   if (!vars)
+      return false;
+   bool progress = nir_lower_indirect_var_derefs_to_if_else_trees(nir, vars);
+   _mesa_set_destroy(vars, NULL);
+   return progress;
+}
+
 void
 nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
 {
@@ -572,6 +597,10 @@ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
    OPT(nir, nir_split_struct_vars, nir_var_function_temp);
 
    nak_optimize_nir(nir, nak);
+
+   if (OPT(nir, nak_nir_lower_small_indirect_temp_arrays)) {
+      nak_optimize_nir(nir, nak);
+   }
 
    OPT(nir, nir_opt_barrier_modes);
    OPT(nir, nir_opt_acquire_release_barriers, SCOPE_QUEUE_FAMILY);
@@ -1914,6 +1943,14 @@ nak_postprocess_nir(nir_shader *nir,
    }
 
    if (nir_shader_has_local_variables(nir)) {
+      if (OPT(nir, nir_split_array_vars, nir_var_function_temp))
+         OPT(nir, nir_shrink_vec_array_vars, nir_var_function_temp);
+      if (OPT(nir, nak_nir_lower_small_indirect_temp_arrays)) {
+         nak_optimize_nir(nir, nak);
+      }
+   }
+
+   if (nir_shader_has_local_variables(nir)) {
       OPT(nir, nir_lower_vars_to_explicit_types, nir_var_function_temp,
           glsl_get_natural_size_align_bytes);
       OPT(nir, nir_lower_explicit_io, nir_var_function_temp,
@@ -2090,7 +2127,15 @@ nak_postprocess_nir(nir_shader *nir,
       }
    } while (progress);
 
-   OPT(nir, nir_opt_sink, nir_move_load_ubo | nir_move_load_ssbo | nir_move_load_global);
+   nir_move_options sink_opts =
+      nir_move_load_ubo | nir_move_load_ssbo | nir_move_load_global;
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      sink_opts |= nir_move_load_image | nir_move_query_image |
+                   nir_move_tex_load | nir_move_tex_lod | nir_move_tex_query;
+      if (nir->info.derivative_group == DERIVATIVE_GROUP_NONE)
+         sink_opts |= nir_move_tex_sample;
+   }
+   OPT(nir, nir_opt_sink, sink_opts);
    OPT(nir, nir_opt_move, nir_move_comparisons | nir_move_load_ubo);
 
    if (nak->sm < 70) {

@@ -457,6 +457,8 @@ nvk_cmd_copy_memory_to_image_meta(struct nvk_cmd_buffer *cmd,
    vk_meta_copy_memory_to_image(&cmd->vk, &dev->meta, pCopyMemoryInfo,
                                 &dst_img_props, engine);
    nvk_meta_end_generic(cmd, &save, engine);
+   if (engine == VK_PIPELINE_BIND_POINT_COMPUTE && dst->zcull.nil.size_B > 0)
+      nvk_cmd_fill_memory_ce(cmd, dst->zcull.addr, dst->zcull.nil.size_B, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -511,6 +513,8 @@ nvk_cmd_copy_image_meta(struct nvk_cmd_buffer *cmd,
    vk_meta_copy_image(&cmd->vk, &dev->meta, pCopyImageInfo,
                       &src_img_props, &dst_img_props, engine);
    nvk_meta_end_generic(cmd, &save, engine);
+   if (engine == VK_PIPELINE_BIND_POINT_COMPUTE && dst->zcull.nil.size_B > 0)
+      nvk_cmd_fill_memory_ce(cmd, dst->zcull.addr, dst->zcull.nil.size_B, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -269,6 +269,96 @@ handle_opt_varyings(int fd, const uint8_t *payload, uint32_t len)
    return rc;
 }
 
+static pthread_mutex_t g_sh_diag_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_sh_dump_vs80, g_sh_dump_vsgt80, g_sh_dump_cs_bigslm, g_sh_dump_cs_g72, g_sh_dump_fs;
+
+static const char *
+sd_diag_shaders_path(void)
+{
+   static int init = -1;
+   static const char *path = NULL;
+   if (init < 0) {
+      const char *v = getenv("NVK_DIAG_SHADERS");
+      path = (v && v[0] != '\0') ? v : NULL;
+      init = 1;
+   }
+   return path;
+}
+
+static void
+sd_diag_shader_report(const nir_shader *nir, const struct nak_shader_info *info,
+                      uint32_t code_size, const char *asm_str)
+{
+   const char *path = sd_diag_shaders_path();
+   if (!path)
+      return;
+   if (info->slm_size > 0 || info->num_spills_to_mem > 0 ||
+       info->num_spills_to_reg > 0 || info->num_gprs >= 64) {
+      fprintf(stderr,
+              "[sh-diag] stage=%s slm=%u crs=%u spills_mem=%u spills_reg=%u "
+              "gpr=%u instrs=%u cycles=%llu max_warps=%u code=%u smem=%u local=%ux%ux%u\n",
+              _mesa_shader_stage_to_string(info->stage),
+              info->slm_size, info->crs_size,
+              info->num_spills_to_mem, info->num_spills_to_reg,
+              (unsigned)info->num_gprs, info->num_instrs,
+              (unsigned long long)info->num_static_cycles,
+              info->max_warps_per_sm, code_size,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.smem_size : 0u,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[0] : 0u,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[1] : 0u,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[2] : 0u);
+      fflush(stderr);
+   }
+   bool want_dump = false;
+   pthread_mutex_lock(&g_sh_diag_mtx);
+   if (info->stage == MESA_SHADER_VERTEX) {
+      if (info->slm_size == 80 && g_sh_dump_vs80 < 3) {
+         g_sh_dump_vs80++;
+         want_dump = true;
+      } else if (info->slm_size > 80 && g_sh_dump_vsgt80 < 2) {
+         g_sh_dump_vsgt80++;
+         want_dump = true;
+      }
+   } else if (info->stage == MESA_SHADER_COMPUTE) {
+      if (info->slm_size >= 256 && g_sh_dump_cs_bigslm < 2) {
+         g_sh_dump_cs_bigslm++;
+         want_dump = true;
+      } else if (info->slm_size == 0 && info->num_gprs >= 72 && code_size >= 16000 && g_sh_dump_cs_g72 < 3) {
+         g_sh_dump_cs_g72++;
+         want_dump = true;
+      }
+   } else if (info->stage == MESA_SHADER_FRAGMENT) {
+      if ((info->num_spills_to_mem > 0 || info->slm_size > 0) && g_sh_dump_fs < 2) {
+         g_sh_dump_fs++;
+         want_dump = true;
+      }
+   }
+   if (want_dump) {
+      FILE *fp = fopen(path, "a");
+      if (fp) {
+         fprintf(fp,
+                 "\n================================================================\n"
+                 "[sh-dump] src=shaderd stage=%s slm=%u crs=%u spills_mem=%u spills_reg=%u "
+                 "gpr=%u instrs=%u cycles=%llu max_warps=%u code=%u smem=%u local=%ux%ux%u\n"
+                 "================================================================\n",
+                 _mesa_shader_stage_to_string(info->stage),
+                 info->slm_size, info->crs_size,
+                 info->num_spills_to_mem, info->num_spills_to_reg,
+                 (unsigned)info->num_gprs, info->num_instrs,
+                 (unsigned long long)info->num_static_cycles,
+                 info->max_warps_per_sm, code_size,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.smem_size : 0u,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[0] : 0u,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[1] : 0u,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[2] : 0u);
+         nir_print_shader((nir_shader *)nir, fp);
+         fprintf(fp, "\n--- NAK ASM ---\n%s\n", asm_str ? asm_str : "(none)");
+         fclose(fp);
+      }
+   }
+   pthread_mutex_unlock(&g_sh_diag_mtx);
+}
+
 static int
 handle_compile(int fd, const uint8_t *payload, uint32_t len)
 {
@@ -290,8 +380,15 @@ handle_compile(int fd, const uint8_t *payload, uint32_t len)
    if (!nir)
       return send_reply(fd, NVK_SD_OP_COMPILE, -EPROTO, NULL, 0);
 
+   bool dump_asm = req.dump_asm != 0;
+   if (sd_diag_shaders_path() &&
+       (nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_COMPUTE ||
+        nir->info.stage == MESA_SHADER_FRAGMENT)) {
+      dump_asm = true;
+   }
    struct nak_shader_bin *bin = nak_compile_shader(
-      nir, req.dump_asm != 0, nak,
+      nir, dump_asm, nak,
       (nir_variable_mode)req.robust2_modes,
       req.has_fs_key ? &req.fs_key : NULL,
       req.has_task_shader != 0);
@@ -299,6 +396,7 @@ handle_compile(int fd, const uint8_t *payload, uint32_t len)
       ralloc_free(nir);
       return send_reply(fd, NVK_SD_OP_COMPILE, -EIO, NULL, 0);
    }
+   sd_diag_shader_report(nir, &bin->info, bin->code_size, bin->asm_str);
 
    uint32_t asm_len = (req.dump_asm && bin->asm_str && bin->asm_str[0])
                       ? (uint32_t)(strlen(bin->asm_str) + 1) : 0;
@@ -1045,8 +1143,15 @@ handle_compile_spirv_pipeline(int fd, const uint8_t *payload, uint32_t len)
    for (uint32_t i = 0; i < req.stage_count; i++) {
       sd_lower_nir_late(nirs[i], (VkShaderCreateFlagsEXT)st_wire[i].shader_flags);
 
-      bool dump_asm = (st_wire[i].internal_flags &
-                       VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA) != 0;
+      bool req_dump_asm = (st_wire[i].internal_flags &
+                           VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA) != 0;
+      bool dump_asm = req_dump_asm;
+      if (sd_diag_shaders_path() &&
+          (nirs[i]->info.stage == MESA_SHADER_VERTEX ||
+           nirs[i]->info.stage == MESA_SHADER_COMPUTE ||
+           nirs[i]->info.stage == MESA_SHADER_FRAGMENT)) {
+         dump_asm = true;
+      }
       bool has_task_shader = (st_wire[i].shader_flags &
                               VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) == 0;
       nir_variable_mode robust2_modes = 0;
@@ -1063,8 +1168,9 @@ handle_compile_spirv_pipeline(int fd, const uint8_t *payload, uint32_t len)
          rc = -EIO;
          goto out_cleanup_bins;
       }
+      sd_diag_shader_report(nirs[i], &bins[i]->info, bins[i]->code_size, bins[i]->asm_str);
 
-      uint32_t asm_len = (dump_asm && bins[i]->asm_str && bins[i]->asm_str[0])
+      uint32_t asm_len = (req_dump_asm && bins[i]->asm_str && bins[i]->asm_str[0])
                          ? (uint32_t)(strlen(bins[i]->asm_str) + 1) : 0;
       memset(&resps[i], 0, sizeof(resps[i]));
       resps[i].info = bins[i]->info;

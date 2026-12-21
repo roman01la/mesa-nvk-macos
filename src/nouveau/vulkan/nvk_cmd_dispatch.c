@@ -171,6 +171,14 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
 
    if (NAK_CAN_PRINTF)
       nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+#ifdef __APPLE__
+   {
+      struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+      if (dev->diag_ttu_mem)
+         nvk_descriptor_state_set_root(cmd, desc, diag_ttu_addr,
+                                       dev->diag_ttu_mem->va->addr);
+   }
+#endif
 }
 
 static VkResult
@@ -645,6 +653,11 @@ nvk_cmd_dispatch_rt(struct nvk_cmd_buffer *cmd,
 
    if (NAK_CAN_PRINTF)
       nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+#ifdef __APPLE__
+   if (dev->diag_ttu_mem)
+      nvk_descriptor_state_set_root(cmd, desc, diag_ttu_addr,
+                                    dev->diag_ttu_mem->va->addr);
+#endif
 
    STATIC_ASSERT((sizeof(desc->root) & 0xff) == 0);
 
@@ -842,6 +855,11 @@ nvk_cmd_dispatch_rt_indirect(struct nvk_cmd_buffer *cmd,
    nvk_descriptor_state_set_root_array(cmd, desc, cs.group_count, 0, 3, zeros);
    if (NAK_CAN_PRINTF)
       nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+#ifdef __APPLE__
+   if (dev->diag_ttu_mem)
+      nvk_descriptor_state_set_root(cmd, desc, diag_ttu_addr,
+                                    dev->diag_ttu_mem->va->addr);
+#endif
 
    uint64_t qmd_addr = 0, root_desc_addr = 0;
    VkResult result = nvk_cmd_upload_qmd(cmd, shader, desc,

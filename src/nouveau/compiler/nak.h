@@ -214,8 +214,9 @@ struct nak_shader_info {
          bool early_fragment_tests;
          bool z_min_bounded;
          bool z_max_bounded;
+         bool can_elide_colorless;
 
-         uint8_t _pad[133];
+         uint8_t _pad[132];
       } fs;
 
       struct {

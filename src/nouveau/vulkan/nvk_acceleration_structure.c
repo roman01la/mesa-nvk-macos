@@ -40,7 +40,11 @@ static simple_mtx_t g_diag_as_mtx = SIMPLE_MTX_INITIALIZER;
 void
 nvk_as_diag_flush(struct nvk_device *dev, bool force)
 {
-   if (!dev || !dev->diag_as_mem || !dev->diag_as_mem->map)
+   if (!dev)
+      return;
+   if (dev->diag_ttu_mem)
+      nvk_ttu_diag_flush(dev, false);
+   if (!dev->diag_as_mem || !dev->diag_as_mem->map)
       return;
    simple_mtx_lock(&g_diag_as_mtx);
    while (dev->diag_as_printed < dev->diag_as_slots) {

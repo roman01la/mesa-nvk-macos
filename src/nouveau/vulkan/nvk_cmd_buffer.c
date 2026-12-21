@@ -885,14 +885,18 @@ nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
 {
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
-      if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-          bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+      if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
          VK_FROM_HANDLE(nvk_image, image, bar->image);
          /*
           * zcull hardware kills the context if we try to LOAD_ZCULL on garbage
           * data. Handle this by initializing the zcull data to zero.
           */
-         if (image->zcull.nil.size_B > 0)
+         if ((bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+              image->zcull_mem != NULL) &&
+             bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+             bar->newLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+             image->zcull.nil.size_B > 0)
             nvk_cmd_fill_memory_ce(cmd, image->zcull.addr, image->zcull.nil.size_B, 0);
       }
    }

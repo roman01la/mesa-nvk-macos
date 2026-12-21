@@ -529,6 +529,100 @@ nvk_shader_dump(struct nvk_shader *shader)
 }
 #endif
 
+#ifdef __APPLE__
+#include <pthread.h>
+#include <stdio.h>
+static pthread_mutex_t g_sh_diag_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_sh_dump_vs80, g_sh_dump_vsgt80, g_sh_dump_cs_bigslm, g_sh_dump_cs_g72, g_sh_dump_fs;
+
+static const char *
+nvk_diag_shaders_path(void)
+{
+   static int init = -1;
+   static const char *path = NULL;
+   if (init < 0) {
+      const char *v = getenv("NVK_DIAG_SHADERS");
+      path = (v && v[0] != '\0') ? v : NULL;
+      init = 1;
+   }
+   return path;
+}
+
+static void
+nvk_diag_shader_report(const nir_shader *nir, const struct nak_shader_info *info,
+                       uint32_t code_size, const char *asm_str)
+{
+   const char *path = nvk_diag_shaders_path();
+   if (!path)
+      return;
+   if (info->slm_size > 0 || info->num_spills_to_mem > 0 ||
+       info->num_spills_to_reg > 0 || info->num_gprs >= 64) {
+      fprintf(stderr,
+              "[sh-diag] stage=%s slm=%u crs=%u spills_mem=%u spills_reg=%u "
+              "gpr=%u instrs=%u cycles=%llu max_warps=%u code=%u smem=%u local=%ux%ux%u\n",
+              _mesa_shader_stage_to_string(info->stage),
+              info->slm_size, info->crs_size,
+              info->num_spills_to_mem, info->num_spills_to_reg,
+              (unsigned)info->num_gprs, info->num_instrs,
+              (unsigned long long)info->num_static_cycles,
+              info->max_warps_per_sm, code_size,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.smem_size : 0u,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[0] : 0u,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[1] : 0u,
+              info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[2] : 0u);
+      fflush(stderr);
+   }
+   bool want_dump = false;
+   pthread_mutex_lock(&g_sh_diag_mtx);
+   if (info->stage == MESA_SHADER_VERTEX) {
+      if (info->slm_size == 80 && g_sh_dump_vs80 < 3) {
+         g_sh_dump_vs80++;
+         want_dump = true;
+      } else if (info->slm_size > 80 && g_sh_dump_vsgt80 < 2) {
+         g_sh_dump_vsgt80++;
+         want_dump = true;
+      }
+   } else if (info->stage == MESA_SHADER_COMPUTE) {
+      if (info->slm_size >= 256 && g_sh_dump_cs_bigslm < 2) {
+         g_sh_dump_cs_bigslm++;
+         want_dump = true;
+      } else if (info->slm_size == 0 && info->num_gprs >= 72 && code_size >= 16000 && g_sh_dump_cs_g72 < 3) {
+         g_sh_dump_cs_g72++;
+         want_dump = true;
+      }
+   } else if (info->stage == MESA_SHADER_FRAGMENT) {
+      if ((info->num_spills_to_mem > 0 || info->slm_size > 0) && g_sh_dump_fs < 2) {
+         g_sh_dump_fs++;
+         want_dump = true;
+      }
+   }
+   if (want_dump) {
+      FILE *fp = fopen(path, "a");
+      if (fp) {
+         fprintf(fp,
+                 "\n================================================================\n"
+                 "[sh-dump] src=inproc stage=%s slm=%u crs=%u spills_mem=%u spills_reg=%u "
+                 "gpr=%u instrs=%u cycles=%llu max_warps=%u code=%u smem=%u local=%ux%ux%u\n"
+                 "================================================================\n",
+                 _mesa_shader_stage_to_string(info->stage),
+                 info->slm_size, info->crs_size,
+                 info->num_spills_to_mem, info->num_spills_to_reg,
+                 (unsigned)info->num_gprs, info->num_instrs,
+                 (unsigned long long)info->num_static_cycles,
+                 info->max_warps_per_sm, code_size,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.smem_size : 0u,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[0] : 0u,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[1] : 0u,
+                 info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[2] : 0u);
+         nir_print_shader((nir_shader *)nir, fp);
+         fprintf(fp, "\n--- NAK ASM ---\n%s\n", asm_str ? asm_str : "(none)");
+         fclose(fp);
+      }
+   }
+   pthread_mutex_unlock(&g_sh_diag_mtx);
+}
+#endif
+
 static VkResult
 nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
                 VkShaderCreateFlagsEXT shader_flags,
@@ -539,8 +633,16 @@ nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
 {
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
-   const bool dump_asm =
-      internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+   bool dump_asm =
+      (internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA) != 0;
+#ifdef __APPLE__
+   if (nvk_diag_shaders_path() &&
+       (nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_COMPUTE ||
+        nir->info.stage == MESA_SHADER_FRAGMENT)) {
+      dump_asm = true;
+   }
+#endif
 
    const bool has_task_shader =
       (shader_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) == 0;
@@ -599,6 +701,9 @@ nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
    shader->asm_str = shader->nak->asm_str;
    shader->code_ptr = shader->nak->code;
    shader->code_size = shader->nak->code_size;
+#ifdef __APPLE__
+   nvk_diag_shader_report(nir, &shader->info, shader->code_size, shader->asm_str);
+#endif
 
    if (nir->constant_data_size > 0) {
       uint32_t data_align = nvk_min_cbuf_alignment(&pdev->info);

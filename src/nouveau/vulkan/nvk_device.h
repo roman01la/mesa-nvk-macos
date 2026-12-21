@@ -87,6 +87,9 @@ struct nvk_device {
       uint8_t is_tlas;
       uint8_t is_refit;
    } diag_as_meta[64];
+
+   struct nvkmd_mem *diag_ttu_mem;
+   uint32_t diag_ttu_prints;
 #endif
 };
 
@@ -117,6 +120,7 @@ void nvk_device_finish_low_latency(struct nvk_device *dev);
 #ifdef __APPLE__
 VkResult nvk_device_flush_vram_desc_pools(struct nvk_device *dev);
 void nvk_as_diag_flush(struct nvk_device *dev, bool force);
+void nvk_ttu_diag_flush(struct nvk_device *dev, bool force);
 #endif
 
 #endif

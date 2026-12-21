@@ -849,6 +849,11 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
    /* Might be required for depthClampZeroOne */
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
+
+#ifdef __APPLE__
+   /* Re-evaluate PIXEL stage enablement for depth-only no-op FS elision. */
+   cmd->state.gfx.shaders_dirty |= VK_SHADER_STAGE_FRAGMENT_BIT;
+#endif
 }
 
 static void
@@ -1636,7 +1641,8 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
       pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_NONE &&
       (zcull_plane ||
-       pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+       pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+       pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE);
 
    if (use_zcull) {
       uint32_t start_count = nv_push_dw_count(p);
@@ -2462,6 +2468,14 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
        * tessellation stages.
        */
       struct nvk_shader *shader = cmd->state.gfx.shaders[stage];
+#ifdef __APPLE__
+      if (stage == MESA_SHADER_FRAGMENT && shader != NULL &&
+          cmd->state.gfx.render.color_att_count == 0 &&
+          shader->info.fs.can_elide_colorless &&
+          !getenv("NVK_NO_FS_ELIDE")) {
+         shader = NULL;
+      }
+#endif
       if (shader != NULL) {
          assert(type < ARRAY_SIZE(type_shader));
          assert(type_shader[type] == NULL);
@@ -2502,11 +2516,21 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
    u_foreach_bit(type, types_dirty) {
       struct nvk_shader *shader = type_shader[type];
       if (shader == NULL) {
-         struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+         const bool reset_fs =
+            type == NV9097_SET_PIPELINE_SHADER_TYPE_PIXEL &&
+            nvk_cmd_buffer_3d_cls(cmd) >= MAXWELL_B;
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, reset_fs ? 6 : 2);
          P_IMMD(p, NV9097, SET_PIPELINE_SHADER(type), {
             .enable  = ENABLE_FALSE,
             .type    = type,
          });
+         if (reset_fs) {
+            P_IMMD(p, NVB197, SET_POST_Z_PS_IMASK, 0);
+            P_IMMD(p, NV9097, SET_ZCULL_BOUNDS, {
+               .z_min_unbounded_enable = false,
+               .z_max_unbounded_enable = false,
+            });
+         }
       } else {
          struct nv_push *p = nvk_cmd_buffer_push(cmd, shader->push_dw_count);
          nv_push_raw(p, shader->push_dw, shader->push_dw_count);
@@ -4643,6 +4667,15 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
 
    if (NAK_CAN_PRINTF)
       nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
+#ifdef __APPLE__
+   {
+      struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+      if (dev->diag_ttu_mem)
+         nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
+                                       diag_ttu_addr,
+                                       dev->diag_ttu_mem->va->addr);
+   }
+#endif
 }
 
 void

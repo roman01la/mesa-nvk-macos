@@ -1170,18 +1170,25 @@ nvk_image_init(struct nvk_device *dev,
     * as anything other than a depth attachment
     */
    const VkImageUsageFlagBits ZCULL_COMPATIBLE_IMAGE_USAGE =
-      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | READ_ONLY_IMAGE_USAGE;
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      READ_ONLY_IMAGE_USAGE;
 
    if ((image->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
        (image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
        !(image->vk.usage & ~ZCULL_COMPATIBLE_IMAGE_USAGE) &&
-       !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+       !(image->vk.create_flags & (VK_IMAGE_CREATE_DISJOINT_BIT |
+                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                                   VK_IMAGE_CREATE_ALIAS_BIT)) &&
        image->vk.image_type != VK_IMAGE_TYPE_3D &&
        image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
        pdev->info.has_zcull_info) {
       image->zcull.nil = nil_zcull_new(&pdev->info.zcull_info, 0, 0,
                                        image->vk.extent.width,
                                        image->vk.extent.height);
+      if (max_alignment_B > 0 && image->zcull.nil.align_B > max_alignment_B)
+         memset(&image->zcull, 0, sizeof(image->zcull));
    }
 
    const enum pipe_format plane0_format = image->planes[0].nil.format.p_format;
@@ -1243,7 +1250,7 @@ nvk_image_init(struct nvk_device *dev,
       }
    }
 
-   if (image->zcull.nil.size_B > 0) {
+   if (image->zcull.nil.size_B > 0 && !sparse_bound) {
       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_INVALID);
       plane_offset_B = align64(plane_offset_B, image->zcull.nil.align_B);
       image->zcull.plane_offset_B = plane_offset_B;
@@ -1326,6 +1333,11 @@ nvk_image_finish(struct nvk_device *dev, struct nvk_image *image,
                              image->vk.create_flags, pAllocator);
    }
 
+   if (image->zcull_mem != NULL) {
+      nvkmd_mem_unref(image->zcull_mem);
+      image->zcull_mem = NULL;
+   }
+
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       assert(image->linear_tiled_shadows[plane].va == NULL);
       if (image->linear_tiled_shadow_mem[plane] != NULL)
@@ -1377,6 +1389,18 @@ nvk_CreateImage(VkDevice _device,
          result = nvk_image_plane_alloc_va(dev, image, &image->stencil_copy_temp);
          if (result != VK_SUCCESS)
             goto fail;
+      }
+
+      if (image->zcull.nil.size_B > 0) {
+         if (nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
+                                 image->zcull.nil.size_B,
+                                 image->zcull.nil.align_B,
+                                 NVKMD_MEM_LOCAL,
+                                 &image->zcull_mem) == VK_SUCCESS) {
+            image->zcull.addr = image->zcull_mem->va->addr;
+         } else {
+            memset(&image->zcull, 0, sizeof(image->zcull));
+         }
       }
    }
 
@@ -1801,7 +1825,7 @@ nvk_bind_image_memory(struct nvk_device *dev,
       }
    }
 
-   if (image->zcull.nil.size_B > 0) {
+   if (image->zcull.nil.size_B > 0 && image->zcull_mem == NULL) {
       result = nvk_image_zcull_bind(&image->zcull, mem, offset_B);
       if (result != VK_SUCCESS)
          return result;

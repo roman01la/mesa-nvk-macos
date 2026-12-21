@@ -874,6 +874,7 @@ impl Function {
         max_regs: PerRegFile<i32>,
         shared_mem: u32,
         block_size: u32,
+        is_compute: bool,
     ) {
         let liveness = SimpleLiveness::for_function(self);
         let mut live_out_sets: Vec<LiveSet> = Vec::new();
@@ -1006,6 +1007,24 @@ impl Function {
 
                 u.schedule(sm, max_regs, schedule_type, thresholds);
 
+                if u.new_order.is_none() && is_compute && block_size >= 128 {
+                    if let ScheduleType::RegLimit(gpr_target) = schedule_type {
+                        let retry_thresh = (i32::from(gpr_target) - 12).max(4);
+                        if retry_thresh < thresholds.heuristic_threshold {
+                            let retry_thresholds = ScheduleThresholds {
+                                heuristic_threshold: retry_thresh,
+                                quit_threshold: i32::from(gpr_target),
+                            };
+                            u.schedule(
+                                sm,
+                                max_regs,
+                                schedule_type,
+                                retry_thresholds,
+                            );
+                        }
+                    }
+                }
+
                 if u.new_order.is_some() {
                     // Success!
                     break;
@@ -1107,12 +1126,14 @@ impl Shader<'_> {
         max_regs[RegFile::GPR] -= SW_RESERVED_GPRS;
 
         let (shared_mem, block_size) = self.info.stage.occupancy_params();
+        let is_compute = matches!(self.info.stage, ShaderStageInfo::Compute(_));
         for f in &mut self.functions {
             f.opt_instr_sched_prepass(
                 self.sm,
                 max_regs,
                 shared_mem,
                 block_size,
+                is_compute,
             );
         }
     }

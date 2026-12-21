@@ -10,7 +10,6 @@ layout(buffer_reference, scalar, buffer_reference_align = 4)
 buffer Words { uint w[]; };
 
 shared vk_aabb boxes[12][64];
-shared uint inst_masks[12][64];
 
 bool finite3(vec3 v)
 {
@@ -186,8 +185,8 @@ void header(uint64_t base, uint root, uint leaves, uint nodes, vk_aabb b, bool t
 }
 
 // The internal nodes in the binary tree precede all leaves.
+// Aliased across classify (pending), widen (frontier), and TLAS leaf masks.
 shared uint frontier[12][64];
-shared uint pending[12][64];
 
 bool internal(uint ref)
 {
@@ -213,9 +212,9 @@ bool fits_block(uint ref, uint start, bool top, out bool fits)
 {
    uint lane = gl_LocalInvocationIndex;
    uint n = 1u;
-   pending[0][lane] = ref;
+   frontier[0][lane] = ref;
    for (uint i = 0u; i < 11u && i < n; ++i) {
-      uint id = pending[i][lane];
+      uint id = frontier[i][lane];
       REF(nvk_bvh_box_node) node = REF(nvk_bvh_box_node)(args.bvh + (id & ~3u));
       for (uint k = 0u; k < 2u; ++k) {
          uint child = DEREF(node).children[k];
@@ -228,7 +227,7 @@ bool fits_block(uint ref, uint start, bool top, out bool fits)
                fits = false;
                return true;
             }
-            pending[n++][lane] = child;
+            frontier[n++][lane] = child;
          }
       }
    }
@@ -437,7 +436,7 @@ uint build(uint gid, REF(nvk_bvh_header) h)
             continue;
          if (fo_only)
             atomicOr(DEREF(h).ttu_invalid, NVK_TTU_FLAG_FORCE_OPAQUE_ONLY);
-         inst_masks[out_j][lane] = cmask;
+         frontier[out_j][lane] = cmask;
       } else if (bottom) {
          uint index = j;
          if (spatial) {
@@ -505,7 +504,7 @@ uint build(uint gid, REF(nvk_bvh_header) h)
          if (any(greaterThan(hi, vec3(255.0))) || any(lessThan(lo, vec3(0.0))))
             return 0x02u;
          uvec3 p = uvec3(lo) | (uvec3(hi) << 8);
-         uint cmask = (top && bottom) ? inst_masks[j][lane] : 0xffu;
+         uint cmask = (top && bottom) ? frontier[j][lane] : 0xffu;
          uint ctype = bottom ? (top ? 0x41000000u : 0x01000000u) : 0u;
          q.x = p.x | (p.y << 16);
          q.y = p.z | (cmask << 16) | ctype;
