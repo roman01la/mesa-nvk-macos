@@ -11,6 +11,21 @@
 #include "nvk_shader.h"
 #include "nir_builder.h"
 
+#ifdef __APPLE__
+#include <stdio.h>
+#include <stdlib.h>
+
+static int s_diag_cs = -1;
+static inline bool diag_cs_on(void) {
+   if (s_diag_cs < 0) {
+      const char *v = getenv("NVK_DIAG_COMPUTE");
+      s_diag_cs = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_diag_cs != 0;
+}
+static uint32_t g_cs_diag_cnt;
+#endif
+
 #include "cl906f.h"
 #include "cla0b5.h"
 #include "cla1c0.h"
@@ -334,6 +349,30 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
    uint32_t base_workgroup[3] = { baseGroupX, baseGroupY, baseGroupZ };
    uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
    nvk_flush_compute_state(cmd, base_workgroup, global_size);
+
+#ifdef __APPLE__
+   if (diag_cs_on() && groupCountX == 120u && groupCountY == 75u) {
+      uint32_t idx = __atomic_fetch_add(&g_cs_diag_cnt, 1u, __ATOMIC_RELAXED);
+      if (idx < 30u) {
+         const struct nvk_shader *sh = cmd->state.cs.shader;
+         uint32_t qfam = cmd->vk.pool ? cmd->vk.pool->queue_family_index : 99u;
+         fprintf(stderr,
+                 "[cs-diag #%u] qfam=%u groups=%ux%ux%u local=%ux%ux%u "
+                 "slm=%u crs=%u smem=%u gpr=%u code=%u addr=0x%llx\n",
+                 idx, qfam, groupCountX, groupCountY, groupCountZ,
+                 sh ? sh->info.cs.local_size[0] : 0u,
+                 sh ? sh->info.cs.local_size[1] : 0u,
+                 sh ? sh->info.cs.local_size[2] : 0u,
+                 sh ? sh->info.slm_size : 0u,
+                 sh ? sh->info.crs_size : 0u,
+                 sh ? sh->info.cs.smem_size : 0u,
+                 sh ? (uint32_t)sh->info.num_gprs : 0u,
+                 sh ? sh->code_size : 0u,
+                 (unsigned long long)(sh ? sh->upload_addr : 0ULL));
+         fflush(stderr);
+      }
+   }
+#endif
 
    uint64_t qmd_addr = 0;
    VkResult result = nvk_cmd_flush_cs_qmd(cmd, &cmd->state, global_size,

@@ -19,23 +19,18 @@ nvk_ttu_layout(bool enable, VkGeometryTypeKHR type, uint32_t leaves)
       return l;
 
    const bool top = type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-   const uint32_t limit = top ? 12u : (1u << 20);
+   const uint32_t limit = 1u << 20;
    /* Sizing for a maximum count must cover every smaller build, even
     * when the maximum itself is too large for this format. */
    const uint32_t n = MIN2(leaves, limit);
    /* A spatial cut has variable occupancy. Budget one node per four
-    * triangles plus room for the root and its first fanout. A deeper or
-    * more fragmented tree stays on the existing binary path. */
-   l.nodes = NVK_TTU_NODE_CAPACITY(n);
+    * triangles plus room for the root and its first fanout. For TLASes,
+    * reserve n + 12 nodes so even skewed LBVH hierarchies fit easily. */
+   l.nodes = top ? NVK_TTU_TLAS_NODE_CAPACITY(n) : NVK_TTU_NODE_CAPACITY(n);
    l.levels = 1;
-   if (n > 12) {
-      /* A full split removes at least 11 leaves from its largest child.
-       * Schedule additional levels for large, less balanced trees. */
-      l.levels = 2;
-      for (uint32_t span = 23; span < n && l.levels < NVK_TTU_LEVELS; span *= 3)
-         ++l.levels;
-   }
-   const uint32_t blob = top ? 0x700u + ALIGN_POT(n * 64u, 128u) :
+   if (n > 12)
+      l.levels = NVK_TTU_LEVELS;
+   const uint32_t blob = top ? (0x680u + ALIGN_POT(n * 64u, 128u) + l.nodes * 128u) :
       0x380u + (n + l.nodes) * 128u + NVK_TTU_WRAPPER_SIZE;
    const uint32_t off = ALIGN_POT(l.size, 128u);
    assert(blob <= UINT32_MAX - off);
@@ -54,9 +49,8 @@ nvk_ttu_eligible(const VkAccelerationStructureBuildGeometryInfoKHR *info)
       const VkAccelerationStructureGeometryKHR *geom =
          info->ppGeometries ? info->ppGeometries[g] : &info->pGeometries[g];
       if (geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-          (!(geom->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) ||
-           vk_find_struct_const(geom->geometry.triangles.pNext,
-                                ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT)))
+          vk_find_struct_const(geom->geometry.triangles.pNext,
+                               ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT))
          return false;
    }
    return true;

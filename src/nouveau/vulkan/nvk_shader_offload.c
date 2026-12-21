@@ -562,7 +562,7 @@ nvk_shader_offload_compile_spirv_pipeline(
       req.fs_key = *fs_key;
       req.has_fs_key = 1;
    }
-   req.gb205_ttu = 0;
+   req.gb205_ttu = pdev->gb205_ttu ? 1 : 0;
    req.stage_count = (uint8_t)stage_count;
    req.set_layout_count = (uint8_t)set_layout_count;
    req.caps_len = (uint32_t)sizeof(spirv_caps);

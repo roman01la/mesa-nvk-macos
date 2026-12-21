@@ -14,6 +14,58 @@
 #include "nv_push.h"
 #include "nv_push_cl90b5.h"
 
+#include <stdlib.h>
+
+static void
+nvk_upload_queue_reset_hazards(struct nvk_upload_queue *queue)
+{
+   memset(queue->dirty_bloom, 0, sizeof(queue->dirty_bloom));
+   queue->dirty_all = false;
+}
+
+static bool
+nvk_upload_queue_check_and_mark_hazard(struct nvk_upload_queue *queue,
+                                       uint64_t dst_addr, uint64_t size)
+{
+   if (queue->disable_pipeline)
+      return true;
+   if (size == 0)
+      return false;
+
+   const uint64_t g0 = dst_addr >> 4;
+   const uint64_t g1 = (dst_addr + size - 1) >> 4;
+   const bool large = (g1 - g0) >= 64;
+
+   bool hazard = queue->dirty_all;
+   if (!hazard) {
+      if (large) {
+         hazard = queue->last_launch_dma_dw != NULL;
+      } else {
+         for (uint64_t g = g0; g <= g1; g++) {
+            const uint32_t bit = (uint32_t)((g ^ (g >> 14)) & 16383u);
+            if (queue->dirty_bloom[bit >> 6] & (1ULL << (bit & 63))) {
+               hazard = true;
+               break;
+            }
+         }
+      }
+   }
+
+   if (hazard)
+      nvk_upload_queue_reset_hazards(queue);
+
+   if (large) {
+      queue->dirty_all = true;
+   } else {
+      for (uint64_t g = g0; g <= g1; g++) {
+         const uint32_t bit = (uint32_t)((g ^ (g >> 14)) & 16383u);
+         queue->dirty_bloom[bit >> 6] |= 1ULL << (bit & 63);
+      }
+   }
+
+   return hazard;
+}
+
 VkResult
 nvk_upload_queue_init(struct nvk_device *dev,
                       struct nvk_upload_queue *queue)
@@ -22,10 +74,17 @@ nvk_upload_queue_init(struct nvk_device *dev,
 
    memset(queue, 0, sizeof(*queue));
 
+   const char *no_pipe = getenv("NVK_UPLOAD_NO_PIPELINE");
+   queue->disable_pipeline = no_pipe != NULL && no_pipe[0] == '1' && no_pipe[1] == '\0';
+
    simple_mtx_init(&queue->mutex, mtx_plain);
 
+   enum nvkmd_engines ctx_engines = NVKMD_ENGINE_COPY;
+#ifdef __APPLE__
+   ctx_engines |= NVKMD_ENGINE_NO_L2_COH;
+#endif
    result = nvkmd_dev_create_ctx(dev->nvkmd, &dev->vk.base,
-                                 NVKMD_ENGINE_COPY, &queue->ctx);
+                                 ctx_engines, &queue->ctx);
    if (result != VK_SUCCESS)
       goto fail_mutex;
 
@@ -71,6 +130,15 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
    if (nv_push_dw_count(&queue->push) == 0)
       return VK_SUCCESS;
 
+   if (queue->last_launch_dma_dw != NULL) {
+      uint32_t val = queue->last_launch_dma_val;
+      val = NVDEF_SET(val, NV90B5, LAUNCH_DMA, DATA_TRANSFER_TYPE, NON_PIPELINED);
+      val = NVDEF_SET(val, NV90B5, LAUNCH_DMA, FLUSH_ENABLE, TRUE);
+      assert(!(val & ~0x1fff));
+      *queue->last_launch_dma_dw =
+         NVC0_FIFO_PKHDR_IL(SUBC_NV90B5, NV90B5_LAUNCH_DMA, val);
+   }
+
    /* nvk_mem_stream_flush() will not update last_time_point if it fails.  If
     * we do fail and lose the device, nvk_upload_queue_sync won't wait forever
     * on a time point that will never signal.
@@ -84,6 +152,9 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
 
    nv_push_init(&queue->push, queue->push_data, ARRAY_SIZE(queue->push_data),
                 nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
+   queue->last_launch_dma_dw = NULL;
+   queue->last_launch_dma_val = 0;
+   nvk_upload_queue_reset_hazards(queue);
 
    if (time_point_out != NULL)
       *time_point_out = queue->last_time_point;
@@ -200,13 +271,22 @@ nvk_upload_queue_upload_locked(struct nvk_device *dev,
       P_NV90B5_LINE_LENGTH_IN(p, data_size);
       P_NV90B5_LINE_COUNT(p, 1);
 
-      P_IMMD(p, NV90B5, LAUNCH_DMA, {
-         .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
+      const bool need_sync =
+         nvk_upload_queue_check_and_mark_hazard(queue, dst_addr, data_size);
+      uint32_t launch_val;
+      VA_NV90B5_LAUNCH_DMA(launch_val, {
+         .data_transfer_type = need_sync ? DATA_TRANSFER_TYPE_NON_PIPELINED
+                                         : DATA_TRANSFER_TYPE_PIPELINED,
          .multi_line_enable = MULTI_LINE_ENABLE_FALSE,
-         .flush_enable = FLUSH_ENABLE_TRUE,
+         .flush_enable = queue->disable_pipeline ? FLUSH_ENABLE_TRUE
+                                                 : FLUSH_ENABLE_FALSE,
          .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
          .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
       });
+      assert(!(launch_val & ~0x1fff));
+      __push_immd(p, SUBC_NV90B5, NV90B5_LAUNCH_DMA, launch_val);
+      queue->last_launch_dma_dw = p->end - 1;
+      queue->last_launch_dma_val = launch_val;
 
       dst_addr += data_size;
       src += data_size;
@@ -284,14 +364,23 @@ nvk_upload_queue_fill_locked(struct nvk_device *dev,
          .num_dst_components = NUM_DST_COMPONENTS_ONE,
       });
 
-      P_IMMD(p, NV90B5, LAUNCH_DMA, {
-         .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
+      const bool need_sync =
+         nvk_upload_queue_check_and_mark_hazard(queue, dst_addr, fill_B);
+      uint32_t launch_val;
+      VA_NV90B5_LAUNCH_DMA(launch_val, {
+         .data_transfer_type = need_sync ? DATA_TRANSFER_TYPE_NON_PIPELINED
+                                         : DATA_TRANSFER_TYPE_PIPELINED,
          .multi_line_enable = height > 1,
-         .flush_enable = FLUSH_ENABLE_TRUE,
+         .flush_enable = queue->disable_pipeline ? FLUSH_ENABLE_TRUE
+                                                 : FLUSH_ENABLE_FALSE,
          .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
          .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
          .remap_enable = REMAP_ENABLE_TRUE,
       });
+      assert(!(launch_val & ~0x1fff));
+      __push_immd(p, SUBC_NV90B5, NV90B5_LAUNCH_DMA, launch_val);
+      queue->last_launch_dma_dw = p->end - 1;
+      queue->last_launch_dma_val = launch_val;
 
       dst_addr += fill_B;
       size -= fill_B;

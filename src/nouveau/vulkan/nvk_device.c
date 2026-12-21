@@ -231,6 +231,12 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_alloc;
 
    simple_mtx_init(&dev->wsi_blit_queue_mtx, mtx_plain);
+#ifdef __APPLE__
+   simple_mtx_init(&dev->vram_desc_pools_mtx, mtx_plain);
+   list_inithead(&dev->vram_desc_pools);
+   dev->vram_desc_dirty_total = 0;
+   dev->vram_desc_flush_in_flight = 0;
+#endif
    dev->wsi_blit_queue = NULL;
 
    init_dispatch_tables(dev);
@@ -404,6 +410,20 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    nvk_timing_init(dev);
+#ifdef __APPLE__
+   if (queue_count > 0) {
+      const char *diag = getenv("NVK_DIAG_COMPUTE");
+      if (diag && diag[0] == '1') {
+         if (nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+                                        64u * 64u, 0 /* align_B */,
+                                        NVKMD_MEM_GART | NVKMD_MEM_COHERENT,
+                                        NVKMD_MEM_MAP_RDWR,
+                                        &dev->diag_as_mem) == VK_SUCCESS) {
+            memset(dev->diag_as_mem->map, 0, 64u * 64u);
+         }
+      }
+   }
+#endif
    *pDevice = nvk_device_to_handle(dev);
 
    return VK_SUCCESS;
@@ -439,6 +459,9 @@ fail_upload:
 fail_nvkmd:
    nvkmd_dev_destroy(dev->nvkmd);
 fail_init:
+#ifdef __APPLE__
+   simple_mtx_destroy(&dev->vram_desc_pools_mtx);
+#endif
    simple_mtx_destroy(&dev->wsi_blit_queue_mtx);
    vk_device_finish(&dev->vk);
 fail_alloc:
@@ -483,6 +506,9 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       nvk_queue_destroy(dev, queue);
    }
    dev->wsi_blit_queue = NULL;
+#ifdef __APPLE__
+   simple_mtx_destroy(&dev->vram_desc_pools_mtx);
+#endif
    simple_mtx_destroy(&dev->wsi_blit_queue_mtx);
 
    if (dev->vab_memory)
@@ -491,6 +517,13 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->nvkmd) {
       /* Idle the upload queue before we tear down heaps */
       nvk_upload_queue_sync(dev, &dev->upload);
+#ifdef __APPLE__
+      if (dev->diag_as_mem) {
+         nvk_as_diag_flush(dev, true);
+         nvkmd_mem_unref(dev->diag_as_mem);
+         dev->diag_as_mem = NULL;
+      }
+#endif
 
       nvk_slm_area_finish(&dev->slm);
       if (pdev->info.cls_eng3d < MAXWELL_B)

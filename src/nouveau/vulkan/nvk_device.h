@@ -67,6 +67,27 @@ struct nvk_device {
 
    simple_mtx_t wsi_blit_queue_mtx;
    struct nvk_queue *wsi_blit_queue;
+
+#ifdef __APPLE__
+   simple_mtx_t vram_desc_pools_mtx;
+   struct list_head vram_desc_pools;
+   uint32_t vram_desc_dirty_total;
+   uint32_t vram_desc_flush_in_flight;
+
+   struct nvkmd_mem *diag_as_mem;
+   uint32_t diag_as_slots;
+   uint32_t diag_as_printed;
+   uint64_t diag_as_seen;
+   uint32_t diag_as_tlas_logged;
+   uint32_t diag_as_refit_logged;
+   struct {
+      uint64_t va;
+      uint32_t leaves;
+      uint32_t active_int;
+      uint8_t is_tlas;
+      uint8_t is_refit;
+   } diag_as_meta[64];
+#endif
 };
 
 VK_DEFINE_HANDLE_CASTS(nvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -92,5 +113,10 @@ void nvk_device_finish_meta(struct nvk_device *dev);
 
 VkResult nvk_device_init_low_latency(struct nvk_device *dev);
 void nvk_device_finish_low_latency(struct nvk_device *dev);
+
+#ifdef __APPLE__
+VkResult nvk_device_flush_vram_desc_pools(struct nvk_device *dev);
+void nvk_as_diag_flush(struct nvk_device *dev, bool force);
+#endif
 
 #endif

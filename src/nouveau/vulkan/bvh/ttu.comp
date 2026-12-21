@@ -10,6 +10,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4)
 buffer Words { uint w[]; };
 
 shared vk_aabb boxes[12][64];
+shared uint inst_masks[12][64];
 
 bool finite3(vec3 v)
 {
@@ -27,22 +28,30 @@ void clear_header(uint64_t base, uint bytes)
       DEREF(INDEX(uvec4, base, i)) = uvec4(0u);
 }
 
-bool triangle(uint64_t src, uint64_t dst, uint i, out vk_aabb b)
+bool triangle(uint64_t src, uint64_t dst, uint i, out vk_aabb b,
+              out bool force_opaque_only, out bool inactive)
 {
+   force_opaque_only = false;
+   inactive = false;
    nvk_bvh_triangle_node t = DEREF(INDEX(nvk_bvh_triangle_node, src, i));
-   if ((t.geometry_id_and_flags & (NVK_GEOMETRY_OPAQUE | NVK_GEOMETRY_OMM_TRANSPARENT))
-       != NVK_GEOMETRY_OPAQUE)
-      return false;
-
    b = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+   vec3 pts[3];
    for (uint j = 0u; j < 3u; j++) {
       vec3 p = vec3(t.coords[j][0], t.coords[j][1], t.coords[j][2]);
-      if (!finite3(p))
-         return false;
+      if (!finite3(p)) {
+         inactive = true;
+         return true;
+      }
+      pts[j] = p;
       b.min = min(b.min, p);
       b.max = max(b.max, p);
-      DEREF(INDEX(vec3, dst, j)) = p;
    }
+   if ((t.geometry_id_and_flags & NVK_GEOMETRY_OPAQUE) == 0u ||
+       (t.geometry_id_and_flags & NVK_GEOMETRY_OMM_TRANSPARENT) != 0u)
+      force_opaque_only = true;
+
+   for (uint j = 0u; j < 3u; j++)
+      DEREF(INDEX(vec3, dst, j)) = pts[j];
    DEREF(REF(vk_aabb)(dst + 48u)) = vk_aabb(vec3(0), vec3(0));
    DEREF(REF(vec3)(dst + 36u)) = vec3(0);
    DEREF(REF(vec2)(dst + 72u)) = vec2(0);
@@ -54,51 +63,91 @@ bool triangle(uint64_t src, uint64_t dst, uint i, out vk_aabb b)
    return true;
 }
 
-void put_instance(uint64_t base, uint i, uint64_t blas, mat3x4 otw, mat3x4 wto)
+void put_instance(uint64_t base, uint leaf_slot, uint orig_idx, bool spatial,
+                  uint64_t blas, mat3x4 otw, mat3x4 wto)
 {
-   Words desc = Words(base + 0x180u + 8u * i);
-   desc.w[0] = 0x1ffu;
-   desc.w[1] = 0x12u + i;
-   DEREF(INDEX(uint64_t, base + 0x200u, i)) = blas;
-   uint64_t dst = base + 0x600u + 64u*i;
-   Words(dst).w[0] = 0u;
-   Words(dst).w[1] = i + 1u;
-   DEREF(REF(uint64_t)(dst + 8u)) = (blas + 0x380u) | (0x14ul << 56);
-   for (uint k = 0u; k < 3u; k++) {
-      DEREF(INDEX(vec4, base + 0x280u + 48u*i, k)) = otw[k];
-      DEREF(INDEX(vec4, dst + 16u, k)) = wto[k];
+   if (!spatial && leaf_slot < 12u) {
+      Words desc = Words(base + 0x180u + 8u * leaf_slot);
+      desc.w[0] = 0x1ffu;
+      desc.w[1] = 0x12u + leaf_slot;
+      DEREF(INDEX(uint64_t, base + 0x200u, leaf_slot)) = blas;
+      for (uint k = 0u; k < 3u; k++)
+         DEREF(INDEX(vec4, base + 0x280u + 48u * leaf_slot, k)) = otw[k];
    }
+   uint64_t dst = base + 0x600u + 64u * leaf_slot;
+   Words(dst).w[0] = 0u;
+   Words(dst).w[1] = orig_idx + 1u;
+   DEREF(REF(uint64_t)(dst + 8u)) = (blas + 0x380u) | (0x14ul << 56);
+   for (uint k = 0u; k < 3u; k++)
+      DEREF(INDEX(vec4, dst + 16u, k)) = wto[k];
 }
 
-bool instance_leaf(uint64_t src, uint64_t base, uint i, out vk_aabb b)
+bool instance_leaf(uint64_t src, uint64_t base, uint leaf_slot, uint orig_idx,
+                   bool spatial, out vk_aabb b, out uint mask,
+                   out bool force_opaque_only, out uint err)
 {
-   nvk_bvh_instance_node inst = DEREF(INDEX(nvk_bvh_instance_node, src, i));
-   if (inst.bvh_ptr == 0ul || (inst.bvh_ptr & 7ul) != 0ul ||
-       (inst.custom_instance_and_mask >> 24) != 255u ||
-       (inst.sbt_offset_and_flags & NVK_INSTANCE_NO_FORCE_NOT_OPAQUE) == 0u)
+   force_opaque_only = false;
+   err = 0u;
+   nvk_bvh_instance_node inst = DEREF(INDEX(nvk_bvh_instance_node, src, orig_idx));
+   mask = inst.custom_instance_and_mask >> 24;
+   if (mask == 0u || (!spatial && inst.bvh_ptr == 0ul)) {
+      mask = 0u;
+      b = vk_aabb(vec3(0.0), vec3(0.0));
+      return true;
+   }
+   if (inst.bvh_ptr == 0ul || (inst.bvh_ptr & 7ul) != 0ul) {
+      err = 0x80u;
       return false;
+   }
+   if ((inst.sbt_offset_and_flags & NVK_INSTANCE_NO_FORCE_NOT_OPAQUE) == 0u)
+      force_opaque_only = true;
    REF(nvk_bvh_header) h = REF(nvk_bvh_header)(inst.bvh_ptr);
-   uint off = DEREF(h).ttu_offset;
-   if (off == 0u || DEREF(h).ttu_invalid != 0u || DEREF(h).instance_count != 0u ||
-       DEREF(h).ttu_root != off + 0x380u || DEREF(h).ttu_root >= DEREF(h).compacted_size)
-      return false;
-   uint64_t blas = inst.bvh_ptr + off;
+   uint child_icnt = DEREF(h).instance_count;
    vk_aabb obj = DEREF(h).bounds;
-   if (!valid_box(obj) || (blas & 127ul) != 0ul)
+   if (child_icnt == 0u && !valid_box(obj)) {
+      mask = 0u;
+      b = vk_aabb(vec3(0.0), vec3(0.0));
+      return true;
+   }
+   uint off = DEREF(h).ttu_offset;
+   uint child_inv = DEREF(h).ttu_invalid;
+   if ((child_inv & NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) != 0u)
+      force_opaque_only = true;
+   uint64_t blas = inst.bvh_ptr + off;
+   uint sub = 0u;
+   if (off == 0u)
+      sub |= 1u << 8;
+   if ((child_inv & ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) != 0u)
+      sub |= (2u << 8) | ((child_inv & 0xffu) << 16);
+   if (child_icnt != 0u)
+      sub |= 4u << 8;
+   if (DEREF(h).ttu_root != off + 0x380u || DEREF(h).ttu_root >= DEREF(h).compacted_size)
+      sub |= 8u << 8;
+   if ((blas & 127ul) != 0ul)
+      sub |= 16u << 8;
+   if (sub != 0u) {
+      err = 0x40u | sub;
       return false;
+   }
 
    for (uint k = 0u; k < 3u; k++) {
       vec4 r = inst.otw_matrix[k], s = inst.wto_matrix[k];
-      if (any(isnan(r)) || any(isinf(r)) || any(isnan(s)) || any(isinf(s)))
+      if (any(isnan(r)) || any(isinf(r)) || any(isnan(s)) || any(isinf(s))) {
+         err = 0x80u;
          return false;
+      }
       vec3 a = r.xyz * obj.min, z = r.xyz * obj.max;
       // Conservative rounding for arbitrary scale, rotation and translation.
       float epsilon = (dot(max(abs(a), abs(z)), vec3(1.0)) + abs(r.w)) * 1e-6;
       b.min[k] = dot(min(a, z), vec3(1.0)) + r.w - epsilon;
       b.max[k] = dot(max(a, z), vec3(1.0)) + r.w + epsilon;
    }
-   put_instance(base, i, blas, inst.otw_matrix, inst.wto_matrix);
-   return valid_box(b);
+   if (!valid_box(b)) {
+      err = 0x80u;
+      return false;
+   }
+   put_instance(base, leaf_slot, orig_idx, spatial, blas, inst.otw_matrix, inst.wto_matrix);
+   return true;
 }
 
 void header(uint64_t base, uint root, uint leaves, uint nodes, vk_aabb b, bool top, uint count)
@@ -106,7 +155,7 @@ void header(uint64_t base, uint root, uint leaves, uint nodes, vk_aabb b, bool t
    uint record = top ? root - 128u : 0x180u;
    Words h = Words(base);
    h.w[0] = 0x80003u;
-   h.w[0x08/4] = top ? root + 128u : leaves + 128u*count;
+   h.w[0x08/4] = top ? (root + 128u * nodes) : (leaves + 128u * count);
    h.w[0x20/4] = root;
    h.w[0x48/4] = record;
    h.w[0x58/4] = nodes;
@@ -120,7 +169,8 @@ void header(uint64_t base, uint root, uint leaves, uint nodes, vk_aabb b, bool t
       h.w[0xcc/4] = 0x0b110000u;
       h.w[0xd0/4] = 4u;
       h.w[0xd4/4] = 0x01010101u;
-      h.w[0x58c/4] = 1u;
+      if (nodes == 1u)
+         h.w[0x58c/4] = 1u;
    } else {
       h.w[0x10/4] = leaves;
       h.w[0x68/4] = count;
@@ -135,9 +185,7 @@ void header(uint64_t base, uint root, uint leaves, uint nodes, vk_aabb b, bool t
    }
 }
 
-// The internal nodes in the binary tree precede all triangles. Only
-// fully active BLASes with >12 leaves reach this path, so every binary
-// internal node must have two valid children.
+// The internal nodes in the binary tree precede all leaves.
 shared uint frontier[12][64];
 shared uint pending[12][64];
 
@@ -146,20 +194,22 @@ bool internal(uint ref)
    return (ref & 3u) == nvk_bvh_node_internal;
 }
 
-bool valid_ref(uint ref, uint start)
+bool valid_ref(uint ref, uint start, bool top, uint leaf_count)
 {
    uint pos = ref & ~3u;
    if (internal(ref))
       return pos >= NVK_BVH_ROOT_NODE_OFFSET && pos < start &&
              (pos - NVK_BVH_ROOT_NODE_OFFSET) % SIZEOF(nvk_bvh_box_node) == 0u;
-   return (ref & 3u) == nvk_bvh_node_triangle && pos >= start &&
-          (pos - start) % SIZEOF(nvk_bvh_triangle_node) == 0u &&
-          (pos - start) / SIZEOF(nvk_bvh_triangle_node) < args.leaf_count;
+   uint ltype = top ? nvk_bvh_node_instance : nvk_bvh_node_triangle;
+   uint lstride = top ? SIZEOF(nvk_bvh_instance_node) : SIZEOF(nvk_bvh_triangle_node);
+   return (ref & 3u) == ltype && pos >= start &&
+          (pos - start) % lstride == 0u &&
+          (pos - start) / lstride < leaf_count;
 }
 
 // A full binary subtree with 12 leaves has 11 internal nodes. Stop at
 // the twelfth internal node. No recursive stack or persistent counts.
-bool fits_block(uint ref, uint start, out bool fits)
+bool fits_block(uint ref, uint start, bool top, out bool fits)
 {
    uint lane = gl_LocalInvocationIndex;
    uint n = 1u;
@@ -169,7 +219,9 @@ bool fits_block(uint ref, uint start, out bool fits)
       REF(nvk_bvh_box_node) node = REF(nvk_bvh_box_node)(args.bvh + (id & ~3u));
       for (uint k = 0u; k < 2u; ++k) {
          uint child = DEREF(node).children[k];
-         if (!valid_ref(child, start))
+         if (child == NVK_BVH_INVALID_NODE)
+            continue;
+         if (!valid_ref(child, start, top, args.leaf_count))
             return false;
          if (internal(child)) {
             if (n == 11u) {
@@ -195,11 +247,11 @@ bool terminal(uint ref)
 
 // Adapt Mesa ANV find_children and RADV encode_gfx12 to GB205.
 // Expand the largest-area splittable child. Stop splitting subtrees
-// that fit in a single triangle node so a node never mixes child types.
-bool widen(uint ref, uint start, out uint used, out bool bottom)
+// that fit in a single leaf node so a node never mixes child types.
+bool widen(uint ref, uint start, bool top, out uint used, out bool bottom)
 {
    uint lane = gl_LocalInvocationIndex;
-   if (!valid_ref(ref, start))
+   if (!valid_ref(ref, start, top, args.leaf_count))
       return false;
    bottom = !internal(ref) || terminal(ref);
    used = 1u;
@@ -222,41 +274,56 @@ bool widen(uint ref, uint start, out uint used, out bool bottom)
       candidates &= ~(1u << slot);
       uint id = frontier[slot][lane];
       REF(nvk_bvh_box_node) node = REF(nvk_bvh_box_node)(args.bvh + (id & ~3u));
-      for (uint k = 0u; k < 2u; ++k) {
-         uint child = DEREF(node).children[k];
-         uint j = k == 0u ? slot : used;
-         vk_aabb b = DEREF(node).bounds[k];
-         if (!valid_ref(child, start) || !valid_box(b))
+      uint c0 = DEREF(node).children[0];
+      uint c1 = DEREF(node).children[1];
+      bool has_c0 = c0 != NVK_BVH_INVALID_NODE;
+      bool has_c1 = c1 != NVK_BVH_INVALID_NODE;
+      if (!has_c0 && !has_c1)
+         return false;
+      if (has_c0) {
+         vk_aabb b = DEREF(node).bounds[0];
+         if (!valid_ref(c0, start, top, args.leaf_count) || !valid_box(b))
             return false;
-         frontier[j][lane] = child;
-         boxes[j][lane] = b;
-         if (internal(child) && (bottom || !terminal(child)))
-            candidates |= 1u << j;
+         frontier[slot][lane] = c0;
+         boxes[slot][lane] = b;
+         if (internal(c0) && (bottom || !terminal(c0)))
+            candidates |= 1u << slot;
       }
-      ++used;
+      if (has_c1) {
+         uint j = has_c0 ? used : slot;
+         vk_aabb b = DEREF(node).bounds[1];
+         if (!valid_ref(c1, start, top, args.leaf_count) || !valid_box(b))
+            return false;
+         frontier[j][lane] = c1;
+         boxes[j][lane] = b;
+         if (internal(c1) && (bottom || !terminal(c1)))
+            candidates |= 1u << j;
+         if (has_c0)
+            ++used;
+      }
    }
    return !bottom || candidates == 0u;
 }
 
-bool build(uint gid, REF(nvk_bvh_header) h)
+uint build(uint gid, REF(nvk_bvh_header) h)
 {
    bool top = args.is_tlas != 0u;
    uint count = args.leaf_count;
    uint off = DEREF(h).ttu_offset;
    uint src_off = DEREF(h).leaf_nodes_offset;
    uint64_t base = args.bvh + off;
-   if (count == 0u || count > (top ? 12u : 1048576u) ||
+   if (count == 0u || count > 1048576u ||
        count != DEREF(h).ttu_leaf_count || off == 0u || (base & 127ul) != 0ul ||
        src_off < NVK_BVH_ROOT_NODE_OFFSET || src_off > off ||
        off - src_off < count * (top ? SIZEOF(nvk_bvh_instance_node) :
                                       SIZEOF(nvk_bvh_triangle_node)))
-      return false;
-   uint nodes = NVK_TTU_NODE_CAPACITY(count);
-   uint root = top ? 0x680u + ((64u*count + 127u) & ~127u) : 0x380u;
-   uint leaves = top ? 0x600u : root + 128u*nodes;
-   uint bytes = top ? root + 128u : leaves + 128u*count + NVK_TTU_WRAPPER_SIZE;
+      return 0x02u;
+   uint nodes = top ? NVK_TTU_TLAS_NODE_CAPACITY(count) : NVK_TTU_NODE_CAPACITY(count);
+   uint root = top ? (0x680u + ((64u * count + 127u) & ~127u)) : 0x380u;
+   uint leaves = top ? 0x600u : (root + 128u * nodes);
+   uint bytes = top ? (root + 128u * nodes) : (leaves + 128u * count + NVK_TTU_WRAPPER_SIZE);
    if (off > DEREF(h).compacted_size || bytes != DEREF(h).compacted_size - off)
-      return false;
+      return 0x02u;
 
    uint lane = gl_LocalInvocationIndex;
    uint64_t src = args.bvh + src_off;
@@ -264,16 +331,27 @@ bool build(uint gid, REF(nvk_bvh_header) h)
    uint id = 0u, parent = 0u, slot = 15u, first = 0u, used = count;
    bool spatial = count > 12u;
    bool bottom = true;
+   uint active_internal = (src_off - NVK_BVH_ROOT_NODE_OFFSET) / SIZEOF(nvk_bvh_box_node);
+   uint active_leaves = active_internal + 1u;
+   if (spatial && active_internal == 1u) {
+      REF(nvk_bvh_box_node) root_box =
+         REF(nvk_bvh_box_node)(args.bvh + NVK_BVH_ROOT_NODE_OFFSET);
+      if (DEREF(root_box).children[0] == NVK_BVH_INVALID_NODE ||
+          DEREF(root_box).children[1] == NVK_BVH_INVALID_NODE)
+         active_leaves = 1u;
+   }
    if (spatial) {
-      // One count per level, followed by the allocated triangle count.
+      if ((src_off - NVK_BVH_ROOT_NODE_OFFSET) % SIZEOF(nvk_bvh_box_node) != 0u)
+         return 0x02u;
+      if (active_internal == 0u || active_leaves > count)
+         return 0x02u;
+      // One count per level, followed by the allocated leaf count.
       // The host emits a compute barrier between each pair of levels.
       Words counts = Words(args.scratch);
       uint level = args.level;
       if (level == NVK_TTU_CLASSIFY) {
-         if (gid >= count - 1u)
-            return true;
-         if (src_off != NVK_BVH_ROOT_NODE_OFFSET + (count - 1u) * SIZEOF(nvk_bvh_box_node))
-            return false;
+         if (gid >= active_internal)
+            return 0u;
          if (gid == 0u) {
             counts.w[0] = 1u;
             for (uint i = 1u; i <= NVK_TTU_LEVELS; ++i)
@@ -281,119 +359,156 @@ bool build(uint gid, REF(nvk_bvh_header) h)
          }
          bool fits;
          uint ref = NVK_BVH_ROOT_NODE + gid * SIZEOF(nvk_bvh_box_node);
-         if (!fits_block(ref, src_off, fits))
-            return false;
+         if (!fits_block(ref, src_off, top, fits))
+            return 0x08u;
          counts.w[NVK_TTU_LEVELS + 1u + gid] = uint(fits);
-         return true;
+         return 0u;
       }
       uint begin = 0u;
       for (uint i = 0u; i < level; ++i)
          begin += counts.w[i];
       if (level == args.levels) {
-         if (begin > nodes || counts.w[NVK_TTU_LEVELS] != count)
-            return false;
+         if (begin > nodes || counts.w[NVK_TTU_LEVELS] != active_leaves)
+            return 0x10u;
          Words(base).w[0x58/4] = begin;
          DEREF(h).ttu_root = off + root;
-         return true;
+         return 0u;
       }
       uint width = counts.w[level];
       if (gid >= width)
-         return true;
+         return 0u;
       id = begin + gid;
       if (id >= nodes)
-         return false;
+         return 0x08u;
 
       // Each parent reserves contiguous children. Until their dispatch,
       // the first three words of each destination carry its work item.
       uint ref = NVK_BVH_ROOT_NODE;
       if (id != 0u) {
-         Words work = Words(base + root + id*128u);
+         Words work = Words(base + root + id * 128u);
          ref = work.w[0];
          parent = work.w[1];
          slot = work.w[2];
          if (parent >= begin || slot >= 12u)
-            return false;
+            return 0x08u;
       }
-      if (!widen(ref, src_off, used, bottom))
-         return false;
+      if (!widen(ref, src_off, top, used, bottom))
+         return 0x08u;
       if (bottom) {
          first = atomicAdd(counts.w[NVK_TTU_LEVELS], used);
-         if (first + used > count)
-            return false;
+         if (first + used > active_leaves)
+            return 0x08u;
       } else {
          if (level + 1u >= args.levels)
-            return false;
+            return 0x20u;
          first = begin + width + atomicAdd(counts.w[level + 1u], used);
          if (first + used > nodes)
-            return false;
+            return 0x08u;
       }
    }
-   if (id == 0u)
-      clear_header(base, root);
+   if (id == 0u) {
+      if (top && spatial) {
+         clear_header(base, 0x600u);
+         clear_header(base + root - 128u, 128u);
+      } else {
+         clear_header(base, root);
+      }
+   }
 
    vk_aabb b = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+   uint out_j = 0u;
    for (uint j = 0u; j < used; j++) {
-      uint i = first + j;
+      uint i = first + out_j;
       vk_aabb c;
-      if (top) {
-         if (!instance_leaf(src, base, i, c))
-            return false;
+      if (top && bottom) {
+         uint orig_idx = j;
+         if (spatial) {
+            uint child = frontier[j][lane];
+            if (internal(child))
+               return 0x08u;
+            orig_idx = (child - src_off) / SIZEOF(nvk_bvh_instance_node);
+         }
+         uint cmask = 0xffu;
+         bool fo_only = false;
+         uint ierr = 0u;
+         if (!instance_leaf(src, base, i, orig_idx, spatial, c, cmask, fo_only, ierr))
+            return ierr;
+         if (cmask == 0u)
+            continue;
+         if (fo_only)
+            atomicOr(DEREF(h).ttu_invalid, NVK_TTU_FLAG_FORCE_OPAQUE_ONLY);
+         inst_masks[out_j][lane] = cmask;
       } else if (bottom) {
          uint index = j;
          if (spatial) {
             uint child = frontier[j][lane];
             if (internal(child))
-               return false;
+               return 0x08u;
             index = (child - src_off) / SIZEOF(nvk_bvh_triangle_node);
          }
+         bool fo_only = false;
+         bool inactive = false;
          // Keep the original dense leaf index in tri_ref. The hardware
          // block address may change on each refit.
-         if (!triangle(src, blocks + 128u*i, index, c))
-            return false;
+         if (!triangle(src, blocks + 128u * i, index, c, fo_only, inactive))
+            return 0x04u;
+         if (inactive)
+            continue;
+         if (fo_only)
+            atomicOr(DEREF(h).ttu_invalid, NVK_TTU_FLAG_FORCE_OPAQUE_ONLY);
       } else {
-         Words work = Words(base + root + 128u*i);
+         Words work = Words(base + root + 128u * (first + j));
          work.w[0] = frontier[j][lane];
          work.w[1] = id;
          work.w[2] = j;
          c = boxes[j][lane];
       }
-      boxes[j][lane] = c;
+      boxes[out_j][lane] = c;
       b.min = min(b.min, c.min);
       b.max = max(b.max, c.max);
+      out_j++;
    }
+   if (!spatial && out_j == 0u)
+      return 0x04u;
+   used = out_j;
+   if (used == 0u)
+      b = vk_aabb(vec3(0.0), vec3(0.0));
 
    vec3 span = b.max - b.min;
    if (!finite3(span))
-      return false;
+      return 0x02u;
    vec3 scale = max(span, vec3(1e-7)) / 255.0;
    uvec3 e = ((floatBitsToUint(scale) + 0x7fffffu) >> 23) + 8u;
    e = mix(e, uvec3(127u), lessThanEqual(span, vec3(1e-7)));
    if (any(greaterThan(e, uvec3(254u))))
-      return false;
+      return 0x02u;
 
-   vec3 inv = uintBitsToFloat((262u-e) << 23);
-   vec3 step_size = uintBitsToFloat((e-8u) << 23);
-   uint offset = root + 128u*id;
+   vec3 inv = uintBitsToFloat((262u - e) << 23);
+   vec3 step_size = uintBitsToFloat((e - 8u) << 23);
+   uint offset = root + 128u * id;
+   uint leaf_stride = top ? 64u : 128u;
    Words node = Words(base + offset);
    node.w[0] = (top ? 0xa0u : 0x60u) | (e.x << 8) | (e.y << 16) | (e.z << 24);
    DEREF(REF(vec3)(base + offset + 4u)) = b.min;
-   node.w[4] = bottom ? leaves + 128u*first - offset : 0u;
-   node.w[5] = top ? 0xf001ffffu : (slot << 28);
+   node.w[4] = bottom ? (leaves + leaf_stride * first - offset) : 0u;
+   node.w[5] = top ? ((slot << 28) | 0x0001ffffu) : (slot << 28);
    node.w[6] = parent - id;
-   node.w[7] = bottom ? 1u : first - id;
+   node.w[7] = bottom ? 1u : (first - id);
    for (uint j = 0u; j < 12u; j++) {
       uvec2 q = uvec2(0);
       if (j < used) {
          vk_aabb c = boxes[j][lane];
-         vec3 lo = floor((c.min - b.min)*inv);
-         vec3 hi = ceil((c.max - b.min)*inv);
-         lo -= vec3(greaterThan(b.min + lo*step_size, c.min));
-         hi += vec3(lessThan(b.min + hi*step_size, c.max));
+         vec3 lo = floor((c.min - b.min) * inv);
+         vec3 hi = ceil((c.max - b.min) * inv);
+         lo -= vec3(greaterThan(b.min + lo * step_size, c.min));
+         hi += vec3(lessThan(b.min + hi * step_size, c.max));
          if (any(greaterThan(hi, vec3(255.0))) || any(lessThan(lo, vec3(0.0))))
-            return false;
+            return 0x02u;
          uvec3 p = uvec3(lo) | (uvec3(hi) << 8);
+         uint cmask = (top && bottom) ? inst_masks[j][lane] : 0xffu;
+         uint ctype = bottom ? (top ? 0x41000000u : 0x01000000u) : 0u;
          q.x = p.x | (p.y << 16);
-         q.y = p.z | 0xff0000u | (top ? 0x41000000u : bottom ? 0x01000000u : 0u);
+         q.y = p.z | (cmask << 16) | ctype;
       }
       node.w[8u + 2u*j] = q.x;
       node.w[9u + 2u*j] = q.y;
@@ -404,7 +519,7 @@ bool build(uint gid, REF(nvk_bvh_header) h)
          // Hybrid mode sends an object-space ray through one identity leaf.
          uint64_t wrapper = base + bytes - NVK_TTU_WRAPPER_SIZE;
          clear_header(wrapper, NVK_TTU_WRAPPER_SIZE);
-         put_instance(wrapper, 0u, base, mat3x4(1.0), mat3x4(1.0));
+         put_instance(wrapper, 0u, 0u, false, base, mat3x4(1.0), mat3x4(1.0));
          header(wrapper, NVK_TTU_WRAPPER_ROOT, 0x600u, 1u, b, true, 1u);
          Words w = Words(wrapper + NVK_TTU_WRAPPER_ROOT);
          w.w[0] = (node.w[0] & 0xffffff00u) | 0xa0u;
@@ -418,7 +533,7 @@ bool build(uint gid, REF(nvk_bvh_header) h)
       if (!spatial)
          DEREF(h).ttu_root = off + root;
    }
-   return true;
+   return 0u;
 }
 
 void main()
@@ -427,7 +542,10 @@ void main()
    if ((args.level == 0u || args.level == args.levels) && gid != 0u)
       return;
    REF(nvk_bvh_header) h = REF(nvk_bvh_header)(args.bvh);
-   if (atomicLoad(DEREF(h).ttu_invalid, gl_ScopeDevice, gl_StorageSemanticsNone,
-                  gl_SemanticsRelaxed) == 0u && !build(gid, h))
-      atomicOr(DEREF(h).ttu_invalid, 1u);
+   if ((atomicLoad(DEREF(h).ttu_invalid, gl_ScopeDevice, gl_StorageSemanticsNone,
+                   gl_SemanticsRelaxed) & ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) == 0u) {
+      uint err = build(gid, h);
+      if (err != 0u)
+         atomicOr(DEREF(h).ttu_invalid, err);
+   }
 }

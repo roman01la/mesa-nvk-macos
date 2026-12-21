@@ -20,8 +20,14 @@ struct nvk_upload_queue {
    struct nvk_mem_stream stream;
    uint64_t last_time_point;
 
-   uint32_t push_data[4096];
+   uint32_t push_data[16384];
    struct nv_push push;
+
+   uint32_t *last_launch_dma_dw;
+   uint32_t last_launch_dma_val;
+   uint64_t dirty_bloom[256];
+   bool dirty_all;
+   bool disable_pipeline;
 };
 
 VkResult nvk_upload_queue_init(struct nvk_device *dev,

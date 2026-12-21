@@ -20,6 +20,10 @@ EXPLICIT_FILES = [
     "src/nouveau/vulkan/nvk_rt_pipeline.c",
     "src/nouveau/vulkan/nvk_descriptor_set_layout.c",
     "src/nouveau/vulkan/nvk_descriptor_set_layout.h",
+    "src/nouveau/vulkan/nvk_ttu_nir.h",
+    "src/nouveau/vulkan/nvk_ttu_build.h",
+    "src/nouveau/vulkan/bvh/nvk_bvh_defines.h",
+    "src/nouveau/vulkan/bvh/ttu.comp",
 ]
 
 

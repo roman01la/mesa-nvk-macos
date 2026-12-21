@@ -1924,7 +1924,7 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
 #ifdef __APPLE__
    const char *ttu = getenv("NVK_GB205_TTU");
    pdev->gb205_ttu = pdev->info.device_id == 0x2f04 &&
-                     pdev->info.sm == 120 && ttu && strcmp(ttu, "1") == 0;
+                     pdev->info.sm == 120 && !(ttu && strcmp(ttu, "0") == 0);
 #endif
    pdev->debug_flags = instance->debug_flags;
 

@@ -650,7 +650,7 @@ sd_lower_nir(const struct nvk_physical_device *pdev, nir_shader *nir,
 
    NIR_PASS(_, nir, nir_opt_ray_queries);
    NIR_PASS(_, nir, nir_opt_ray_query_ranges);
-   NIR_PASS(_, nir, nvk_nir_lower_ray_queries);
+   NIR_PASS(_, nir, nvk_nir_lower_ray_queries, pdev->gb205_ttu);
 
    if (nvk_use_bindless_cbuf(&pdev->info)) {
       if (nir_has_non_uniform_access(nir, nir_lower_non_uniform_ubo_access))
@@ -746,7 +746,7 @@ handle_compile_spirv_pipeline(int fd, const uint8_t *payload, uint32_t len)
    memset(&fake_pdev, 0, sizeof(fake_pdev));
    fake_pdev.info = req.dev_info;
    fake_pdev.debug_flags = req.debug_flags;
-   (void)req.gb205_ttu;
+   fake_pdev.gb205_ttu = req.gb205_ttu != 0;
    fake_pdev.nak = (struct nak_compiler *)nak;
 
    struct nvk_descriptor_set_layout *desc_layouts[NVK_MAX_SETS] = {0};

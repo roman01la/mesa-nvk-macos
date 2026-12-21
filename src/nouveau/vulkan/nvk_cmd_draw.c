@@ -12,6 +12,119 @@
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
 #include "nvk_shader.h"
+#ifdef __APPLE__
+#include "nvk_descriptor_set.h"
+#include "nvk_descriptor_table.h"
+extern const char *nvkmd_nvgpu_classify_va(struct nvkmd_dev *dev, uint64_t va);
+extern void nvkmd_nvgpu_diag_dump_mem(const char *tag);
+
+struct nvk_depth_diag_state {
+   bool active;
+   uint32_t pass_idx;
+   uint32_t w, h, color_atts;
+   uint32_t draws, indirect_draws;
+   uint64_t direct_verts, direct_indices;
+   uint32_t stage_mask;
+   uint32_t vs_slm, vs_gprs, vs_code;
+   uint32_t fs_slm, fs_gprs, fs_code;
+   uint32_t gs_slm, gs_gprs;
+   uint32_t tcs_slm, tes_slm;
+   uint32_t vb_vram, vb_bar1, vb_gart, vb_unk;
+   uint32_t ib_vram, ib_bar1, ib_gart, ib_unk;
+   uint32_t ds_vram, ds_bar1, ds_gart, ds_unk;
+   uint64_t va_cache_addr[16];
+   const char *va_cache_cls[16];
+   uint32_t va_cache_count;
+   uint64_t ib_addr;
+   uint64_t vb_addr[32];
+   uint32_t vb_seen_mask;
+};
+
+static int s_diag_depth_draw = -1;
+static inline bool diag_depth_draw_on(void) {
+   if (s_diag_depth_draw < 0) {
+      const char *v = getenv("NVK_DIAG_DEPTH");
+      s_diag_depth_draw = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_diag_depth_draw != 0;
+}
+
+static _Thread_local struct nvk_depth_diag_state tl_dd;
+static uint32_t g_dd_seen;
+
+static const char *dd_classify_cached(struct nvk_device *dev, uint64_t va) {
+   const uint64_t page = va & ~0xFFFFULL;
+   for (uint32_t i = 0; i < tl_dd.va_cache_count; i++) {
+      if (tl_dd.va_cache_addr[i] == page)
+         return tl_dd.va_cache_cls[i];
+   }
+   const char *cls = nvkmd_nvgpu_classify_va(dev->nvkmd, va);
+   const uint32_t slot = (tl_dd.va_cache_count < 16)
+      ? tl_dd.va_cache_count++
+      : (uint32_t)((page >> 16) & 15u);
+   tl_dd.va_cache_addr[slot] = page;
+   tl_dd.va_cache_cls[slot] = cls;
+   return cls;
+}
+
+static void dd_tally(const char *loc, uint32_t *v, uint32_t *b, uint32_t *g, uint32_t *u) {
+   if (loc[0] == 'V') (*v)++;
+   else if (loc[0] == 'B') (*b)++;
+   else if (loc[0] == 'G') (*g)++;
+   else (*u)++;
+}
+
+static void dd_record_draw(struct nvk_cmd_buffer *cmd, bool is_indexed, bool is_indirect,
+                           uint64_t count, uint64_t instances) {
+   if (!diag_depth_draw_on() || !tl_dd.active) return;
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   if (is_indirect) tl_dd.indirect_draws++;
+   else {
+      tl_dd.draws++;
+      if (is_indexed) tl_dd.direct_indices += count * instances;
+      else tl_dd.direct_verts += count * instances;
+   }
+   for (int s = 0; s <= MESA_SHADER_FRAGMENT; s++) {
+      struct nvk_shader *sh = cmd->state.gfx.shaders[s];
+      if (!sh) continue;
+      tl_dd.stage_mask |= (1u << s);
+      if (s == MESA_SHADER_VERTEX) {
+         tl_dd.vs_slm = MAX2(tl_dd.vs_slm, sh->info.slm_size);
+         tl_dd.vs_gprs = MAX2(tl_dd.vs_gprs, sh->info.num_gprs);
+         tl_dd.vs_code = MAX2(tl_dd.vs_code, sh->code_size);
+      } else if (s == MESA_SHADER_FRAGMENT) {
+         tl_dd.fs_slm = MAX2(tl_dd.fs_slm, sh->info.slm_size);
+         tl_dd.fs_gprs = MAX2(tl_dd.fs_gprs, sh->info.num_gprs);
+         tl_dd.fs_code = MAX2(tl_dd.fs_code, sh->code_size);
+      } else if (s == MESA_SHADER_GEOMETRY) {
+         tl_dd.gs_slm = MAX2(tl_dd.gs_slm, sh->info.slm_size);
+         tl_dd.gs_gprs = MAX2(tl_dd.gs_gprs, sh->info.num_gprs);
+      } else if (s == MESA_SHADER_TESS_CTRL) {
+         tl_dd.tcs_slm = MAX2(tl_dd.tcs_slm, sh->info.slm_size);
+      } else if (s == MESA_SHADER_TESS_EVAL) {
+         tl_dd.tes_slm = MAX2(tl_dd.tes_slm, sh->info.slm_size);
+      }
+   }
+   for (uint32_t i = 0; i < 32; i++) {
+      if (tl_dd.vb_seen_mask & (1u << i)) {
+         if (tl_dd.vb_addr[i])
+            dd_tally(dd_classify_cached(dev, tl_dd.vb_addr[i]),
+                     &tl_dd.vb_vram, &tl_dd.vb_bar1, &tl_dd.vb_gart, &tl_dd.vb_unk);
+      }
+   }
+   if (is_indexed && tl_dd.ib_addr) {
+      dd_tally(dd_classify_cached(dev, tl_dd.ib_addr),
+               &tl_dd.ib_vram, &tl_dd.ib_bar1, &tl_dd.ib_gart, &tl_dd.ib_unk);
+   }
+   for (uint32_t i = 0; i < NVK_MAX_SETS; i++) {
+      struct nvk_descriptor_set_binding *b = &cmd->state.gfx.descriptors.sets[i];
+      if (b->type == NVK_DESCRIPTOR_SET_TYPE_SET && b->set && b->set->pool && b->set->pool->mem) {
+         dd_tally(dd_classify_cached(dev, b->set->pool->mem->va->addr + b->set->mem_offset_B),
+                  &tl_dd.ds_vram, &tl_dd.ds_bar1, &tl_dd.ds_gart, &tl_dd.ds_unk);
+      }
+   }
+}
+#endif
 
 #include "util/bitpack_helpers.h"
 #include "util/compiler.h"
@@ -1176,6 +1289,29 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
+#ifdef __APPLE__
+   if (diag_depth_draw_on()) {
+      memset(&tl_dd, 0, offsetof(struct nvk_depth_diag_state, ib_addr));
+      const bool is_depth_pass =
+         !pRenderingInfo->colorAttachmentCount &&
+         pRenderingInfo->pDepthAttachment &&
+         pRenderingInfo->pDepthAttachment->imageView &&
+         pRenderingInfo->renderArea.extent.width >= 2048;
+      const bool is_color_pass =
+         pRenderingInfo->colorAttachmentCount >= 1 &&
+         pRenderingInfo->renderArea.extent.width >= 1280;
+      if (is_depth_pass || is_color_pass) {
+         uint32_t idx = __atomic_fetch_add(&g_dd_seen, 1, __ATOMIC_RELAXED);
+         if (idx < 30 || (idx % 200) == 0) {
+            tl_dd.active = true;
+            tl_dd.pass_idx = idx;
+            tl_dd.w = pRenderingInfo->renderArea.extent.width;
+            tl_dd.h = pRenderingInfo->renderArea.extent.height;
+            tl_dd.color_atts = pRenderingInfo->colorAttachmentCount;
+         }
+      }
+   }
+#endif
 
    memset(render, 0, sizeof(*render));
 
@@ -1793,6 +1929,42 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
 
    struct nvk_zcull_plane* zcull_plane = nvk_get_zcull_plane(render);
+#ifdef __APPLE__
+   if (diag_depth_draw_on() && tl_dd.active) {
+      uint32_t n = tl_dd.pass_idx;
+      struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+      uint64_t up_va = cmd->upload_mem ? cmd->upload_mem->mem->va->addr : 0;
+      uint64_t pb_va = cmd->push_mem ? cmd->push_mem->mem->va->addr : 0;
+      uint64_t img_va = dev->images.arena.mem_count ? dev->images.arena.mem[0].mem->va->addr : 0;
+      uint64_t smp_va = dev->samplers.arena.mem_count ? dev->samplers.arena.mem[0].mem->va->addr : 0;
+      uint64_t z_va = (render->depth_att.iview && render->depth_att.iview->vk.image)
+         ? ((struct nvk_image *)render->depth_att.iview->vk.image)->planes[0].addr : 0;
+      fprintf(stderr,
+              "[depth-diag #%u] %ux%u col=%u draws=%u ind=%u verts=%llu idx=%llu stages=0x%x "
+              "vs(slm=%u gpr=%u code=%u) fs(slm=%u gpr=%u code=%u) gs(slm=%u gpr=%u) "
+              "tcs_slm=%u tes_slm=%u "
+              "vb(V=%u B=%u G=%u ?=%u) ib(V=%u B=%u G=%u ?=%u) ds(V=%u B=%u G=%u ?=%u) "
+              "up=%s pb=%s img=%s smp=%s z=%s\n",
+              n, tl_dd.w, tl_dd.h, tl_dd.color_atts, tl_dd.draws, tl_dd.indirect_draws,
+              (unsigned long long)tl_dd.direct_verts, (unsigned long long)tl_dd.direct_indices,
+              tl_dd.stage_mask,
+              tl_dd.vs_slm, tl_dd.vs_gprs, tl_dd.vs_code,
+              tl_dd.fs_slm, tl_dd.fs_gprs, tl_dd.fs_code,
+              tl_dd.gs_slm, tl_dd.gs_gprs, tl_dd.tcs_slm, tl_dd.tes_slm,
+              tl_dd.vb_vram, tl_dd.vb_bar1, tl_dd.vb_gart, tl_dd.vb_unk,
+              tl_dd.ib_vram, tl_dd.ib_bar1, tl_dd.ib_gart, tl_dd.ib_unk,
+              tl_dd.ds_vram, tl_dd.ds_bar1, tl_dd.ds_gart, tl_dd.ds_unk,
+              nvkmd_nvgpu_classify_va(dev->nvkmd, up_va),
+              nvkmd_nvgpu_classify_va(dev->nvkmd, pb_va),
+              nvkmd_nvgpu_classify_va(dev->nvkmd, img_va),
+              nvkmd_nvgpu_classify_va(dev->nvkmd, smp_va),
+              nvkmd_nvgpu_classify_va(dev->nvkmd, z_va));
+      if (n == 0 || n == 20 || (n % 200) == 0)
+         nvkmd_nvgpu_diag_dump_mem("depth");
+      fflush(stderr);
+      tl_dd.active = false;
+   }
+#endif
    if (zcull_plane &&
        render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE) {
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
@@ -4561,6 +4733,9 @@ nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    const VkDeviceAddressRangeKHR addr_range = pInfo->addressRange;
+#ifdef __APPLE__
+   if (diag_depth_draw_on()) tl_dd.ib_addr = addr_range.address;
+#endif
 
    /* From the Vulkan 1.4.348 spec, vkCmdSetPrimitiveRestartIndexEXT():
     *
@@ -4727,6 +4902,12 @@ nvk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
       };
 
       nvk_cmd_bind_vertex_buffer(cmd, idx, addr_range);
+#ifdef __APPLE__
+      if (diag_depth_draw_on() && idx < 32) {
+         tl_dd.vb_addr[idx] = addr_range.address;
+         tl_dd.vb_seen_mask |= (1u << idx);
+      }
+#endif
    }
 }
 
@@ -4969,6 +5150,9 @@ nvk_CmdDraw(VkCommandBuffer commandBuffer,
       return;
 
    nvk_cmd_flush_gfx_state(cmd);
+#ifdef __APPLE__
+   dd_record_draw(cmd, false, false, vertexCount, instanceCount);
+#endif
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
@@ -5147,6 +5331,9 @@ nvk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
       return;
 
    nvk_cmd_flush_gfx_state(cmd);
+#ifdef __APPLE__
+   dd_record_draw(cmd, true, false, indexCount, instanceCount);
+#endif
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED));
@@ -5259,6 +5446,9 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
    }
 
    nvk_cmd_flush_gfx_state(cmd);
+#ifdef __APPLE__
+   dd_record_draw(cmd, false, true, pInfo->drawCount, 1);
+#endif
 
    if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
@@ -5367,6 +5557,9 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
    }
 
    nvk_cmd_flush_gfx_state(cmd);
+#ifdef __APPLE__
+   dd_record_draw(cmd, true, true, pInfo->drawCount, 1);
+#endif
 
    if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
@@ -5506,6 +5699,9 @@ nvk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
    assert(nvk_cmd_buffer_3d_cls(cmd) >= TURING_A);
 
    nvk_cmd_flush_gfx_state(cmd);
+#ifdef __APPLE__
+   dd_record_draw(cmd, true, true, pInfo->maxDrawCount, 1);
+#endif
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT_COUNT));

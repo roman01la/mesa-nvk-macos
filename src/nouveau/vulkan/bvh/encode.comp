@@ -93,8 +93,9 @@ void main(void)
                               NVK_BVH_NODE_PREFETCH_SIZE;
       DEREF(hdr).ttu_offset = args.ttu_offset;
       DEREF(hdr).ttu_root = 0u;
-      DEREF(hdr).ttu_invalid =
-         uint(args.ttu_offset == 0u || DEREF(args.header).active_leaf_count != leaf_count);
+      uint32_t active_leaves = DEREF(args.header).active_leaf_count;
+      bool active_ok = (active_leaves >= 1u && active_leaves <= leaf_count);
+      DEREF(hdr).ttu_invalid = uint(args.ttu_offset == 0u || !active_ok);
       DEREF(hdr).ttu_leaf_count = leaf_count;
       if (args.ttu_offset != 0u)
          compact_size = args.output_bvh_size;

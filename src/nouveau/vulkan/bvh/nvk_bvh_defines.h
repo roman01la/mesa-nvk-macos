@@ -87,7 +87,9 @@ struct nvk_bvh_header {
  * words in one retired 2*N word sort buffer. */
 #define NVK_TTU_LEVELS 11u
 #define NVK_TTU_CLASSIFY 0xffffffffu
-#define NVK_TTU_NODE_CAPACITY(n) ((n) <= 12u ? 1u : (((n) + 3u) / 4u + 12u))
+#define NVK_TTU_FLAG_FORCE_OPAQUE_ONLY (1u << 31)
+#define NVK_TTU_NODE_CAPACITY(n) ((n) <= 12u ? 1u : (((n) + 1u) / 2u + 12u))
+#define NVK_TTU_TLAS_NODE_CAPACITY(n) ((n) <= 12u ? 1u : ((n) + 12u))
 
 struct nvk_ttu_args {
    VOID_REF bvh;

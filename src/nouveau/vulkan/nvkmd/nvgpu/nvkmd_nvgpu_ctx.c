@@ -522,6 +522,9 @@ nvkmd_nvgpu_create_ctx(struct nvkmd_dev *_dev,
    if (mask == 0)
       return vk_error(log_obj, VK_ERROR_INITIALIZATION_FAILED);
 
+   if (engines & NVKMD_ENGINE_NO_L2_COH)
+      mask |= NVGPU_VK_CHAN_FLAG_NO_L2_COH;
+
    struct nvkmd_nvgpu_exec_ctx *ctx = CALLOC_STRUCT(nvkmd_nvgpu_exec_ctx);
    if (ctx == NULL)
       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);

@@ -26,6 +26,9 @@
 #include "clb097.h"
 
 #ifdef __APPLE__
+#define NVK_DESC_POOL_CHUNK_SHIFT 10u
+#define NVK_DESC_POOL_CHUNK_B (1ULL << NVK_DESC_POOL_CHUNK_SHIFT)
+
 static bool
 nvk_vram_desc_pools_enabled(const struct nvk_physical_device *pdev)
 {
@@ -33,6 +36,13 @@ nvk_vram_desc_pools_enabled(const struct nvk_physical_device *pdev)
        pdev->info.bar_size_B >= pdev->info.vram_size_B)
       return false;
    const char *env = getenv("NVK_VRAM_DESC_POOLS");
+   return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+static bool
+nvk_vram_desc_coalesce_enabled(void)
+{
+   const char *env = getenv("NVK_VRAM_DESC_COALESCE");
    return !(env && env[0] == '0' && env[1] == '\0');
 }
 #endif
@@ -111,16 +121,33 @@ nvk_descriptor_writer_finish(struct nvk_descriptor_writer *w)
    if (w->set != NULL && w->set->pool->mem != NULL &&
        w->dirty_start < w->dirty_end) {
       if (w->set->pool->mem->map == NULL) {
-         /* VRAM-backed descriptor pool with host shadow: upload dirty range
-          * via Copy Engine so GPU shader reads stay on GDDR7 VRAM. */
+         /* VRAM-backed descriptor pool with host shadow: mark 1 KB dirty chunks
+          * and coalesce uploads on vkQueueSubmit (fallback to direct upload). */
          uint32_t start = ROUND_DOWN_TO(w->dirty_start, 4);
          uint32_t end = MIN2(align(w->dirty_end, 4), w->set->size_B);
          if (end > start) {
-            nvk_upload_queue_upload(w->dev, &w->dev->upload,
-                                    w->set->pool->mem->va->addr +
-                                    w->set->mem_offset_B + start,
-                                    (const char *)w->set->map + start,
-                                    end - start);
+#ifdef __APPLE__
+            if (w->set->pool->dirty_bits != NULL) {
+               struct nvk_descriptor_pool *pool = w->set->pool;
+               const uint64_t off_start = w->set->mem_offset_B + start;
+               const uint64_t off_end = w->set->mem_offset_B + end;
+               const uint32_t c0 = (uint32_t)(off_start >> NVK_DESC_POOL_CHUNK_SHIFT);
+               const uint32_t c1 = (uint32_t)((off_end - 1) >> NVK_DESC_POOL_CHUNK_SHIFT);
+               for (uint32_t c = c0; c <= c1 && c < pool->dirty_chunks; c++) {
+                  __atomic_fetch_or(&pool->dirty_bits[c >> 6],
+                                    1ULL << (c & 63u), __ATOMIC_RELEASE);
+               }
+               if (__atomic_exchange_n(&pool->has_dirty, 1, __ATOMIC_ACQ_REL) == 0)
+                  __atomic_fetch_add(&w->dev->vram_desc_dirty_total, 1, __ATOMIC_RELEASE);
+            } else
+#endif
+            {
+               nvk_upload_queue_upload(w->dev, &w->dev->upload,
+                                       w->set->pool->mem->va->addr +
+                                       w->set->mem_offset_B + start,
+                                       (const char *)w->set->map + start,
+                                       end - start);
+            }
          }
       } else {
          /* Our flush needs to be aligned */
@@ -693,6 +720,16 @@ nvk_destroy_descriptor_pool(struct nvk_device *dev,
 
    util_vma_heap_finish(&pool->heap);
 
+#ifdef __APPLE__
+   if (pool->dirty_bits != NULL) {
+      simple_mtx_lock(&dev->vram_desc_pools_mtx);
+      list_del(&pool->vram_pool_link);
+      simple_mtx_unlock(&dev->vram_desc_pools_mtx);
+      vk_free2(&dev->vk.alloc, pAllocator, pool->dirty_bits);
+      pool->dirty_bits = NULL;
+   }
+#endif
+
    if (pool->mem != NULL) {
       if (pool->mem->map == NULL)
          nvk_upload_queue_sync(dev, &dev->upload);
@@ -731,6 +768,9 @@ nvk_CreateDescriptorPool(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    list_inithead(&pool->sets);
+#ifdef __APPLE__
+   list_inithead(&pool->vram_pool_link);
+#endif
 
    const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
       vk_find_struct_const(pCreateInfo->pNext,
@@ -801,6 +841,25 @@ nvk_CreateDescriptorPool(VkDevice _device,
             if (pool->host_mem == NULL) {
                nvk_destroy_descriptor_pool(dev, pAllocator, pool);
                return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+
+            if (nvk_vram_desc_coalesce_enabled()) {
+               const uint32_t dirty_chunks =
+                  (uint32_t)((mem_size + NVK_DESC_POOL_CHUNK_B - 1) >> NVK_DESC_POOL_CHUNK_SHIFT);
+               const uint32_t dirty_words = (dirty_chunks + 63u) >> 6;
+               pool->dirty_bits = vk_zalloc2(&dev->vk.alloc, pAllocator,
+                                             (size_t)dirty_words * sizeof(uint64_t),
+                                             8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+               if (pool->dirty_bits == NULL) {
+                  nvk_destroy_descriptor_pool(dev, pAllocator, pool);
+                  return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+               }
+               pool->dirty_chunks = dirty_chunks;
+               pool->dirty_words = dirty_words;
+               pool->has_dirty = 0;
+               simple_mtx_lock(&dev->vram_desc_pools_mtx);
+               list_addtail(&pool->vram_pool_link, &dev->vram_desc_pools);
+               simple_mtx_unlock(&dev->vram_desc_pools_mtx);
             }
 
             result = nvk_upload_queue_fill(dev, &dev->upload,
@@ -1316,3 +1375,90 @@ nvk_GetDescriptorEXT(VkDevice _device,
       UNREACHABLE("Unknown descriptor type");
    }
 }
+
+#ifdef __APPLE__
+VkResult
+nvk_device_flush_vram_desc_pools(struct nvk_device *dev)
+{
+   if (__atomic_load_n(&dev->vram_desc_dirty_total, __ATOMIC_SEQ_CST) == 0 &&
+       __atomic_load_n(&dev->vram_desc_flush_in_flight, __ATOMIC_SEQ_CST) == 0)
+      return VK_SUCCESS;
+
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&dev->vram_desc_pools_mtx);
+   __atomic_fetch_add(&dev->vram_desc_flush_in_flight, 1, __ATOMIC_SEQ_CST);
+   __atomic_exchange_n(&dev->vram_desc_dirty_total, 0, __ATOMIC_SEQ_CST);
+
+   list_for_each_entry(struct nvk_descriptor_pool, pool,
+                       &dev->vram_desc_pools, vram_pool_link) {
+      if (__atomic_exchange_n(&pool->has_dirty, 0, __ATOMIC_ACQ_REL) == 0)
+         continue;
+
+      uint32_t run_start = UINT32_MAX;
+      uint32_t run_end = 0;
+      for (uint32_t w = 0; w < pool->dirty_words; w++) {
+         uint64_t bits = __atomic_exchange_n(&pool->dirty_bits[w], 0, __ATOMIC_ACQ_REL);
+         if (bits == 0) {
+            if (run_start < run_end) {
+               const uint64_t off = (uint64_t)run_start << NVK_DESC_POOL_CHUNK_SHIFT;
+               const uint64_t end = MIN2(pool->mem_size_B,
+                                         (uint64_t)run_end << NVK_DESC_POOL_CHUNK_SHIFT);
+               result = nvk_upload_queue_upload(dev, &dev->upload,
+                                                pool->mem->va->addr + off,
+                                                (const char *)pool->host_mem + off,
+                                                end - off);
+               if (result != VK_SUCCESS)
+                  goto out;
+               run_start = UINT32_MAX;
+               run_end = 0;
+            }
+            continue;
+         }
+
+         const uint32_t base = w << 6;
+         while (bits) {
+            const uint32_t b = (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            const uint32_t c = base + b;
+            if (c >= pool->dirty_chunks)
+               break;
+            if (run_start == UINT32_MAX) {
+               run_start = c;
+               run_end = c + 1;
+            } else if (c == run_end) {
+               run_end = c + 1;
+            } else {
+               const uint64_t off = (uint64_t)run_start << NVK_DESC_POOL_CHUNK_SHIFT;
+               const uint64_t end = MIN2(pool->mem_size_B,
+                                         (uint64_t)run_end << NVK_DESC_POOL_CHUNK_SHIFT);
+               result = nvk_upload_queue_upload(dev, &dev->upload,
+                                                pool->mem->va->addr + off,
+                                                (const char *)pool->host_mem + off,
+                                                end - off);
+               if (result != VK_SUCCESS)
+                  goto out;
+               run_start = c;
+               run_end = c + 1;
+            }
+         }
+      }
+
+      if (run_start < run_end) {
+         const uint64_t off = (uint64_t)run_start << NVK_DESC_POOL_CHUNK_SHIFT;
+         const uint64_t end = MIN2(pool->mem_size_B,
+                                   (uint64_t)run_end << NVK_DESC_POOL_CHUNK_SHIFT);
+         result = nvk_upload_queue_upload(dev, &dev->upload,
+                                          pool->mem->va->addr + off,
+                                          (const char *)pool->host_mem + off,
+                                          end - off);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
+   }
+
+out:
+   __atomic_fetch_sub(&dev->vram_desc_flush_in_flight, 1, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&dev->vram_desc_pools_mtx);
+   return result;
+}
+#endif

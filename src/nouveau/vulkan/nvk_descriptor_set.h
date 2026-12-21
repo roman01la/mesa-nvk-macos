@@ -28,6 +28,13 @@ struct nvk_descriptor_pool {
    struct nvkmd_mem *mem;
    void *host_mem;
    struct util_vma_heap heap;
+#ifdef __APPLE__
+   struct list_head vram_pool_link;
+   uint64_t *dirty_bits;
+   uint32_t dirty_words;
+   uint32_t dirty_chunks;
+   uint32_t has_dirty;
+#endif
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_descriptor_pool, base, VkDescriptorPool,

@@ -111,6 +111,9 @@ enum nvkmd_engines {
    NVKMD_ENGINE_VDEC    = 1 << 6,
    NVKMD_ENGINE_VENC    = 1 << 7,
    NVKMD_ENGINE_OFA     = 1 << 8,
+
+   /** Channel only accesses uncached-coherent GART and/or VRAM; skip L2 coh ops. */
+   NVKMD_ENGINE_NO_L2_COH = 1 << 16,
 };
 
 enum nvkmd_bind_op {

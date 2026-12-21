@@ -489,6 +489,10 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
                                                dev);
       if (result != VK_SUCCESS)
          return result;
+
+      result = nvk_device_flush_vram_desc_pools(dev);
+      if (result != VK_SUCCESS)
+         return result;
 #endif
 
       uint64_t upload_time_point;
@@ -681,8 +685,16 @@ nvk_queue_create(struct nvk_device *dev,
       queue->engines |= NVKMD_ENGINE_VENC;
 
    if (queue->engines) {
+      enum nvkmd_engines ctx_engines = queue->engines;
+#ifdef __APPLE__
+      /* Private WSI blit queue (index_in_family >= queue_count) only blits
+       * VRAM swapchain images -> uncached coherent (PCF=0x19) Metal staging buffers. */
+      if (index_in_family >= queue_family->queue_count &&
+          queue->engines == NVKMD_ENGINE_COPY)
+         ctx_engines |= NVKMD_ENGINE_NO_L2_COH;
+#endif
       result = nvkmd_dev_create_ctx(dev->nvkmd, &dev->vk.base,
-                                    queue->engines, &queue->exec_ctx);
+                                    ctx_engines, &queue->exec_ctx);
       if (result != VK_SUCCESS)
          goto fail_init;
 

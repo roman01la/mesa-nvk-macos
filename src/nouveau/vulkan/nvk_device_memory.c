@@ -219,20 +219,20 @@ nvk_AllocateMemory(VkDevice device,
       nvk_memory_type_flags(type, handle_types, pinned_to_vram);
 
 #ifdef __APPLE__
-   /* Enable GPU L2 caching (PCF=0x18) for non-shared, non-dedicated-image
+   /* Enable GPU L2 caching (PCF=0x18) for non-shared, non-WSI, non-dedicated-image
     * host-visible allocations (e.g. VKD3D-Proton UPLOAD dynamic VBs/CBs/
-    * descriptor heaps). Dedicated VkImages (including Metal WSI swapchains)
+    * descriptor heaps). Dedicated VkImages (including Metal WSI swapchains),
+    * Metal WSI blit staging buffers (VkBuffer with WSI_MEMORY_ALLOCATE_INFO_MESA),
     * and exported/imported shared buffers stay uncached coherent (PCF=0x19). */
    const struct wsi_memory_allocate_info *wsi_info =
       vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
-   if ((flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
+   if (wsi_info == NULL && (flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
        !(dedicated_info && dedicated_info->image != VK_NULL_HANDLE)) {
       flags |= NVKMD_MEM_GART_CACHED;
       /* Allow VRAM-backed host-shadowed overflow ONLY for non-HOST_CACHED,
        * non-WSI UPLOAD allocations so GPU->CPU READBACK & Metal WSI staging
        * buffers always stay in real zero-copy DART GART. */
-      if (wsi_info == NULL &&
-          (flags & NVKMD_MEM_CAN_MAP) &&
+      if ((flags & NVKMD_MEM_CAN_MAP) &&
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
          flags |= NVKMD_MEM_ALLOW_VRAM_SHADOW;
       }

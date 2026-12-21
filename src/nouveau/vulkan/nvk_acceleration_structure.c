@@ -18,6 +18,57 @@
 #include "vk_util.h"
 #include "bvh/nvk_bvh_defines.h"
 
+#ifdef __APPLE__
+#include <stdio.h>
+#include <stdlib.h>
+
+extern const char *nvkmd_nvgpu_classify_va(struct nvkmd_dev *dev, uint64_t va);
+
+static int s_diag_as = -1;
+static inline bool diag_as_on(void) {
+   if (s_diag_as < 0) {
+      const char *v = getenv("NVK_DIAG_COMPUTE");
+      s_diag_as = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_diag_as != 0;
+}
+static uint64_t g_as_total;
+static uint64_t g_tlas_cnt, g_tlas_max_leaves, g_tlas_ttu_ok, g_tlas_refit;
+static uint64_t g_blas_cnt, g_blas_max_leaves, g_blas_ttu_ok, g_blas_non_opaque, g_blas_refit, g_blas_too_small, g_as_copy_cnt;
+static simple_mtx_t g_diag_as_mtx = SIMPLE_MTX_INITIALIZER;
+
+void
+nvk_as_diag_flush(struct nvk_device *dev, bool force)
+{
+   if (!dev || !dev->diag_as_mem || !dev->diag_as_mem->map)
+      return;
+   simple_mtx_lock(&g_diag_as_mtx);
+   while (dev->diag_as_printed < dev->diag_as_slots) {
+      uint32_t i = dev->diag_as_printed;
+      const struct nvk_bvh_header *h =
+         (const struct nvk_bvh_header *)((const uint8_t *)dev->diag_as_mem->map + i * 64u);
+      if (h->compacted_size == 0u && !force)
+         break;
+      uint32_t active_int = 0u;
+      if (h->leaf_nodes_offset >= NVK_BVH_ROOT_NODE_OFFSET)
+         active_int = (h->leaf_nodes_offset - NVK_BVH_ROOT_NODE_OFFSET) /
+                      sizeof(struct nvk_bvh_box_node);
+      const char *kind = dev->diag_as_meta[i].is_tlas ? "TLAS" : "BLAS";
+      const char *rf = dev->diag_as_meta[i].is_refit ? ":refit" : "";
+      fprintf(stderr,
+              "[as-hdr #%u] %s%s leaves=%u active_int=%u ttu_off=%u ttu_root=%u "
+              "ttu_inv=0x%x va=0x%llx\n",
+              i, kind, rf,
+              dev->diag_as_meta[i].leaves, active_int,
+              h->ttu_offset, h->ttu_root, h->ttu_invalid,
+              (unsigned long long)dev->diag_as_meta[i].va);
+      fflush(stderr);
+      dev->diag_as_printed++;
+   }
+   simple_mtx_unlock(&g_diag_as_mtx);
+}
+#endif
+
 static const uint32_t nvk_bvh_ttu_spv[] = {
 #include "bvh/ttu.spv.h"
 };
@@ -55,7 +106,11 @@ nvk_bvh_end(struct nvk_cmd_buffer *cmd, const struct nvk_compute_state *save)
 }
 
 static_assert(sizeof(struct nvk_bvh_header) == NVK_BVH_ROOT_NODE_OFFSET, "root offset");
+static_assert(offsetof(struct nvk_bvh_header, ttu_offset) == 40, "copy.comp ttu_offset");
 static_assert(offsetof(struct nvk_bvh_header, ttu_root) == 44, "TTU publication");
+static_assert(offsetof(struct nvk_bvh_header, ttu_invalid) == 48, "copy.comp ttu_invalid");
+static_assert(NVK_TTU_WRAPPER_SIZE == 0x780u, "copy.comp wrapper size");
+static_assert(NVK_TTU_FLAG_FORCE_OPAQUE_ONLY == (1u << 31), "copy.comp flag");
 static_assert(sizeof(struct nvk_ttu_args) == 32, "TTU push layout");
 static_assert(sizeof(struct nvk_omm_args) == 96, "omm.comp push layout");
 static_assert(sizeof(struct nvk_bvh_triangle_node) == 48, "OMM triangle layout");
@@ -258,6 +313,70 @@ nvk_as_encode(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
       const struct nvk_physical_device *pdev = nvk_device_physical(nvk_cmd_buffer_device(cmd));
       struct nvk_ttu_layout ttu = nvk_ttu_destination(pdev->gb205_ttu, state, dst);
+#ifdef __APPLE__
+      if (diag_as_on()) {
+         const bool is_tlas = (geom_type == VK_GEOMETRY_TYPE_INSTANCES_KHR);
+         const bool is_refit = (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_REFIT);
+         const bool elig = nvk_ttu_eligible(state->build_info);
+         const uint64_t out_va = vk_acceleration_structure_get_va(dst);
+         if (is_tlas) {
+            uint64_t tc = __atomic_fetch_add(&g_tlas_cnt, 1u, __ATOMIC_RELAXED);
+            uint64_t prev_max = __atomic_load_n(&g_tlas_max_leaves, __ATOMIC_RELAXED);
+            while (state->leaf_node_count > prev_max &&
+                   !__atomic_compare_exchange_n(&g_tlas_max_leaves, &prev_max,
+                                                state->leaf_node_count, false,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            if (ttu.offset) __atomic_fetch_add(&g_tlas_ttu_ok, 1u, __ATOMIC_RELAXED);
+            if (is_refit) __atomic_fetch_add(&g_tlas_refit, 1u, __ATOMIC_RELAXED);
+            if (tc < 5u) {
+               struct nvk_device *ndev = nvk_cmd_buffer_device(cmd);
+               fprintf(stderr,
+                       "[as-diag:TLAS #%llu] leaves=%u dst_sz=%llu ttu_sz=%u off=%u "
+                       "lvl=%u nodes=%u elig=%d refit=%d va=0x%llx(%s)\n",
+                       (unsigned long long)tc, state->leaf_node_count,
+                       (unsigned long long)dst->size, ttu.size, ttu.offset,
+                       ttu.levels, ttu.nodes, (int)elig, (int)is_refit,
+                       (unsigned long long)out_va,
+                       nvkmd_nvgpu_classify_va(ndev->nvkmd, out_va));
+               fflush(stderr);
+            }
+         } else {
+            __atomic_fetch_add(&g_blas_cnt, 1u, __ATOMIC_RELAXED);
+            uint64_t prev_max = __atomic_load_n(&g_blas_max_leaves, __ATOMIC_RELAXED);
+            while (state->leaf_node_count > prev_max &&
+                   !__atomic_compare_exchange_n(&g_blas_max_leaves, &prev_max,
+                                                state->leaf_node_count, false,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            if (ttu.offset) {
+               __atomic_fetch_add(&g_blas_ttu_ok, 1u, __ATOMIC_RELAXED);
+            } else {
+               struct nvk_ttu_layout raw = nvk_ttu_layout(pdev->gb205_ttu, geom_type, state->leaf_node_count);
+               if (!elig) __atomic_fetch_add(&g_blas_non_opaque, 1u, __ATOMIC_RELAXED);
+               else if (raw.offset && raw.size > dst->size) __atomic_fetch_add(&g_blas_too_small, 1u, __ATOMIC_RELAXED);
+            }
+            if (is_refit) __atomic_fetch_add(&g_blas_refit, 1u, __ATOMIC_RELAXED);
+         }
+         uint64_t tot = __atomic_add_fetch(&g_as_total, 1u, __ATOMIC_RELAXED);
+         if ((tot % 500u) == 0u) {
+            fprintf(stderr,
+                    "[as-diag:sum tot=%llu] TLAS(cnt=%llu max=%llu ttu=%llu refit=%llu) "
+                    "BLAS(cnt=%llu max=%llu ttu=%llu non_op=%llu small=%llu refit=%llu) copy=%llu\n",
+                    (unsigned long long)tot,
+                    (unsigned long long)__atomic_load_n(&g_tlas_cnt, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_tlas_max_leaves, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_tlas_ttu_ok, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_tlas_refit, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_blas_cnt, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_blas_max_leaves, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_blas_ttu_ok, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_blas_non_opaque, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_blas_too_small, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_blas_refit, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_as_copy_cnt, __ATOMIC_RELAXED));
+            fflush(stderr);
+         }
+      }
+#endif
       struct nvk_bvh_encode_args encode_args = {
          .intermediate_bvh = state->build_info->scratchData.deviceAddress + state->scratch.ir_offset,
          .output_bvh = vk_acceleration_structure_get_va(dst),
@@ -277,6 +396,69 @@ nvk_as_encode(VkCommandBuffer commandBuffer,
    }
 
    nvk_ttu_build(commandBuffer, device, meta, args, states, build_count);
+
+#ifdef __APPLE__
+   if (diag_as_on() && build_count > 0) {
+      VK_FROM_HANDLE(nvk_cmd_buffer, dcmd, commandBuffer);
+      struct nvk_device *ddev = nvk_cmd_buffer_device(dcmd);
+      if (ddev->diag_as_mem) {
+         nvk_as_diag_flush(ddev, false);
+         bool barrier_done = false;
+         for (uint32_t i = 0; i < build_count; i++) {
+            const struct vk_acceleration_structure_build_state *st = &states[i];
+            VK_FROM_HANDLE(vk_acceleration_structure, dst, st->build_info->dstAccelerationStructure);
+            const bool is_tlas = (vk_get_as_geometry_type(st->build_info) == VK_GEOMETRY_TYPE_INSTANCES_KHR);
+            const bool is_refit = (st->config.internal_type == VK_INTERNAL_BUILD_TYPE_REFIT);
+            uint32_t slot = UINT32_MAX;
+            simple_mtx_lock(&g_diag_as_mtx);
+            uint64_t seen = ddev->diag_as_seen++;
+            bool want = false;
+            if (ddev->diag_as_slots < 64u) {
+               if (is_tlas && ddev->diag_as_tlas_logged < 24u) {
+                  want = true;
+                  ddev->diag_as_tlas_logged++;
+               } else if (is_refit && ddev->diag_as_refit_logged < 8u) {
+                  want = true;
+                  ddev->diag_as_refit_logged++;
+               } else if (!is_tlas && (seen % 500u) == 0u) {
+                  want = true;
+               }
+               if (want) {
+                  slot = ddev->diag_as_slots++;
+                  ddev->diag_as_meta[slot].va = vk_acceleration_structure_get_va(dst);
+                  ddev->diag_as_meta[slot].leaves = st->leaf_node_count;
+                  ddev->diag_as_meta[slot].is_tlas = is_tlas ? 1 : 0;
+                  ddev->diag_as_meta[slot].is_refit = is_refit ? 1 : 0;
+               }
+            }
+            simple_mtx_unlock(&g_diag_as_mtx);
+            if (slot != UINT32_MAX) {
+               if (!barrier_done) {
+                  vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+                  barrier_done = true;
+               }
+               VkDeviceMemoryCopyKHR region = {
+                  .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
+                  .srcRange = {
+                     .address = vk_acceleration_structure_get_va(dst),
+                     .size = sizeof(struct nvk_bvh_header),
+                  },
+                  .dstRange = {
+                     .address = ddev->diag_as_mem->va->addr + slot * 64u,
+                     .size = sizeof(struct nvk_bvh_header),
+                  },
+               };
+               VkCopyDeviceMemoryInfoKHR copy_info = {
+                  .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
+                  .regionCount = 1,
+                  .pRegions = &region,
+               };
+               nvk_cmd_copy_memory_ce(dcmd, &copy_info);
+            }
+         }
+      }
+   }
+#endif
 }
 
 const struct vk_acceleration_structure_build_ops nvk_as_build_ops = {
@@ -508,6 +690,10 @@ nvk_CmdCopyAccelerationStructureKHR(
 {
    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
    VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
+#ifdef __APPLE__
+   if (diag_as_on())
+      __atomic_fetch_add(&g_as_copy_cnt, 1u, __ATOMIC_RELAXED);
+#endif
    nvk_copy_bvh(commandBuffer, vk_acceleration_structure_get_va(src),
                 vk_acceleration_structure_get_va(dst),
                 MIN2(src->size, dst->size), NVK_BVH_CLONE);

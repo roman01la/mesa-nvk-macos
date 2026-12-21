@@ -60,17 +60,45 @@ void main()
       }
    }
 
+   const uint ttu_flag_force_opaque_only = 1u << 31u;
+   const uint ttu_wrapper_size = 0x780u;
+   uvec2 ttu_meta = src.v[src_base + 5u];
+   uvec2 ttu_state = src.v[src_base + 6u];
+   uint ttu_off = ttu_meta.x;
+   uint ttu_root = ttu_meta.y;
+   uint ttu_inv = ttu_state.x;
+   bool preserve_blas_ttu =
+      count == 0u &&
+      ttu_off != 0u &&
+      (ttu_off & 127u) == 0u &&
+      ttu_root == ttu_off + 0x380u &&
+      (ttu_inv & ~ttu_flag_force_opaque_only) == 0u &&
+      bytes >= ttu_off + 0x380u + ttu_wrapper_size &&
+      (pc.mode == serialize || (pc.dst & 127ul) == 0ul);
+   uint wrap_off = bytes - ttu_wrapper_size;
+
    // Each lane owns its output word, including pointer patching, so no
    // second dispatch or synchronization between workgroups is required.
    uint stride = pc.instance_stride / 8u;
    for (uint i = lane; i < bytes / 8u; i += gl_NumWorkGroups.x * 64u) {
       uvec2 word = src.v[src_base + i];
-      // The native trees contain absolute addresses. Never publish those
-      // after a clone, compaction or serialization. Keep the software tree.
-      if (i == 5u)
-         word = uvec2(0u);
-      if (i == 6u)
-         word.x = 1u;
+      // The native trees contain absolute addresses. Relocate BLAS TTU
+      // blobs (3 absolute VAs); invalidate TLAS/other TTU headers.
+      if (!preserve_blas_ttu) {
+         if (i == 5u)
+            word = uvec2(0u);
+         if (i == 6u)
+            word.x = 1u;
+      } else if (pc.mode != serialize) {
+         uint byte_off = i * 8u;
+         uint64_t new_base = pc.dst + uint64_t(ttu_off);
+         if (byte_off == ttu_off + 0xd0u || byte_off == wrap_off + 0x200u) {
+            word = uvec2(uint(new_base), uint(new_base >> 32ul));
+         } else if (byte_off == wrap_off + 0x608u) {
+            uint64_t ptr = (new_base + 0x380ul) | (0x14ul << 56);
+            word = uvec2(uint(ptr), uint(ptr >> 32ul));
+         }
+      }
       uint relative = i - leaf / 8u;
       if (relative < count * stride && relative % stride == 0u) {
          uint slot = relative / stride;
