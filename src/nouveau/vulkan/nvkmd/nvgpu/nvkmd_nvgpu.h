@@ -74,6 +74,12 @@ struct nvkmd_nvgpu_mem {
    uint32_t shadow_num_chunks;
    uint32_t shadow_dirty_words;
    uint32_t shadow_dirty_count;
+   void *shadow_ref_ptr;         /* MAP_PRIVATE|MAP_ANON last-uploaded snapshot for 4 KB hot-chunk diffing */
+   uint64_t *shadow_hot_bits;    /* 1 bit per 64 KB chunk left PROT_READ|PROT_WRITE (zero-trap hot set) */
+   uint64_t *shadow_synced_bits; /* 1 bit per 64 KB chunk known initialized in VRAM */
+   uint16_t *shadow_hot_idle;    /* Consecutive syncs with 0 changed bytes per chunk */
+   uint32_t shadow_hot_count;    /* Popcount of shadow_hot_bits */
+   bool shadow_vram_zeroed;      /* True once GPU fill(0) initialized VRAM to match zeroed shadow_ref_ptr */
    int shadow_shm_fd;            /* Unlinked POSIX shm FD for cross-process thunk sharing (-1 if anon) */
    uint64_t shadow_shm_total_B;  /* Total bytes of shm segment (data_aligned + meta_aligned) */
    uint64_t shadow_ext_meta_off; /* Byte offset of struct nvk_shadow_ext_meta in shm segment */

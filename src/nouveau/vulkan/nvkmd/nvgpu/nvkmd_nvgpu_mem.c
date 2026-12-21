@@ -36,11 +36,14 @@
 
 #define NVK_VRAM_SHADOW_CHUNK_SHIFT 16u
 #define NVK_VRAM_SHADOW_CHUNK_B     (1ULL << NVK_VRAM_SHADOW_CHUNK_SHIFT) /* 64 KiB */
+#define NVK_VRAM_SHADOW_DIFF_BLOCK_B 4096ULL /* 4 KiB snapshot diff sub-block */
 #define NVK_VRAM_SHADOW_SYNC_BATCH_B (16ULL << 20) /* Cap upload stream GART at <= 16 MiB */
 
 static int s_vram_shadow_enabled = -1;
 static uint64_t s_vram_shadow_threshold_B = 0;
 static uint64_t s_vram_shadow_min_size_B = 0;
+static uint32_t s_vram_shadow_cooldown = 0u;
+static uint32_t s_vram_shadow_fault_window = 4u;
 static int s_vram_shadow_log = -1;
 
 static void
@@ -55,7 +58,7 @@ vram_shadow_load_config(void)
       enabled = 0;
 
    const char *thr = getenv("NVK_VRAM_SHADOW_THRESHOLD_MB");
-   uint64_t thr_mb = 1024ULL;
+   uint64_t thr_mb = 1024ULL; /* Default 1024 MiB: Apple DART overflow safeguard */
    if (thr && thr[0] != '\0') {
       char *end = NULL;
       unsigned long long v = strtoull(thr, &end, 10);
@@ -64,7 +67,7 @@ vram_shadow_load_config(void)
    }
 
    const char *min_kb_env = getenv("NVK_VRAM_SHADOW_MIN_SIZE_KB");
-   uint64_t min_kb = 4096ULL; /* 4 MiB default for proactive diversion */
+   uint64_t min_kb = 4096ULL; /* Default 4 MiB for overflow diversion */
    if (min_kb_env && min_kb_env[0] != '\0') {
       char *end = NULL;
       unsigned long long v = strtoull(min_kb_env, &end, 10);
@@ -72,13 +75,41 @@ vram_shadow_load_config(void)
          min_kb = (uint64_t)v;
    }
 
+   const char *cd_env = getenv("NVK_VRAM_SHADOW_COOLDOWN");
+   uint32_t cd = 0u; /* Opt-in hot-chunk cooldown + 4 KiB snapshot diff when > 0 */
+   if (cd_env && cd_env[0] != '\0') {
+      char *end = NULL;
+      unsigned long v = strtoul(cd_env, &end, 10);
+      if (end != cd_env)
+         cd = (uint32_t)MIN2(v, 65535UL);
+   }
+
+   const char *win_env = getenv("NVK_VRAM_SHADOW_FAULT_WINDOW");
+   uint32_t win = 4u; /* 256 KiB aligned speculative fault window */
+   if (win_env && win_env[0] != '\0') {
+      char *end = NULL;
+      unsigned long v = strtoul(win_env, &end, 10);
+      if (end != win_env) {
+         if (v < 1UL) v = 1UL;
+         if (v > 16UL) v = 16UL;
+         uint32_t pow2 = 1u;
+         while ((pow2 << 1) <= (uint32_t)v)
+            pow2 <<= 1;
+         win = pow2;
+      }
+   }
+
    const char *log_env = getenv("NVK_VRAM_SHADOW_LOG");
    s_vram_shadow_log = (log_env && log_env[0] != '\0' && log_env[0] != '0') ? 1 : 0;
    s_vram_shadow_threshold_B = thr_mb << 20;
    s_vram_shadow_min_size_B = MAX2(min_kb << 10, NVK_VRAM_SHADOW_CHUNK_B);
+   s_vram_shadow_cooldown = cd;
+   s_vram_shadow_fault_window = win;
    s_vram_shadow_enabled = enabled;
 #else
    s_vram_shadow_enabled = 0;
+   s_vram_shadow_cooldown = 0;
+   s_vram_shadow_fault_window = 1;
    s_vram_shadow_log = 0;
 #endif
 }
@@ -88,6 +119,13 @@ nvkmd_nvgpu_vram_shadow_enabled(void)
 {
    vram_shadow_load_config();
    return s_vram_shadow_enabled != 0;
+}
+
+bool
+nvkmd_nvgpu_vram_shadow_diff_enabled(void)
+{
+   vram_shadow_load_config();
+   return s_vram_shadow_enabled != 0 && s_vram_shadow_cooldown > 0u;
 }
 
 bool
@@ -135,12 +173,29 @@ static pthread_rwlock_t g_shadow_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t g_shadow_sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list_head g_shadow_list = { &g_shadow_list, &g_shadow_list };
 static uint64_t g_shadow_dirty_total = 0;
+static uint64_t g_shadow_hot_total = 0;
+static uint64_t g_shadow_cool_rearms = 0;
+static uint64_t g_shadow_sync_calls = 0;
+static uint64_t g_shadow_bytes_uploaded = 0;
 static uint32_t g_shadow_ext_count = 0;
 static uint64_t g_shadow_shm_seq = 0;
 static uint32_t g_shadow_sync_in_flight = 0;
 static uint64_t g_shadow_alloc_count = 0;
 static uint64_t g_shadow_alloc_bytes = 0;
 static uint64_t g_shadow_fault_count = 0;
+
+void
+nvkmd_nvgpu_mem_mark_shadow_vram_zeroed(struct nvkmd_mem *_mem)
+{
+   if (!_mem || _mem->ops != &nvkmd_nvgpu_mem_ops)
+      return;
+   struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
+   if (!mem->is_vram_shadow)
+      return;
+   pthread_mutex_lock(&mem->shadow_lock);
+   mem->shadow_vram_zeroed = true;
+   pthread_mutex_unlock(&mem->shadow_lock);
+}
 
 static pthread_once_t g_shadow_exc_once = PTHREAD_ONCE_INIT;
 static bool g_shadow_exc_ready = false;
@@ -280,21 +335,56 @@ shadow_exc_thread(void *arg)
             pthread_mutex_lock(&mem->shadow_lock);
             if (mem->shadow_client_map == cmap) {
                const uint32_t chunk = (uint32_t)((fault_addr - base) >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
-               const uint64_t chunk_off = (uint64_t)chunk << NVK_VRAM_SHADOW_CHUNK_SHIFT;
-               const uint64_t chunk_len = MIN2(NVK_VRAM_SHADOW_CHUNK_B,
-                                               mem->base.size_B - chunk_off);
-               if (mprotect((uint8_t *)cmap + chunk_off, (size_t)chunk_len,
-                            PROT_READ | PROT_WRITE) == 0) {
-                  const uint32_t w = chunk >> 6;
-                  const uint64_t bit = 1ULL << (chunk & 63u);
-                  if (!(mem->shadow_dirty_bits[w] & bit)) {
-                     mem->shadow_dirty_bits[w] |= bit;
-                     mem->shadow_dirty_count++;
-                     __atomic_fetch_add(&g_shadow_dirty_total, 1, __ATOMIC_RELEASE);
+               if (s_vram_shadow_cooldown > 0 && mem->shadow_ref_ptr != NULL &&
+                   mem->shadow_hot_bits != NULL && mem->shadow_hot_idle != NULL) {
+                  const uint32_t win = mem->shadow_vram_zeroed ? s_vram_shadow_fault_window : 1u;
+                  const uint32_t win_start = chunk & ~(win - 1u);
+                  const uint32_t win_end = MIN2(mem->shadow_num_chunks, win_start + win);
+                  const uint64_t off = (uint64_t)win_start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+                  const uint64_t end = MIN2(mem->base.size_B,
+                                            (uint64_t)win_end << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+                  if (mprotect((uint8_t *)cmap + off, (size_t)(end - off),
+                               PROT_READ | PROT_WRITE) == 0) {
+                     uint32_t newly_hot = 0;
+                     for (uint32_t k = win_start; k < win_end; k++) {
+                        const uint32_t w = k >> 6;
+                        const uint64_t bit = 1ULL << (k & 63u);
+                        if (!(mem->shadow_hot_bits[w] & bit)) {
+                           mem->shadow_hot_bits[w] |= bit;
+                           mem->shadow_hot_count++;
+                           newly_hot++;
+                        }
+                        mem->shadow_hot_idle[k] = 0;
+                        if (k == chunk && !mem->shadow_vram_zeroed &&
+                            !(mem->shadow_dirty_bits[w] & bit)) {
+                           mem->shadow_dirty_bits[w] |= bit;
+                           mem->shadow_dirty_count++;
+                           __atomic_fetch_add(&g_shadow_dirty_total, 1, __ATOMIC_RELEASE);
+                        }
+                     }
+                     if (newly_hot > 0)
+                        __atomic_fetch_add(&g_shadow_hot_total, newly_hot, __ATOMIC_RELEASE);
+                     __atomic_fetch_add(&g_shadow_fault_count, 1, __ATOMIC_RELAXED);
+                     handled = true;
+                     ret = KERN_SUCCESS;
                   }
-                  __atomic_fetch_add(&g_shadow_fault_count, 1, __ATOMIC_RELAXED);
-                  handled = true;
-                  ret = KERN_SUCCESS;
+               } else {
+                  const uint64_t chunk_off = (uint64_t)chunk << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+                  const uint64_t chunk_len = MIN2(NVK_VRAM_SHADOW_CHUNK_B,
+                                                  mem->base.size_B - chunk_off);
+                  if (mprotect((uint8_t *)cmap + chunk_off, (size_t)chunk_len,
+                               PROT_READ | PROT_WRITE) == 0) {
+                     const uint32_t w = chunk >> 6;
+                     const uint64_t bit = 1ULL << (chunk & 63u);
+                     if (!(mem->shadow_dirty_bits[w] & bit)) {
+                        mem->shadow_dirty_bits[w] |= bit;
+                        mem->shadow_dirty_count++;
+                        __atomic_fetch_add(&g_shadow_dirty_total, 1, __ATOMIC_RELEASE);
+                     }
+                     __atomic_fetch_add(&g_shadow_fault_count, 1, __ATOMIC_RELAXED);
+                     handled = true;
+                     ret = KERN_SUCCESS;
+                  }
                }
             }
             pthread_mutex_unlock(&mem->shadow_lock);
@@ -491,6 +581,142 @@ shadow_harvest_all_ext_dirty(struct nvkmd_dev *dev)
    pthread_rwlock_unlock(&g_shadow_rwlock);
 }
 
+static VkResult
+shadow_upload_span(struct nvkmd_nvgpu_mem *mem,
+                   uint64_t span_start, uint64_t span_end,
+                   bool use_ref,
+                   nvkmd_nvgpu_shadow_upload_fn upload_fn,
+                   nvkmd_nvgpu_shadow_sync_fn sync_fn,
+                   void *ctx,
+                   size_t *batch_bytes,
+                   size_t *total_uploaded)
+{
+   uint64_t off = span_start;
+   uint64_t rem = span_end - span_start;
+   const uint8_t *src_base = (const uint8_t *)mem->gart_cpu_ptr;
+   uint8_t *ref_base = (uint8_t *)mem->shadow_ref_ptr;
+
+   if (use_ref && ref_base != NULL)
+      memcpy(ref_base + span_start, src_base + span_start, (size_t)rem);
+
+   const uint8_t *upload_base = (use_ref && ref_base != NULL) ? ref_base : src_base;
+   VkResult result = VK_SUCCESS;
+   while (rem > 0 && result == VK_SUCCESS) {
+      const size_t avail = (*batch_bytes < NVK_VRAM_SHADOW_SYNC_BATCH_B)
+                              ? (NVK_VRAM_SHADOW_SYNC_BATCH_B - *batch_bytes)
+                              : NVK_VRAM_SHADOW_SYNC_BATCH_B;
+      const size_t slice = (size_t)MIN2(rem, (uint64_t)avail);
+      result = upload_fn(ctx, mem->base.va->addr + off,
+                         upload_base + off, slice);
+      if (result != VK_SUCCESS)
+         break;
+      off += slice;
+      rem -= slice;
+      *batch_bytes += slice;
+      *total_uploaded += slice;
+      if (*batch_bytes >= NVK_VRAM_SHADOW_SYNC_BATCH_B && sync_fn) {
+         result = sync_fn(ctx);
+         *batch_bytes = 0;
+      }
+   }
+   return result;
+}
+
+static VkResult
+shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
+                              const uint64_t *scan_bits,
+                              const uint64_t *force_full_bits,
+                              uint64_t *changed_bits_out,
+                              nvkmd_nvgpu_shadow_upload_fn upload_fn,
+                              nvkmd_nvgpu_shadow_sync_fn sync_fn,
+                              void *ctx,
+                              size_t *batch_bytes,
+                              size_t *total_uploaded)
+{
+   const uint32_t nchunks = mem->shadow_num_chunks;
+   const uint8_t *src_base = (const uint8_t *)mem->gart_cpu_ptr;
+   uint8_t *ref_base = (uint8_t *)mem->shadow_ref_ptr;
+   const bool vram_zeroed = mem->shadow_vram_zeroed;
+
+   bool have_span = false;
+   uint64_t span_start = 0;
+   uint64_t span_end = 0;
+   VkResult result = VK_SUCCESS;
+
+   for (uint32_t c = 0; c < nchunks && result == VK_SUCCESS; c++) {
+      const uint32_t w = c >> 6;
+      const uint64_t bit = 1ULL << (c & 63u);
+      if (!(scan_bits[w] & bit)) {
+         if (have_span) {
+            result = shadow_upload_span(mem, span_start, span_end, true,
+                                        upload_fn, sync_fn, ctx,
+                                        batch_bytes, total_uploaded);
+            have_span = false;
+         }
+         continue;
+      }
+
+      const uint64_t chunk_off = (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+      const uint64_t chunk_end = MIN2(mem->base.size_B,
+                                      chunk_off + NVK_VRAM_SHADOW_CHUNK_B);
+      const bool force_full = (force_full_bits != NULL) &&
+                              ((force_full_bits[w] & bit) != 0ULL) &&
+                              !vram_zeroed &&
+                              (mem->shadow_synced_bits == NULL ||
+                               (mem->shadow_synced_bits[w] & bit) == 0ULL);
+
+      if (force_full) {
+         if (!have_span) {
+            span_start = chunk_off;
+            span_end = chunk_end;
+            have_span = true;
+         } else {
+            span_end = chunk_end;
+         }
+         if (changed_bits_out)
+            changed_bits_out[w] |= bit;
+         if (mem->shadow_synced_bits)
+            mem->shadow_synced_bits[w] |= bit;
+         continue;
+      }
+
+      bool chunk_changed = false;
+      for (uint64_t off = chunk_off; off < chunk_end && result == VK_SUCCESS;
+           off += NVK_VRAM_SHADOW_DIFF_BLOCK_B) {
+         const uint64_t len = MIN2(NVK_VRAM_SHADOW_DIFF_BLOCK_B, chunk_end - off);
+         if (memcmp(src_base + off, ref_base + off, (size_t)len) != 0) {
+            if (!have_span) {
+               span_start = off;
+               span_end = off + len;
+               have_span = true;
+            } else {
+               span_end = off + len;
+            }
+            chunk_changed = true;
+         } else if (have_span) {
+            result = shadow_upload_span(mem, span_start, span_end, true,
+                                        upload_fn, sync_fn, ctx,
+                                        batch_bytes, total_uploaded);
+            have_span = false;
+         }
+      }
+      if (chunk_changed) {
+         if (changed_bits_out)
+            changed_bits_out[w] |= bit;
+         if (mem->shadow_synced_bits)
+            mem->shadow_synced_bits[w] |= bit;
+      }
+   }
+
+   if (have_span && result == VK_SUCCESS) {
+      result = shadow_upload_span(mem, span_start, span_end, true,
+                                  upload_fn, sync_fn, ctx,
+                                  batch_bytes, total_uploaded);
+   }
+
+   return result;
+}
+
 VkResult
 nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                                 nvkmd_nvgpu_shadow_upload_fn upload_fn,
@@ -500,159 +726,278 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
    shadow_harvest_all_ext_dirty(dev);
 
    if (__atomic_load_n(&g_shadow_dirty_total, __ATOMIC_SEQ_CST) == 0 &&
+       __atomic_load_n(&g_shadow_hot_total, __ATOMIC_SEQ_CST) == 0 &&
        __atomic_load_n(&g_shadow_sync_in_flight, __ATOMIC_SEQ_CST) == 0)
       return VK_SUCCESS;
 
    pthread_mutex_lock(&g_shadow_sync_lock);
    shadow_harvest_all_ext_dirty(dev);
-   if (__atomic_load_n(&g_shadow_dirty_total, __ATOMIC_SEQ_CST) == 0) {
+   if (__atomic_load_n(&g_shadow_dirty_total, __ATOMIC_SEQ_CST) == 0 &&
+       __atomic_load_n(&g_shadow_hot_total, __ATOMIC_SEQ_CST) == 0) {
       pthread_mutex_unlock(&g_shadow_sync_lock);
       return VK_SUCCESS;
    }
 
    __atomic_fetch_add(&g_shadow_sync_in_flight, 1, __ATOMIC_SEQ_CST);
 
-   struct shadow_sync_snap stack_snaps[16];
-   struct shadow_sync_snap *snaps = stack_snaps;
-   size_t snap_cnt = 0;
-   size_t snap_cap = ARRAY_SIZE(stack_snaps);
+   struct nvkmd_nvgpu_mem *stack_mems[32];
+   struct nvkmd_nvgpu_mem **mems = stack_mems;
+   size_t mem_cnt = 0;
+   size_t mem_cap = ARRAY_SIZE(stack_mems);
    VkResult result = VK_SUCCESS;
 
    pthread_rwlock_rdlock(&g_shadow_rwlock);
    list_for_each_entry(struct nvkmd_nvgpu_mem, mem, &g_shadow_list, shadow_link) {
       if (mem->base.dev != dev)
          continue;
-      if (__atomic_load_n(&mem->shadow_dirty_count, __ATOMIC_ACQUIRE) == 0)
+      if (__atomic_load_n(&mem->shadow_dirty_count, __ATOMIC_ACQUIRE) == 0 &&
+          __atomic_load_n(&mem->shadow_hot_count, __ATOMIC_ACQUIRE) == 0)
          continue;
       if (!nvkmd_mem_try_ref(&mem->base))
          continue;
-
-      pthread_mutex_lock(&mem->shadow_lock);
-      if (mem->shadow_dirty_count == 0) {
-         pthread_mutex_unlock(&mem->shadow_lock);
-         nvkmd_mem_unref(&mem->base);
-         continue;
-      }
-
-      uint64_t *copy = malloc(mem->shadow_dirty_words * sizeof(uint64_t));
-      if (!copy) {
-         pthread_mutex_unlock(&mem->shadow_lock);
-         nvkmd_mem_unref(&mem->base);
-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
-         break;
-      }
-
-      if (snap_cnt == snap_cap) {
-         size_t ncap = snap_cap * 2;
-         struct shadow_sync_snap *np;
-         if (snaps == stack_snaps) {
+      if (mem_cnt == mem_cap) {
+         size_t ncap = mem_cap * 2;
+         struct nvkmd_nvgpu_mem **np;
+         if (mems == stack_mems) {
             np = malloc(ncap * sizeof(*np));
             if (np)
-               memcpy(np, stack_snaps, snap_cnt * sizeof(*np));
+               memcpy(np, stack_mems, mem_cnt * sizeof(*np));
          } else {
-            np = realloc(snaps, ncap * sizeof(*np));
+            np = realloc(mems, ncap * sizeof(*np));
          }
          if (!np) {
-            free(copy);
-            pthread_mutex_unlock(&mem->shadow_lock);
             nvkmd_mem_unref(&mem->base);
             result = VK_ERROR_OUT_OF_HOST_MEMORY;
             break;
          }
-         snaps = np;
-         snap_cap = ncap;
+         mems = np;
+         mem_cap = ncap;
       }
-
-      memcpy(copy, mem->shadow_dirty_bits, mem->shadow_dirty_words * sizeof(uint64_t));
-
-      /* Re-arm PROT_READ on coalesced dirty ranges BEFORE clearing dirty bits so
-       * any concurrent CPU write traps and marks dirty again for the next submit. */
-      if (mem->shadow_client_map != NULL) {
-         uint8_t *cmap = (uint8_t *)mem->shadow_client_map;
-         uint32_t c = 0;
-         while (c < mem->shadow_num_chunks) {
-            if (!(copy[c >> 6] & (1ULL << (c & 63u)))) {
-               c++;
-               continue;
-            }
-            uint32_t start = c;
-            while (c < mem->shadow_num_chunks && (copy[c >> 6] & (1ULL << (c & 63u))))
-               c++;
-            uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
-            uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
-            mprotect(cmap + off, (size_t)(end - off), PROT_READ);
-         }
-      }
-
-      const uint32_t cleared = mem->shadow_dirty_count;
-      memset(mem->shadow_dirty_bits, 0, mem->shadow_dirty_words * sizeof(uint64_t));
-      mem->shadow_dirty_count = 0;
-      __atomic_fetch_sub(&g_shadow_dirty_total, cleared, __ATOMIC_SEQ_CST);
-      pthread_mutex_unlock(&mem->shadow_lock);
-
-      snaps[snap_cnt++] = (struct shadow_sync_snap) {
-         .mem = mem,
-         .dirty_bits = copy,
-         .num_chunks = mem->shadow_num_chunks,
-         .dirty_words = mem->shadow_dirty_words,
-      };
+      mems[mem_cnt++] = mem;
    }
    pthread_rwlock_unlock(&g_shadow_rwlock);
 
-   /* Upload coalesced dirty ranges with ZERO shadow locks held. */
    size_t batch_bytes = 0;
    size_t total_uploaded = 0;
-   for (size_t i = 0; i < snap_cnt; i++) {
-      struct nvkmd_nvgpu_mem *mem = snaps[i].mem;
-      const uint64_t *bits = snaps[i].dirty_bits;
-      const uint32_t nchunks = snaps[i].num_chunks;
+   size_t synced_bufs = 0;
+
+   for (size_t i = 0; i < mem_cnt; i++) {
+      struct nvkmd_nvgpu_mem *mem = mems[i];
+      const uint32_t nchunks = mem->shadow_num_chunks;
+      const uint32_t nwords = mem->shadow_dirty_words;
 
       if (result == VK_SUCCESS) {
-         uint32_t c = 0;
-         while (c < nchunks && result == VK_SUCCESS) {
-            if (!(bits[c >> 6] & (1ULL << (c & 63u)))) {
-               c++;
-               continue;
-            }
-            uint32_t start = c;
-            while (c < nchunks && (bits[c >> 6] & (1ULL << (c & 63u))))
-               c++;
-            uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
-            uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
-            uint64_t rem = end - off;
+         const bool use_hot_diff = (s_vram_shadow_cooldown > 0 &&
+                                    mem->shadow_ref_ptr != NULL &&
+                                    mem->shadow_hot_bits != NULL &&
+                                    mem->shadow_hot_idle != NULL &&
+                                    (__atomic_load_n(&mem->shadow_client_map, __ATOMIC_ACQUIRE) != NULL ||
+                                     __atomic_load_n(&mem->shadow_hot_count, __ATOMIC_ACQUIRE) > 0));
 
-            while (rem > 0 && result == VK_SUCCESS) {
-               const size_t avail = (batch_bytes < NVK_VRAM_SHADOW_SYNC_BATCH_B)
-                                       ? (NVK_VRAM_SHADOW_SYNC_BATCH_B - batch_bytes)
-                                       : NVK_VRAM_SHADOW_SYNC_BATCH_B;
-               const size_t slice = (size_t)MIN2(rem, (uint64_t)avail);
-               result = upload_fn(ctx, mem->base.va->addr + off,
-                                  (const uint8_t *)mem->gart_cpu_ptr + off, slice);
-               if (result != VK_SUCCESS)
-                  break;
-               off += slice;
-               rem -= slice;
-               batch_bytes += slice;
-               total_uploaded += slice;
-               if (batch_bytes >= NVK_VRAM_SHADOW_SYNC_BATCH_B && sync_fn) {
-                  result = sync_fn(ctx);
-                  batch_bytes = 0;
+         if (!use_hot_diff) {
+            /* Legacy / cross-process thunk path: snapshot dirty_bits, re-arm PROT_READ,
+             * upload coalesced full 64 KiB chunks (updating shadow_ref_ptr if present). */
+            uint64_t stack_bits[8];
+            uint64_t *copy = (nwords <= ARRAY_SIZE(stack_bits))
+                                ? stack_bits
+                                : malloc(nwords * sizeof(uint64_t));
+            bool have_dirty = false;
+            if (!copy) {
+               result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            } else {
+               pthread_mutex_lock(&mem->shadow_lock);
+               if (mem->shadow_dirty_count > 0) {
+                  memcpy(copy, mem->shadow_dirty_bits, nwords * sizeof(uint64_t));
+                  if (mem->shadow_client_map != NULL) {
+                     uint8_t *cmap = (uint8_t *)mem->shadow_client_map;
+                     uint32_t c = 0;
+                     while (c < nchunks) {
+                        if (!(copy[c >> 6] & (1ULL << (c & 63u)))) {
+                           c++;
+                           continue;
+                        }
+                        uint32_t start = c;
+                        while (c < nchunks && (copy[c >> 6] & (1ULL << (c & 63u))))
+                           c++;
+                        uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+                        uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+                        mprotect(cmap + off, (size_t)(end - off), PROT_READ);
+                     }
+                  }
+                  const uint32_t cleared = mem->shadow_dirty_count;
+                  memset(mem->shadow_dirty_bits, 0, nwords * sizeof(uint64_t));
+                  mem->shadow_dirty_count = 0;
+                  __atomic_fetch_sub(&g_shadow_dirty_total, cleared, __ATOMIC_SEQ_CST);
+                  have_dirty = true;
                }
+               pthread_mutex_unlock(&mem->shadow_lock);
+
+               if (have_dirty) {
+                  const size_t before = total_uploaded;
+                  uint32_t c = 0;
+                  while (c < nchunks && result == VK_SUCCESS) {
+                     if (!(copy[c >> 6] & (1ULL << (c & 63u)))) {
+                        c++;
+                        continue;
+                     }
+                     uint32_t start = c;
+                     while (c < nchunks && (copy[c >> 6] & (1ULL << (c & 63u))))
+                        c++;
+                     uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+                     uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+                     result = shadow_upload_span(mem, off, end, mem->shadow_ref_ptr != NULL,
+                                                 upload_fn, sync_fn, ctx,
+                                                 &batch_bytes, &total_uploaded);
+                  }
+                  if (mem->shadow_synced_bits != NULL && result == VK_SUCCESS) {
+                     for (uint32_t w = 0; w < nwords; w++)
+                        mem->shadow_synced_bits[w] |= copy[w];
+                  }
+                  if (total_uploaded > before)
+                     synced_bufs++;
+               }
+
+               if (copy != stack_bits)
+                  free(copy);
+            }
+         } else {
+            /* Adaptive hot-chunk cooldown + 4 KiB snapshot diff path (zero Mach write traps
+             * while streaming chunks stay hot). */
+            uint64_t stack_buf[5 * 8];
+            const size_t words_bytes = (size_t)nwords * sizeof(uint64_t);
+            uint64_t *scratch = (nwords <= 8)
+                                   ? stack_buf
+                                   : malloc(5 * words_bytes);
+            if (!scratch) {
+               result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            } else {
+               uint64_t *dirty_copy = scratch;
+               uint64_t *hot_copy = scratch + nwords;
+               uint64_t *scan_bits = scratch + 2 * nwords;
+               uint64_t *changed_bits = scratch + 3 * nwords;
+               uint64_t *cool_bits = scratch + 4 * nwords;
+               bool hot_any = false;
+               bool scan_any = false;
+
+               pthread_mutex_lock(&mem->shadow_lock);
+               if (mem->shadow_dirty_count > 0) {
+                  memcpy(dirty_copy, mem->shadow_dirty_bits, words_bytes);
+                  const uint32_t cleared = mem->shadow_dirty_count;
+                  memset(mem->shadow_dirty_bits, 0, words_bytes);
+                  mem->shadow_dirty_count = 0;
+                  __atomic_fetch_sub(&g_shadow_dirty_total, cleared, __ATOMIC_SEQ_CST);
+               } else {
+                  memset(dirty_copy, 0, words_bytes);
+               }
+               if (mem->shadow_hot_count > 0) {
+                  memcpy(hot_copy, mem->shadow_hot_bits, words_bytes);
+                  hot_any = true;
+               } else {
+                  memset(hot_copy, 0, words_bytes);
+               }
+               pthread_mutex_unlock(&mem->shadow_lock);
+
+               memset(changed_bits, 0, words_bytes);
+               memset(cool_bits, 0, words_bytes);
+               for (uint32_t w = 0; w < nwords; w++) {
+                  scan_bits[w] = dirty_copy[w] | hot_copy[w];
+                  if (scan_bits[w] != 0ULL)
+                     scan_any = true;
+               }
+
+               if (scan_any) {
+                  const size_t before = total_uploaded;
+                  result = shadow_diff_and_upload_chunks(mem, scan_bits, dirty_copy,
+                                                         changed_bits,
+                                                         upload_fn, sync_fn, ctx,
+                                                         &batch_bytes, &total_uploaded);
+
+                  uint32_t cool_count = 0;
+                  if (result == VK_SUCCESS && hot_any) {
+                     pthread_mutex_lock(&mem->shadow_lock);
+                     for (uint32_t c = 0; c < nchunks; c++) {
+                        const uint32_t w = c >> 6;
+                        const uint64_t bit = 1ULL << (c & 63u);
+                        if (!(hot_copy[w] & bit) || !(mem->shadow_hot_bits[w] & bit))
+                           continue;
+                        if (changed_bits[w] & bit) {
+                           mem->shadow_hot_idle[c] = 0;
+                        } else if (++mem->shadow_hot_idle[c] >= s_vram_shadow_cooldown ||
+                                   mem->shadow_client_map == NULL) {
+                           cool_bits[w] |= bit;
+                           cool_count++;
+                        }
+                     }
+                     if (cool_count > 0) {
+                        /* Re-arm PROT_READ WHILE holding mem->shadow_lock so no fault
+                         * handler transition can race with clearing shadow_hot_bits. */
+                        if (mem->shadow_client_map != NULL) {
+                           uint8_t *cmap = (uint8_t *)mem->shadow_client_map;
+                           uint32_t c = 0;
+                           while (c < nchunks) {
+                              if (!(cool_bits[c >> 6] & (1ULL << (c & 63u)))) {
+                                 c++;
+                                 continue;
+                              }
+                              uint32_t start = c;
+                              while (c < nchunks && (cool_bits[c >> 6] & (1ULL << (c & 63u))))
+                                 c++;
+                              uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+                              uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+                              mprotect(cmap + off, (size_t)(end - off), PROT_READ);
+                           }
+                        }
+                        for (uint32_t c = 0; c < nchunks; c++) {
+                           const uint32_t w = c >> 6;
+                           const uint64_t bit = 1ULL << (c & 63u);
+                           if (cool_bits[w] & bit) {
+                              mem->shadow_hot_bits[w] &= ~bit;
+                              mem->shadow_hot_idle[c] = 0;
+                           }
+                        }
+                        if (mem->shadow_hot_count >= cool_count)
+                           mem->shadow_hot_count -= cool_count;
+                        else
+                           mem->shadow_hot_count = 0;
+                        __atomic_fetch_sub(&g_shadow_hot_total, cool_count, __ATOMIC_SEQ_CST);
+                        __atomic_fetch_add(&g_shadow_cool_rearms, cool_count, __ATOMIC_RELAXED);
+                     }
+                     pthread_mutex_unlock(&mem->shadow_lock);
+
+                     /* Final diff flush catches any CPU write between pass 1 and PROT_READ. */
+                     if (cool_count > 0) {
+                        result = shadow_diff_and_upload_chunks(mem, cool_bits, NULL, NULL,
+                                                               upload_fn, sync_fn, ctx,
+                                                               &batch_bytes, &total_uploaded);
+                     }
+                  }
+                  if (total_uploaded > before)
+                     synced_bufs++;
+               }
+
+               if (scratch != stack_buf)
+                  free(scratch);
             }
          }
       }
 
-      free(snaps[i].dirty_bits);
       nvkmd_mem_unref(&mem->base);
    }
 
-   if (snaps != stack_snaps)
-      free(snaps);
+   if (mems != stack_mems)
+      free(mems);
 
-   if (s_vram_shadow_log > 0 && total_uploaded > 0) {
-      fprintf(stderr, "[nvk-shadow] synced %zu buffers, %.2f MiB (faults=%" PRIu64 ")\n",
-              snap_cnt, total_uploaded / (1024.0 * 1024.0),
-              __atomic_load_n(&g_shadow_fault_count, __ATOMIC_RELAXED));
+   if (total_uploaded > 0) {
+      __atomic_fetch_add(&g_shadow_sync_calls, 1ULL, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&g_shadow_bytes_uploaded, (uint64_t)total_uploaded, __ATOMIC_RELAXED);
+      if (s_vram_shadow_log > 0) {
+         fprintf(stderr,
+                 "[nvk-shadow] synced %zu buffers, %.2f MiB (faults=%" PRIu64 " hot=%" PRIu64 " rearms=%" PRIu64 ")\n",
+                 synced_bufs, total_uploaded / (1024.0 * 1024.0),
+                 __atomic_load_n(&g_shadow_fault_count, __ATOMIC_RELAXED),
+                 __atomic_load_n(&g_shadow_hot_total, __ATOMIC_RELAXED),
+                 __atomic_load_n(&g_shadow_cool_rearms, __ATOMIC_RELAXED));
+      }
    }
 
    __atomic_fetch_sub(&g_shadow_sync_in_flight, 1, __ATOMIC_ACQ_REL);
@@ -745,6 +1090,17 @@ void nvkmd_nvgpu_diag_dump_mem(const char *tag) {
            (unsigned long long)g_cnt_gart_local_map, g_bytes_gart_local_map / (1024.0 * 1024.0),
            (unsigned long long)g_cnt_gart_explicit, g_bytes_gart_explicit / (1024.0 * 1024.0),
            g_diag_va_cnt);
+#ifdef __APPLE__
+   fprintf(stderr,
+           "[shadow-diag] allocs=%llu(%.1fMB) faults=%llu hot_chunks=%llu cool_rearms=%llu syncs=%llu uploaded=%.1fMB\n",
+           (unsigned long long)__atomic_load_n(&g_shadow_alloc_count, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_shadow_alloc_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
+           (unsigned long long)__atomic_load_n(&g_shadow_fault_count, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_shadow_hot_total, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_shadow_cool_rearms, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_shadow_sync_calls, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_shadow_bytes_uploaded, __ATOMIC_RELAXED) / (1024.0 * 1024.0));
+#endif
    fflush(stderr);
    pthread_mutex_unlock(&g_diag_lock);
 }
@@ -943,8 +1299,22 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
                FREE(mem);
                return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
             }
+            const bool want_diff = (s_vram_shadow_cooldown > 0u);
             uint64_t *bits = calloc(nwords, sizeof(uint64_t));
-            if (!bits) {
+            uint64_t *hot_bits = want_diff ? calloc(nwords, sizeof(uint64_t)) : NULL;
+            uint64_t *synced_bits = want_diff ? calloc(nwords, sizeof(uint64_t)) : NULL;
+            uint16_t *hot_idle = want_diff ? calloc(nchunks, sizeof(uint16_t)) : NULL;
+            void *ref_ptr = want_diff
+                               ? mmap(NULL, (size_t)size_B, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+                               : NULL;
+            if (!bits || (want_diff && (!hot_bits || !synced_bits || !hot_idle || ref_ptr == MAP_FAILED))) {
+               if (ref_ptr && ref_ptr != MAP_FAILED)
+                  munmap(ref_ptr, (size_t)size_B);
+               free(hot_idle);
+               free(synced_bits);
+               free(hot_bits);
+               free(bits);
                munmap(shadow_ptr, shm_fd >= 0 ? (size_t)total_shm_B : (size_t)size_B);
                if (shm_fd >= 0)
                   close(shm_fd);
@@ -968,10 +1338,16 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
             pthread_mutex_init(&mem->shadow_lock, NULL);
             mem->is_vram_shadow = true;
             mem->gart_cpu_ptr = shadow_ptr;
+            mem->shadow_ref_ptr = ref_ptr;
             mem->shadow_dirty_bits = bits;
+            mem->shadow_hot_bits = hot_bits;
+            mem->shadow_synced_bits = synced_bits;
+            mem->shadow_hot_idle = hot_idle;
             mem->shadow_num_chunks = nchunks;
             mem->shadow_dirty_words = nwords;
             mem->shadow_dirty_count = 0;
+            mem->shadow_hot_count = 0;
+            mem->shadow_vram_zeroed = false;
             mem->shadow_client_map = NULL;
          }
       }
@@ -1064,6 +1440,13 @@ fail_phys:
          mem->shadow_shm_fd = -1;
          __atomic_fetch_sub(&g_shadow_ext_count, 1U, __ATOMIC_RELEASE);
       }
+      if (mem->shadow_ref_ptr) {
+         munmap(mem->shadow_ref_ptr, (size_t)size_B);
+         mem->shadow_ref_ptr = NULL;
+      }
+      free(mem->shadow_hot_idle);
+      free(mem->shadow_synced_bits);
+      free(mem->shadow_hot_bits);
       free(mem->shadow_dirty_bits);
 #endif
       nvgpu_vk_free_vram(dev->nvgpu, mem->phys_or_iova, size_B);
@@ -1176,6 +1559,10 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
          __atomic_fetch_sub(&g_shadow_dirty_total, mem->shadow_dirty_count, __ATOMIC_RELEASE);
          mem->shadow_dirty_count = 0;
       }
+      if (mem->shadow_hot_count > 0) {
+         __atomic_fetch_sub(&g_shadow_hot_total, mem->shadow_hot_count, __ATOMIC_RELEASE);
+         mem->shadow_hot_count = 0;
+      }
       pthread_mutex_unlock(&mem->shadow_lock);
       pthread_mutex_destroy(&mem->shadow_lock);
 
@@ -1183,11 +1570,21 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
          munmap(mem->gart_cpu_ptr, mem->shadow_shm_fd >= 0 ? (size_t)mem->shadow_shm_total_B : (size_t)mem->base.size_B);
          mem->gart_cpu_ptr = NULL;
       }
+      if (mem->shadow_ref_ptr) {
+         munmap(mem->shadow_ref_ptr, (size_t)mem->base.size_B);
+         mem->shadow_ref_ptr = NULL;
+      }
       if (mem->shadow_shm_fd >= 0) {
          close(mem->shadow_shm_fd);
          mem->shadow_shm_fd = -1;
          __atomic_fetch_sub(&g_shadow_ext_count, 1U, __ATOMIC_RELEASE);
       }
+      free(mem->shadow_hot_idle);
+      mem->shadow_hot_idle = NULL;
+      free(mem->shadow_synced_bits);
+      mem->shadow_synced_bits = NULL;
+      free(mem->shadow_hot_bits);
+      mem->shadow_hot_bits = NULL;
       free(mem->shadow_dirty_bits);
       mem->shadow_dirty_bits = NULL;
    }
@@ -1293,8 +1690,28 @@ nvkmd_nvgpu_mem_unmap(struct nvkmd_mem *_mem,
 #ifdef __APPLE__
    if (mem->is_vram_shadow && (flags & NVKMD_MEM_MAP_CLIENT)) {
       pthread_mutex_lock(&mem->shadow_lock);
-      if (mem->shadow_client_map == map)
+      if (mem->shadow_client_map == map) {
          __atomic_store_n(&mem->shadow_client_map, NULL, __ATOMIC_RELEASE);
+         if (mem->shadow_hot_count > 0 && mem->shadow_hot_bits != NULL) {
+            uint32_t added = 0;
+            for (uint32_t w = 0; w < mem->shadow_dirty_words; w++) {
+               uint64_t fresh = mem->shadow_hot_bits[w] & ~mem->shadow_dirty_bits[w];
+               if (fresh) {
+                  mem->shadow_dirty_bits[w] |= fresh;
+                  added += (uint32_t)__builtin_popcountll(fresh);
+               }
+               mem->shadow_hot_bits[w] = 0;
+            }
+            if (added > 0) {
+               mem->shadow_dirty_count += added;
+               __atomic_fetch_add(&g_shadow_dirty_total, added, __ATOMIC_RELEASE);
+            }
+            __atomic_fetch_sub(&g_shadow_hot_total, mem->shadow_hot_count, __ATOMIC_RELEASE);
+            mem->shadow_hot_count = 0;
+            if (mem->shadow_hot_idle)
+               memset(mem->shadow_hot_idle, 0, mem->shadow_num_chunks * sizeof(uint16_t));
+         }
+      }
       pthread_mutex_unlock(&mem->shadow_lock);
    }
 #else
@@ -1322,8 +1739,28 @@ nvkmd_nvgpu_mem_overmap(struct nvkmd_mem *_mem,
 #ifdef __APPLE__
    if (mem->is_vram_shadow) {
       pthread_mutex_lock(&mem->shadow_lock);
-      if (mem->shadow_client_map == map)
+      if (mem->shadow_client_map == map) {
          __atomic_store_n(&mem->shadow_client_map, NULL, __ATOMIC_RELEASE);
+         if (mem->shadow_hot_count > 0 && mem->shadow_hot_bits != NULL) {
+            uint32_t added = 0;
+            for (uint32_t w = 0; w < mem->shadow_dirty_words; w++) {
+               uint64_t fresh = mem->shadow_hot_bits[w] & ~mem->shadow_dirty_bits[w];
+               if (fresh) {
+                  mem->shadow_dirty_bits[w] |= fresh;
+                  added += (uint32_t)__builtin_popcountll(fresh);
+               }
+               mem->shadow_hot_bits[w] = 0;
+            }
+            if (added > 0) {
+               mem->shadow_dirty_count += added;
+               __atomic_fetch_add(&g_shadow_dirty_total, added, __ATOMIC_RELEASE);
+            }
+            __atomic_fetch_sub(&g_shadow_hot_total, mem->shadow_hot_count, __ATOMIC_RELEASE);
+            mem->shadow_hot_count = 0;
+            if (mem->shadow_hot_idle)
+               memset(mem->shadow_hot_idle, 0, mem->shadow_num_chunks * sizeof(uint16_t));
+         }
+      }
       pthread_mutex_unlock(&mem->shadow_lock);
    }
 #endif

@@ -364,6 +364,23 @@ nvk_AllocateMemory(VkDevice device,
       }
    }
 
+#ifdef __APPLE__
+   if (nvkmd_nvgpu_mem_is_vram_shadow(mem->mem) && init != NVK_MEMORY_INIT_TRASH) {
+      if (init != NVK_MEMORY_INIT_ZERO && nvkmd_nvgpu_vram_shadow_diff_enabled()) {
+         result = nvk_upload_queue_fill(dev, &dev->upload,
+                                        mem->mem->va->addr, 0, mem->mem->size_B);
+         if (result != VK_SUCCESS)
+            goto fail_mem;
+         result = nvk_upload_queue_sync(dev, &dev->upload);
+         if (result != VK_SUCCESS)
+            goto fail_mem;
+         nvkmd_nvgpu_mem_mark_shadow_vram_zeroed(mem->mem);
+      } else if (init == NVK_MEMORY_INIT_ZERO) {
+         nvkmd_nvgpu_mem_mark_shadow_vram_zeroed(mem->mem);
+      }
+   }
+#endif
+
    if (fd_info && fd_info->handleType) {
       /* From the Vulkan spec:
        *

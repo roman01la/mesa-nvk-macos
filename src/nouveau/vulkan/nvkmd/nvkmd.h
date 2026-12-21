@@ -412,7 +412,9 @@ nvkmd_try_create_pdev_nvgpu(struct vk_object_base *log_obj,
                             struct nvkmd_pdev **pdev_out);
 
 bool nvkmd_nvgpu_vram_shadow_enabled(void);
+bool nvkmd_nvgpu_vram_shadow_diff_enabled(void);
 bool nvkmd_nvgpu_mem_is_vram_shadow(const struct nvkmd_mem *mem);
+void nvkmd_nvgpu_mem_mark_shadow_vram_zeroed(struct nvkmd_mem *mem);
 
 typedef VkResult (*nvkmd_nvgpu_shadow_upload_fn)(void *ctx,
                                                  uint64_t dst_gpu_va,
