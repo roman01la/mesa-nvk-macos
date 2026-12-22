@@ -154,6 +154,7 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
                 nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
    queue->last_launch_dma_dw = NULL;
    queue->last_launch_dma_val = 0;
+   queue->shadow_disjoint_batch = false;
    nvk_upload_queue_reset_hazards(queue);
 
    if (time_point_out != NULL)
@@ -229,7 +230,8 @@ static VkResult
 nvk_upload_queue_upload_locked(struct nvk_device *dev,
                                struct nvk_upload_queue *queue,
                                uint64_t dst_addr,
-                               const void *src, size_t size)
+                               const void *src, size_t size,
+                               bool disjoint)
 {
    VkResult result;
 
@@ -239,12 +241,32 @@ nvk_upload_queue_upload_locked(struct nvk_device *dev,
    assert(dst_addr % 4 == 0);
    assert(size % 4 == 0);
 
+   bool first_need_sync;
+   if (disjoint) {
+      if (!queue->shadow_disjoint_batch) {
+         first_need_sync = queue->disable_pipeline ||
+                           (queue->last_launch_dma_dw != NULL);
+         queue->dirty_all = true;
+         queue->shadow_disjoint_batch = true;
+      } else {
+         first_need_sync = queue->disable_pipeline;
+      }
+   } else {
+      queue->shadow_disjoint_batch = false;
+      first_need_sync = nvk_upload_queue_check_and_mark_hazard(queue, dst_addr, size);
+   }
+
    while (size > 0) {
       const uint32_t cmd_size_dw = 12;
       if (queue->push.end + cmd_size_dw > queue->push.limit) {
          result = nvk_upload_queue_flush_locked(dev, queue, NULL);
          if (result != VK_SUCCESS)
             return result;
+         if (disjoint) {
+            queue->dirty_all = true;
+            queue->shadow_disjoint_batch = true;
+         }
+         first_need_sync = queue->disable_pipeline;
       }
       struct nv_push *p = &queue->push;
 
@@ -271,8 +293,8 @@ nvk_upload_queue_upload_locked(struct nvk_device *dev,
       P_NV90B5_LINE_LENGTH_IN(p, data_size);
       P_NV90B5_LINE_COUNT(p, 1);
 
-      const bool need_sync =
-         nvk_upload_queue_check_and_mark_hazard(queue, dst_addr, data_size);
+      const bool need_sync = first_need_sync;
+      first_need_sync = queue->disable_pipeline;
       uint32_t launch_val;
       VA_NV90B5_LAUNCH_DMA(launch_val, {
          .data_transfer_type = need_sync ? DATA_TRANSFER_TYPE_NON_PIPELINED
@@ -305,7 +327,22 @@ nvk_upload_queue_upload(struct nvk_device *dev,
    VkResult result;
 
    simple_mtx_lock(&queue->mutex);
-   result = nvk_upload_queue_upload_locked(dev, queue, dst_addr, src, size);
+   result = nvk_upload_queue_upload_locked(dev, queue, dst_addr, src, size, false);
+   simple_mtx_unlock(&queue->mutex);
+
+   return result;
+}
+
+VkResult
+nvk_upload_queue_upload_disjoint(struct nvk_device *dev,
+                                 struct nvk_upload_queue *queue,
+                                 uint64_t dst_addr,
+                                 const void *src, size_t size)
+{
+   VkResult result;
+
+   simple_mtx_lock(&queue->mutex);
+   result = nvk_upload_queue_upload_locked(dev, queue, dst_addr, src, size, true);
    simple_mtx_unlock(&queue->mutex);
 
    return result;
@@ -323,6 +360,7 @@ nvk_upload_queue_fill_locked(struct nvk_device *dev,
 
    assert(dst_addr % 4 == 0);
    assert(size % 4 == 0);
+   queue->shadow_disjoint_batch = false;
 
    while (size > 0) {
       const uint32_t cmd_size_dw = 14;

@@ -27,6 +27,7 @@ struct nvk_upload_queue {
    uint32_t last_launch_dma_val;
    uint64_t dirty_bloom[256];
    bool dirty_all;
+   bool shadow_disjoint_batch;
    bool disable_pipeline;
 };
 
@@ -47,6 +48,11 @@ VkResult nvk_upload_queue_upload(struct nvk_device *dev,
                                  struct nvk_upload_queue *queue,
                                  uint64_t dst_addr,
                                  const void *src, size_t size);
+
+VkResult nvk_upload_queue_upload_disjoint(struct nvk_device *dev,
+                                          struct nvk_upload_queue *queue,
+                                          uint64_t dst_addr,
+                                          const void *src, size_t size);
 
 VkResult nvk_upload_queue_fill(struct nvk_device *dev,
                                struct nvk_upload_queue *queue,

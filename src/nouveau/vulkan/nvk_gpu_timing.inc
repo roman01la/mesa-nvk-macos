@@ -196,8 +196,10 @@ timing_end_render(VkCommandBuffer cb, const VkRenderingEndInfoKHR *info)
 {
    nvk_CmdEndRendering2KHR(cb, info);
    struct nvk_timing_record *r = timing_record(cb);
-   if (r && r->rendering_depth && --r->rendering_depth == 0 && r->timed_render)
+   if (r && r->rendering_depth && --r->rendering_depth == 0 && r->timed_render) {
+      r->timed_render = false;
       timing_stop_pass(cb);
+   }
 }
 
 static void VKAPI_CALL
@@ -257,6 +259,129 @@ timing_rays_indirect(VkCommandBuffer cb, const VkStridedDeviceAddressRegionKHR *
 {
    bool active = timing_start_pass(cb, "rays-indirect", 0, 0, 0);
    nvk_CmdTraceRaysIndirectKHR(cb, gen, miss, hit, call, addr);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static uint32_t
+timing_bytes_to_kb(uint64_t bytes)
+{
+   uint64_t kb = (bytes + 1023ULL) / 1024ULL;
+   return kb > UINT32_MAX ? UINT32_MAX : (uint32_t)kb;
+}
+
+static void VKAPI_CALL
+timing_copy_mem(VkCommandBuffer cb, const VkCopyDeviceMemoryInfoKHR *info)
+{
+   uint64_t total = 0;
+   for (uint32_t i = 0; i < info->regionCount; i++)
+      total += info->pRegions[i].srcRange.size;
+   bool active = timing_start_pass(cb, "copy-buf", info->regionCount,
+                                   timing_bytes_to_kb(total), 0);
+   nvk_CmdCopyMemoryKHR(cb, info);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_copy_mem_to_img(VkCommandBuffer cb, const VkCopyDeviceMemoryImageInfoKHR *info)
+{
+   uint32_t w = 0, h = 0;
+   if (info->regionCount > 0) {
+      w = info->pRegions[0].imageExtent.width;
+      h = info->pRegions[0].imageExtent.height;
+   }
+   bool active = timing_start_pass(cb, "copy-buf2img", w, h, info->regionCount);
+   nvk_CmdCopyMemoryToImageKHR(cb, info);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_copy_img_to_mem(VkCommandBuffer cb, const VkCopyDeviceMemoryImageInfoKHR *info)
+{
+   uint32_t w = 0, h = 0;
+   if (info->regionCount > 0) {
+      w = info->pRegions[0].imageExtent.width;
+      h = info->pRegions[0].imageExtent.height;
+   }
+   bool active = timing_start_pass(cb, "copy-img2buf", w, h, info->regionCount);
+   nvk_CmdCopyImageToMemoryKHR(cb, info);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_copy_img(VkCommandBuffer cb, const VkCopyImageInfo2 *info)
+{
+   uint32_t w = 0, h = 0;
+   if (info->regionCount > 0) {
+      w = info->pRegions[0].extent.width;
+      h = info->pRegions[0].extent.height;
+   }
+   bool active = timing_start_pass(cb, "copy-img", w, h, info->regionCount);
+   nvk_CmdCopyImage2(cb, info);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_fill_mem(VkCommandBuffer cb, const VkDeviceAddressRangeKHR *dst,
+                VkAddressCommandFlagsKHR flags, uint32_t data)
+{
+   bool active = timing_start_pass(cb, "fill-buf",
+                                   timing_bytes_to_kb(dst->size), 0, 0);
+   nvk_CmdFillMemoryKHR(cb, dst, flags, data);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_update_mem(VkCommandBuffer cb, const VkDeviceAddressRangeKHR *dst,
+                  VkAddressCommandFlagsKHR flags, VkDeviceSize dataSize,
+                  const void *pData)
+{
+   bool active = timing_start_pass(cb, "upd-buf",
+                                   timing_bytes_to_kb(dataSize), 0, 0);
+   nvk_CmdUpdateMemoryKHR(cb, dst, flags, dataSize, pData);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_clear_color(VkCommandBuffer cb, VkImage image, VkImageLayout layout,
+                   const VkClearColorValue *color, uint32_t count,
+                   const VkImageSubresourceRange *ranges)
+{
+   bool active = timing_start_pass(cb, "clear-img", count, 0, 0);
+   nvk_CmdClearColorImage(cb, image, layout, color, count, ranges);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_clear_ds(VkCommandBuffer cb, VkImage image, VkImageLayout layout,
+                const VkClearDepthStencilValue *ds, uint32_t count,
+                const VkImageSubresourceRange *ranges)
+{
+   bool active = timing_start_pass(cb, "clear-img", count, 1, 0);
+   nvk_CmdClearDepthStencilImage(cb, image, layout, ds, count, ranges);
+   if (active)
+      timing_stop_pass(cb);
+}
+
+static void VKAPI_CALL
+timing_blit_img(VkCommandBuffer cb, const VkBlitImageInfo2 *info)
+{
+   uint32_t w = 0, h = 0;
+   if (info->regionCount > 0) {
+      int32_t dx = info->pRegions[0].dstOffsets[1].x - info->pRegions[0].dstOffsets[0].x;
+      int32_t dy = info->pRegions[0].dstOffsets[1].y - info->pRegions[0].dstOffsets[0].y;
+      w = (uint32_t)(dx < 0 ? -dx : dx);
+      h = (uint32_t)(dy < 0 ? -dy : dy);
+   }
+   bool active = timing_start_pass(cb, "blit-img", w, h, info->regionCount);
+   nvk_CmdBlitImage2(cb, info);
    if (active)
       timing_stop_pass(cb);
 }
@@ -347,5 +472,23 @@ nvk_timing_init(struct nvk_device *dev)
          t->CmdTraceRaysKHR = timing_rays;
       if (t->CmdTraceRaysIndirectKHR == nvk_CmdTraceRaysIndirectKHR)
          t->CmdTraceRaysIndirectKHR = timing_rays_indirect;
+      if (t->CmdCopyMemoryKHR == nvk_CmdCopyMemoryKHR)
+         t->CmdCopyMemoryKHR = timing_copy_mem;
+      if (t->CmdCopyMemoryToImageKHR == nvk_CmdCopyMemoryToImageKHR)
+         t->CmdCopyMemoryToImageKHR = timing_copy_mem_to_img;
+      if (t->CmdCopyImageToMemoryKHR == nvk_CmdCopyImageToMemoryKHR)
+         t->CmdCopyImageToMemoryKHR = timing_copy_img_to_mem;
+      if (t->CmdCopyImage2 == nvk_CmdCopyImage2)
+         t->CmdCopyImage2 = timing_copy_img;
+      if (t->CmdFillMemoryKHR == nvk_CmdFillMemoryKHR)
+         t->CmdFillMemoryKHR = timing_fill_mem;
+      if (t->CmdUpdateMemoryKHR == nvk_CmdUpdateMemoryKHR)
+         t->CmdUpdateMemoryKHR = timing_update_mem;
+      if (t->CmdClearColorImage == nvk_CmdClearColorImage)
+         t->CmdClearColorImage = timing_clear_color;
+      if (t->CmdClearDepthStencilImage == nvk_CmdClearDepthStencilImage)
+         t->CmdClearDepthStencilImage = timing_clear_ds;
+      if (t->CmdBlitImage2 == nvk_CmdBlitImage2)
+         t->CmdBlitImage2 = timing_blit_img;
    }
 }

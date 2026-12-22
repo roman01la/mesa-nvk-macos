@@ -66,11 +66,12 @@ nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
    info->cls_gpfifo = BLACKWELL_CHANNEL_GPFIFO_B; /* 0xCA6F */
 
    info->vram_size_B = hw.vram_size_bytes;
-   /* Expose usable 176 MB Write-Combining BAR1 direct-VRAM pool (slots 32..119 of 256 MB BAR1) */
+   /* Expose usable 240 MB Write-Combining BAR1 direct-VRAM pool (slots 4..123 of 256 MB BAR1;
+    * PD0 scan confirmed only slot 0 is occupied by GSP-RM). */
    const char *no_bar1_env = getenv("NVGPU_NO_BAR1");
    bool no_bar1 = (no_bar1_env && no_bar1_env[0] != '\0' && no_bar1_env[0] != '0');
    info->bar_size_B = (!no_bar1 && hw.bar1_size_bytes >= (256ULL << 20))
-                      ? (176ULL << 20) : 0ULL;
+                      ? (240ULL << 20) : 0ULL;
 
    /* Blackwell sm_120 shared memory configuration (matches nouveau_device.c) */
    static const uint16_t sm120_smem_kB[6] = { 0, 8, 16, 32, 64, 100 };

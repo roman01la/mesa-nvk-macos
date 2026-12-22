@@ -454,7 +454,7 @@ nvk_shadow_upload_cb(void *ctx, uint64_t dst_gpu_va,
                      const void *src_host_ptr, size_t size_B)
 {
    struct nvk_device *dev = ctx;
-   return nvk_upload_queue_upload(dev, &dev->upload, dst_gpu_va, src_host_ptr, size_B);
+   return nvk_upload_queue_upload_disjoint(dev, &dev->upload, dst_gpu_va, src_host_ptr, size_B);
 }
 
 static VkResult

@@ -20,7 +20,7 @@ nvk_upload_gart_ro_enabled(void)
    static int cached = -1;
    if (cached < 0) {
       const char *e = getenv("NVK_UPLOAD_GART_RO");
-      cached = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+      cached = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
    }
    return cached != 0;
 }
