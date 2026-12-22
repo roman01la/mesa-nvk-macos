@@ -14,6 +14,7 @@ mod liveness;
 mod lower_copy_swap;
 mod lower_par_copies;
 mod opt_bar_prop;
+mod opt_copy_cse;
 mod opt_copy_prop;
 mod opt_crs;
 mod opt_dce;

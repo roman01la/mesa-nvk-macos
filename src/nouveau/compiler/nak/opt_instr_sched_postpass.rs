@@ -335,4 +335,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn interleaves_equal_chains_without_stalls() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let mut instrs = Vec::new();
+        for _step in 0..4 {
+            for r in 0..8 {
+                let dst = RegRef::new(RegFile::GPR, r, 1);
+                let b = RegRef::new(RegFile::GPR, 8 + (r & 1), 1);
+                let c = RegRef::new(RegFile::GPR, 10 + ((r >> 1) & 1), 1);
+                instrs.push(Instr::new(OpFFma {
+                    dst: dst.into(),
+                    srcs: [dst.into(), b.into(), c.into()],
+                    saturate: false,
+                    rnd_mode: FRndMode::NearestEven,
+                    ftz: true,
+                    dnz: false,
+                }));
+            }
+        }
+
+        let (scheduled, cycle_count) = sched_buffer(&sm, instrs);
+        let dsts: Vec<u32> = scheduled
+            .map(|instr| match instr.op {
+                Op::FFma(op) => op.dst.as_reg().unwrap().base_idx(),
+                _ => panic!("Unexpected instruction"),
+            })
+            .collect();
+
+        let mut first_eight = dsts[..8].to_vec();
+        first_eight.sort();
+        assert_eq!(first_eight, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(
+            cycle_count <= 32 + 5,
+            "Expected no internal stalls, got cycle_count={cycle_count}"
+        );
+    }
 }

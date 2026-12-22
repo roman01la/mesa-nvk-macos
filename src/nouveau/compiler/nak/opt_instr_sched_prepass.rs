@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 // This is the maximum number of reserved gprs - (TODO: Model more cases where
 // we actually need 2)
-const SW_RESERVED_GPRS: i32 = 1;
+pub(crate) const SW_RESERVED_GPRS: i32 = 1;
 const SW_RESERVED_GPRS_SPILL: i32 = 2;
 
 /// Target number of free GPRs. This is used for the threshold to switch to
@@ -77,7 +77,7 @@ fn test_next_occupancy_cliff() {
     }
 }
 
-fn next_occupancy_cliff_with_reserved(
+pub(crate) fn next_occupancy_cliff_with_reserved(
     sm: &ShaderModelInfo,
     gprs: i32,
     reserved: i32,

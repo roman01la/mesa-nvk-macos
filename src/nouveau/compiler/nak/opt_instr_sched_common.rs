@@ -382,7 +382,7 @@ pub fn estimate_variable_latency(sm: &ShaderModelInfo, op: &Op) -> u32 {
 
 #[derive(Default, Clone)]
 pub struct NodeLabel {
-    pub cycles_to_end: u32,
+    pub cycles_to_start: u32,
     pub num_uses: u32,
 
     /// The first cycle that the instruction can begin executing
@@ -399,21 +399,21 @@ pub type DepGraph = graph::Graph<NodeLabel, EdgeLabel>;
 
 pub fn calc_statistics(g: &mut DepGraph) -> Vec<usize> {
     let mut initial_ready_list = Vec::new();
-    for i in (0..g.nodes.len()).rev() {
-        let node = &g.nodes[i];
-        let mut max_delay = 0;
-        for edge in &node.outgoing_edges {
-            assert!(edge.head_idx > i);
-            max_delay = max(
-                max_delay,
-                g.nodes[edge.head_idx].label.cycles_to_end + edge.label.latency,
-            );
-        }
-        let node = &mut g.nodes[i];
-        node.label.cycles_to_end = max_delay;
-        node.label.num_uses = node.outgoing_edges.len().try_into().unwrap();
-        if node.label.num_uses == 0 {
+    for i in 0..g.nodes.len() {
+        let cycles_to_start = g.nodes[i].label.cycles_to_start;
+        let num_uses = g.nodes[i].outgoing_edges.len();
+        if num_uses == 0 {
             initial_ready_list.push(i);
+        }
+        g.nodes[i].label.num_uses = num_uses.try_into().unwrap();
+        for edge_idx in 0..num_uses {
+            let head_idx = g.nodes[i].outgoing_edges[edge_idx].head_idx;
+            let latency = g.nodes[i].outgoing_edges[edge_idx].label.latency;
+            assert!(head_idx > i);
+            g.nodes[head_idx].label.cycles_to_start = max(
+                g.nodes[head_idx].label.cycles_to_start,
+                cycles_to_start + latency,
+            );
         }
     }
 
@@ -422,7 +422,7 @@ pub fn calc_statistics(g: &mut DepGraph) -> Vec<usize> {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReadyInstr {
-    cycles_to_end: u32,
+    cycles_to_start: u32,
 
     // We use the original instruction order as a final tie-breaker, the idea
     // being that the original schedule is often not too bad. Since we're
@@ -434,12 +434,12 @@ pub struct ReadyInstr {
 impl ReadyInstr {
     pub fn new<E>(g: &graph::Graph<NodeLabel, E>, i: usize) -> Self {
         let label = &g.nodes[i].label;
-        // NodeLabel::cycles_to_end is cycles from the beginning of the
+        // NodeLabel::cycles_to_start is cycles from the beginning of the
         // instruction to the top of the block, but we want from the end of the
         // instruction to the top of the block
-        let cycles_to_end = label.cycles_to_end + label.exec_latency;
+        let cycles_to_start = label.cycles_to_start + label.exec_latency;
         ReadyInstr {
-            cycles_to_end,
+            cycles_to_start,
             index: i,
         }
     }
@@ -471,7 +471,7 @@ pub fn save_graphviz(
         writeln!(
             w,
             "    {i} [label=\"{}\\n{}, {}\"];",
-            instr, l.cycles_to_end, l.num_uses
+            instr, l.cycles_to_start, l.num_uses
         )?;
     }
     for (i, node) in g.nodes.iter().enumerate() {
