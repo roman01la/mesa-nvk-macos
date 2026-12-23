@@ -87,6 +87,9 @@ struct nvkmd_nvgpu_mem {
    void *gart_client_map;          /* Active client Mach VM alias for GART buffer (eligible for promotion) */
    uint32_t gart_client_map_count; /* Number of active client maps (>1 disables in-place promotion) */
    uint64_t promoted_gart_iova;    /* Non-zero if promoted in place from GART (freed on mem_free, NOT munmapped) */
+   uint32_t promo_fault_count;     /* Post-promotion PROT_READ write faults */
+   uint32_t promo_dirty_submits;   /* Post-promotion submits with dirty chunks */
+   bool promo_demote_queued;       /* Queued for in-place demotion back to GART_RO */
 };
 
 #define NVK_SHADOW_EXT_META_MAGIC 0x4E565348U /* "NVSH" */
