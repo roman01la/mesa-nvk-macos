@@ -248,8 +248,20 @@ nvk_AllocateMemory(VkDevice device,
        (flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
        !(dedicated_info && dedicated_info->image != VK_NULL_HANDLE)) {
       bool gpu_ro = false;
+      bool dedicated_transfer_only = false;
       if (dedicated_info && dedicated_info->buffer != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(nvk_buffer, buffer, dedicated_info->buffer);
+         const VkBufferUsageFlags2KHR gart_keep_mask =
+            VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR |
+            VK_BUFFER_USAGE_2_TRANSFER_DST_BIT_KHR |
+            VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT_KHR |
+            VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR |
+            VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+            VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR;
+         if ((buffer->vk.usage & ~gart_keep_mask) == 0)
+            dedicated_transfer_only = true;
          const VkBufferUsageFlags write_usages =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
@@ -271,9 +283,32 @@ nvk_AllocateMemory(VkDevice device,
        * non-WSI UPLOAD allocations so GPU->CPU READBACK & Metal WSI staging
        * buffers always stay in real zero-copy DART GART. */
       if ((flags & NVKMD_MEM_CAN_MAP) &&
-          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+          !dedicated_transfer_only) {
          flags |= NVKMD_MEM_ALLOW_VRAM_SHADOW;
+         if ((int)pAllocateInfo->memoryTypeIndex == pdev->upload_vram_mem_type_idx)
+            flags |= NVKMD_MEM_PREFER_VRAM_UPLOAD;
       }
+   }
+   if (wsi_info == NULL &&
+       (flags & NVKMD_MEM_VRAM) && (flags & NVKMD_MEM_CAN_MAP) &&
+       !(flags & NVKMD_MEM_SHARED) &&
+       !(dedicated_info && dedicated_info->image != VK_NULL_HANDLE)) {
+      VkBufferUsageFlags2KHR desc_buf_mask =
+         VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+         VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+         VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
+#ifdef VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT
+      desc_buf_mask |= VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT;
+#endif
+      bool is_desc_buf = false;
+      if (dedicated_info && dedicated_info->buffer != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(nvk_buffer, buffer, dedicated_info->buffer);
+         if ((buffer->vk.usage & desc_buf_mask) != 0)
+            is_desc_buf = true;
+      }
+      if (!is_desc_buf)
+         flags |= NVKMD_MEM_ALLOW_BAR1_SHADOW;
    }
 #endif
 

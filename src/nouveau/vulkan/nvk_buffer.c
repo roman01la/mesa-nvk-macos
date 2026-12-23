@@ -189,18 +189,66 @@ nvk_GetDeviceBufferMemoryRequirements(
    const uint32_t alignment =
       nvk_get_buffer_alignment(nvk_device_physical(dev), pInfo->pCreateInfo);
 
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+#ifdef __APPLE__
+   const VkBufferUsageFlags2KHR usage_flags =
+      vk_buffer_usage_flags(pInfo->pCreateInfo);
+   VkBufferUsageFlags2KHR desc_buf_mask =
+      VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+      VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT;
+#ifdef VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT
+   desc_buf_mask |= VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT;
+#endif
+   if (pdev->transfer_gart_mem_type_idx >= 0) {
+      static int force_upload_vram = -1;
+      if (force_upload_vram < 0) {
+         const char *fe = getenv("NVK_FORCE_UPLOAD_VRAM");
+         force_upload_vram = (fe && fe[0] == '1' && fe[1] == '\0') ? 1 : 0;
+      }
+      const VkBufferUsageFlags2KHR geom_only_mask =
+         VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+      const VkBufferUsageFlags2KHR non_geom_ring_mask =
+         VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR |
+         VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+         VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+         VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+         desc_buf_mask;
+      if (force_upload_vram != 0 ||
+          ((usage_flags & geom_only_mask) != 0 &&
+           (usage_flags & non_geom_ring_mask) == 0)) {
+         memory_types &= ~BITFIELD_BIT(pdev->transfer_gart_mem_type_idx);
+      }
+   }
+#endif
+
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = memory_types,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = ext;
-         dedicated->prefersDedicatedAllocation = false;
-         dedicated->requiresDedicatedAllocation = false;
+#ifdef __APPLE__
+         if ((usage_flags & desc_buf_mask) != 0) {
+            dedicated->prefersDedicatedAllocation = true;
+            dedicated->requiresDedicatedAllocation = true;
+         } else
+#endif
+         {
+            dedicated->prefersDedicatedAllocation = false;
+            dedicated->requiresDedicatedAllocation = false;
+         }
          break;
       }
       default:

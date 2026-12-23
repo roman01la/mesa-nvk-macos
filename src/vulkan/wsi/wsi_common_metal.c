@@ -377,6 +377,7 @@ struct wsi_metal_present_info {
 
    struct u_cnd_monotonic present_id_cond;
    uint64_t present_id;
+   struct wsi_metal_swapchain *chain;
 };
 
 struct wsi_metal_swapchain {
@@ -785,7 +786,7 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id, uint64_t
 }
 
 struct wsi_metal_timing_cb_ctx {
-   struct wsi_metal_swapchain *chain;
+   struct wsi_metal_present_info *present_info;
    struct wsi_image *image;
    uint64_t timing_serial;
    uint64_t present_id;
@@ -797,20 +798,19 @@ static void
 wsi_metal_present_complete_ex(void *cb_ptr, uint64_t present_id, uint64_t presented_time_ns)
 {
    struct wsi_metal_timing_cb_ctx *ctx = cb_ptr;
-   struct wsi_metal_swapchain *chain = ctx->chain;
-   if (ctx->notify_present_id) {
-      mtx_lock(&chain->present_info->mutex);
-      if (present_id > chain->present_info->present_id) {
-         chain->present_info->present_id = present_id;
-         u_cnd_monotonic_broadcast(&chain->present_info->present_id_cond);
-      }
-      mtx_unlock(&chain->present_info->mutex);
-      wsi_metal_release_present_info(chain->present_info);
+   struct wsi_metal_present_info *present_info = ctx->present_info;
+   mtx_lock(&present_info->mutex);
+   if (ctx->notify_present_id && present_id > present_info->present_id) {
+      present_info->present_id = present_id;
+      u_cnd_monotonic_broadcast(&present_info->present_id_cond);
    }
-   if (ctx->notify_timing && chain->base.present_timing.active) {
+   struct wsi_metal_swapchain *chain = present_info->chain;
+   if (chain && ctx->notify_timing && chain->base.present_timing.active) {
       uint64_t ts = presented_time_ns ? presented_time_ns : os_time_get_nano();
       wsi_swapchain_present_timing_notify_completion(&chain->base, ctx->timing_serial, ts, ctx->image);
    }
+   mtx_unlock(&present_info->mutex);
+   wsi_metal_release_present_info(present_info);
    free(ctx);
 }
 
@@ -852,14 +852,13 @@ wsi_metal_attach_presented_handler(struct wsi_metal_swapchain *chain,
 
    struct wsi_metal_timing_cb_ctx *cb = malloc(sizeof(*cb));
    if (cb) {
-      cb->chain = chain;
+      cb->present_info = chain->present_info;
       cb->image = &image->base;
       cb->timing_serial = timing_serial;
       cb->present_id = present_id;
       cb->notify_present_id = want_pid;
       cb->notify_timing = want_timing;
-      if (want_pid)
-         wsi_metal_retain_present_info(chain->present_info);
+      wsi_metal_retain_present_info(chain->present_info);
       wsi_metal_layer_add_presented_handler(
          drawable, wsi_metal_present_complete_ex, cb, present_id);
    } else if (want_pid) {
@@ -1301,7 +1300,13 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    if (chain->base.wsi->sw)
       wsi_destroy_metal_layer_blit_context(chain->blit_context);
 
-   wsi_metal_release_present_info(chain->present_info);
+   if (chain->present_info) {
+      mtx_lock(&chain->present_info->mutex);
+      chain->present_info->chain = NULL;
+      mtx_unlock(&chain->present_info->mutex);
+      wsi_metal_release_present_info(chain->present_info);
+      chain->present_info = NULL;
+   }
 
    if (chain->base.wsi->metal.get_mtl4_command_queue) {
       void *mtl4_queue = chain->base.wsi->metal.get_mtl4_command_queue(chain->base.device);
@@ -1407,6 +1412,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_present_info;
    }
+   chain->present_info->chain = chain;
 
    if (wsi_device->metal.get_mtl4_command_queue) {
       void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);

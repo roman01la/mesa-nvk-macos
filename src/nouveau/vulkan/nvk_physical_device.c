@@ -1925,6 +1925,8 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
 
    pdev->nvkmd = nvkmd;
    pdev->info = nvkmd->dev_info;
+   pdev->transfer_gart_mem_type_idx = -1;
+   pdev->upload_vram_mem_type_idx = -1;
    pdev->gb205_ttu = false;
 #ifdef __APPLE__
    const char *ttu = getenv("NVK_GB205_TTU");
@@ -1959,9 +1961,22 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
          .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
       };
 
-      if (pdev->info.bar_size_B > 0 &&
-          pdev->info.bar_size_B < pdev->info.vram_size_B &&
-          pdev->info.cls_eng3d >= MAXWELL_A) {
+      bool split_bar_heap = pdev->info.bar_size_B > 0 &&
+                            pdev->info.bar_size_B < pdev->info.vram_size_B &&
+                            pdev->info.cls_eng3d >= MAXWELL_A;
+#ifdef __APPLE__
+      /* Keep the 4,080 MiB ReBAR heap split by default on macOS USB4 so
+       * VKD3D-Proton places bindless VK_EXT_descriptor_buffer heaps in 4 GiB
+       * zero-copy WC BAR1 without routing bulk streaming UPLOAD writes onto
+       * USB4's uncoalesced ~160 MB/s CPU->BAR1 MMIO path. Set
+       * NVK_UNIFY_REBAR_HEAP=1 to opt into unified HVV topology. */
+      const char *unify_env = getenv("NVK_UNIFY_REBAR_HEAP");
+      if (pdev->info.bar_size_B >= (1ULL << 30) &&
+          unify_env && unify_env[0] == '1' && unify_env[1] == '\0') {
+         split_bar_heap = false;
+      }
+#endif
+      if (split_bar_heap) {
          bar_heap_idx = pdev->mem_heap_count++;
          pdev->mem_heaps[bar_heap_idx] = (struct nvk_memory_heap) {
             .size = pdev->info.bar_size_B,
@@ -2039,11 +2054,26 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
        * shadowed memory, while D3D12_HEAP_TYPE_READBACK (requiring HOST_CACHED)
        * always lands in real zero-copy DART GART. */
       if (nvkmd_nvgpu_vram_shadow_enabled()) {
-         pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
-            .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            .heapIndex = sysmem_heap_idx,
-         };
+         if (nvkmd_nvgpu_upload_to_vram_enabled()) {
+            pdev->transfer_gart_mem_type_idx = pdev->mem_type_count++;
+            pdev->mem_types[pdev->transfer_gart_mem_type_idx] = (VkMemoryType) {
+               .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+               .heapIndex = sysmem_heap_idx,
+            };
+            pdev->upload_vram_mem_type_idx = pdev->mem_type_count++;
+            pdev->mem_types[pdev->upload_vram_mem_type_idx] = (VkMemoryType) {
+               .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+               .heapIndex = sysmem_heap_idx,
+            };
+         } else {
+            pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
+               .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+               .heapIndex = sysmem_heap_idx,
+            };
+         }
       }
 #endif
       /* On discrete GPUs, all sysmem maps are cached+coherent and the GPU

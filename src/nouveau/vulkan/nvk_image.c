@@ -1445,6 +1445,10 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
 {
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    uint32_t memory_types = (1 << pdev->mem_type_count) - 1;
+#ifdef __APPLE__
+   if (pdev->upload_vram_mem_type_idx >= 0)
+      memory_types &= ~BITFIELD_BIT(pdev->upload_vram_mem_type_idx);
+#endif
 
    /* Remove non host visible heaps from the types for host image copy in case
     * of potential issues when we do not have ReBAR.

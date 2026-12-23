@@ -89,9 +89,10 @@ nvk_macos_bridge_query_mem(VkDevice _device, VkDeviceMemory _memory,
       return 0;
    }
 
-   if (mem->is_bar1 && mem->gart_cpu_ptr) {
+   void *bar1_ptr = mem->bar1_wc_ptr ? mem->bar1_wc_ptr : mem->gart_cpu_ptr;
+   if (!mem->is_vram_shadow && mem->is_bar1 && bar1_ptr) {
       uint64_t bar1_off = 0;
-      int rc = nvgpu_vk_get_bar1_offset(nvdev->nvgpu, mem->gart_cpu_ptr, &bar1_off);
+      int rc = nvgpu_vk_get_bar1_offset(nvdev->nvgpu, bar1_ptr, &bar1_off);
       if (rc != 0)
          return rc;
       out->kind = NVK_MACOS_MEM_BAR1;

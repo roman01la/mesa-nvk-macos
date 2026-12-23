@@ -65,6 +65,14 @@ enum nvkmd_mem_flags {
    /** This GART memory object is GPU-read-only and L2-cached (PCF=0x18;
     * needs pre-exec L2 sysmem invalidate only, no post-exec WFI+L2 flush). */
    NVKMD_MEM_GART_CACHED_RO = 1 << 8,
+
+   /** GPU-read HOST_VISIBLE upload memory: promote to spare WC BAR1 or 2-state
+    * GDDR7 VRAM shadow immediately (threshold=0) instead of USB4 DART GART. */
+   NVKMD_MEM_PREFER_VRAM_UPLOAD = 1 << 9,
+
+   /** Client VkDeviceMemory BAR1 allocation eligible for Normal-WB host shadow
+    * + naturally aligned direct WC BAR1 burst sync. */
+   NVKMD_MEM_ALLOW_BAR1_SHADOW = 1 << 10,
 };
 
 #define NVKMD_MEM_PLACEMENT_FLAGS \
@@ -412,6 +420,7 @@ nvkmd_try_create_pdev_nvgpu(struct vk_object_base *log_obj,
                             struct nvkmd_pdev **pdev_out);
 
 bool nvkmd_nvgpu_vram_shadow_enabled(void);
+bool nvkmd_nvgpu_upload_to_vram_enabled(void);
 bool nvkmd_nvgpu_vram_shadow_diff_enabled(void);
 bool nvkmd_nvgpu_mem_is_vram_shadow(const struct nvkmd_mem *mem);
 void nvkmd_nvgpu_mem_mark_shadow_vram_zeroed(struct nvkmd_mem *mem);
@@ -426,6 +435,14 @@ VkResult nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                                          nvkmd_nvgpu_shadow_upload_fn upload_fn,
                                          nvkmd_nvgpu_shadow_sync_fn sync_fn,
                                          void *ctx);
+
+void nvkmd_nvgpu_record_vb_va(uint64_t va);
+bool nvkmd_nvgpu_has_pending_vram_promotions(void);
+VkResult nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
+                                                 VkResult (*sync_queue_fn)(void *ctx),
+                                                 nvkmd_nvgpu_shadow_upload_fn upload_fn,
+                                                 nvkmd_nvgpu_shadow_sync_fn sync_fn,
+                                                 void *ctx);
 #endif
 
 static inline void

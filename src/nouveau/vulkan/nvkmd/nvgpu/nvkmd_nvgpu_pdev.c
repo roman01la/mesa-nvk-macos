@@ -66,12 +66,18 @@ nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
    info->cls_gpfifo = BLACKWELL_CHANNEL_GPFIFO_B; /* 0xCA6F */
 
    info->vram_size_B = hw.vram_size_bytes;
-   /* Expose usable 240 MB Write-Combining BAR1 direct-VRAM pool (slots 4..123 of 256 MB BAR1;
-    * PD0 scan confirmed only slot 0 is occupied by GSP-RM). */
+   /* Expose usable Write-Combining BAR1 direct-VRAM pool (matches nvgpu_vk.c's
+    * 4-slot low + 4-slot high = 16 MiB guard: 256 MB -> 240 MB, 512 MB -> 496 MB,
+    * 4,096 MB -> 4,080 MB). */
    const char *no_bar1_env = getenv("NVGPU_NO_BAR1");
    bool no_bar1 = (no_bar1_env && no_bar1_env[0] != '\0' && no_bar1_env[0] != '0');
-   info->bar_size_B = (!no_bar1 && hw.bar1_size_bytes >= (256ULL << 20))
-                      ? (240ULL << 20) : 0ULL;
+   const uint64_t bar1_guard_B = 16ULL << 20;
+   const uint64_t bar1_aligned_B = hw.bar1_size_bytes & ~((2ULL << 20) - 1ULL);
+   uint64_t usable_bar1_B = (!no_bar1 && bar1_aligned_B >= (256ULL << 20))
+                            ? (bar1_aligned_B - bar1_guard_B) : 0ULL;
+   if (info->vram_size_B > 0 && usable_bar1_B > info->vram_size_B)
+      usable_bar1_B = info->vram_size_B;
+   info->bar_size_B = usable_bar1_B;
 
    /* Blackwell sm_120 shared memory configuration (matches nouveau_device.c) */
    static const uint16_t sm120_smem_kB[6] = { 0, 8, 16, 32, 64, 100 };

@@ -15,6 +15,7 @@
 #ifdef __APPLE__
 #include "nvk_descriptor_set.h"
 #include "nvk_descriptor_table.h"
+#include "nvkmd/nvkmd.h"
 extern const char *nvkmd_nvgpu_classify_va(struct nvkmd_dev *dev, uint64_t va);
 extern void nvkmd_nvgpu_diag_dump_mem(const char *tag);
 
@@ -4767,6 +4768,7 @@ nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    const VkDeviceAddressRangeKHR addr_range = pInfo->addressRange;
 #ifdef __APPLE__
+   nvkmd_nvgpu_record_vb_va(addr_range.address);
    if (diag_depth_draw_on()) tl_dd.ib_addr = addr_range.address;
 #endif
 
@@ -4936,6 +4938,7 @@ nvk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
 
       nvk_cmd_bind_vertex_buffer(cmd, idx, addr_range);
 #ifdef __APPLE__
+      nvkmd_nvgpu_record_vb_va(addr_range.address);
       if (diag_depth_draw_on() && idx < 32) {
          tl_dd.vb_addr[idx] = addr_range.address;
          tl_dd.vb_seen_mask |= (1u << idx);

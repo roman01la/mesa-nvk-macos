@@ -52,9 +52,11 @@ struct nvk_physical_device {
 
    // TODO: add mapable VRAM heap if possible
    struct nvk_memory_heap mem_heaps[3];
-   VkMemoryType mem_types[4];
+   VkMemoryType mem_types[5];
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
+   int8_t transfer_gart_mem_type_idx;
+   int8_t upload_vram_mem_type_idx;
 
    struct nvk_queue_family queue_families[6];
    uint8_t queue_family_count;

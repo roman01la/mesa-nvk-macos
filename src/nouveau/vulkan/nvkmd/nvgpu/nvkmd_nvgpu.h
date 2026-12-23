@@ -63,6 +63,7 @@ struct nvkmd_nvgpu_mem {
    uint64_t imported_export_id; /* Non-zero if imported via VK_KHR_external_memory_fd */
    uint64_t phys_or_iova;
    void *gart_cpu_ptr;
+   void *bar1_wc_ptr;
    uint8_t pte_kind;
    uint16_t tile_mode;
 
@@ -83,6 +84,9 @@ struct nvkmd_nvgpu_mem {
    int shadow_shm_fd;            /* Unlinked POSIX shm FD for cross-process thunk sharing (-1 if anon) */
    uint64_t shadow_shm_total_B;  /* Total bytes of shm segment (data_aligned + meta_aligned) */
    uint64_t shadow_ext_meta_off; /* Byte offset of struct nvk_shadow_ext_meta in shm segment */
+   void *gart_client_map;          /* Active client Mach VM alias for GART buffer (eligible for promotion) */
+   uint32_t gart_client_map_count; /* Number of active client maps (>1 disables in-place promotion) */
+   uint64_t promoted_gart_iova;    /* Non-zero if promoted in place from GART (freed on mem_free, NOT munmapped) */
 };
 
 #define NVK_SHADOW_EXT_META_MAGIC 0x4E565348U /* "NVSH" */

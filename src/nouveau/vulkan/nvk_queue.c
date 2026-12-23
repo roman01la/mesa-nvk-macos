@@ -463,6 +463,33 @@ nvk_shadow_sync_cb(void *ctx)
    struct nvk_device *dev = ctx;
    return nvk_upload_queue_sync(dev, &dev->upload);
 }
+
+struct nvk_promote_cb_ctx {
+   struct nvk_device *dev;
+   struct nvk_queue *queue;
+};
+
+static VkResult
+nvk_promote_queue_sync_cb(void *ctx)
+{
+   struct nvk_promote_cb_ctx *p = ctx;
+   return nvkmd_ctx_sync(p->queue->exec_ctx, &p->queue->vk.base);
+}
+
+static VkResult
+nvk_promote_upload_cb(void *ctx, uint64_t dst_va,
+                      const void *src, size_t sz)
+{
+   struct nvk_promote_cb_ctx *p = ctx;
+   return nvk_upload_queue_upload_disjoint(p->dev, &p->dev->upload, dst_va, src, sz);
+}
+
+static VkResult
+nvk_promote_sync_cb(void *ctx)
+{
+   struct nvk_promote_cb_ctx *p = ctx;
+   return nvk_upload_queue_sync(p->dev, &p->dev->upload);
+}
 #endif
 
 static VkResult
@@ -483,6 +510,17 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
          return result;
 
 #ifdef __APPLE__
+      if (nvkmd_nvgpu_has_pending_vram_promotions()) {
+         struct nvk_promote_cb_ctx pctx = { .dev = dev, .queue = queue };
+         result = nvkmd_nvgpu_promote_pending_vram_shadow(dev->nvkmd,
+                                                          nvk_promote_queue_sync_cb,
+                                                          nvk_promote_upload_cb,
+                                                          nvk_promote_sync_cb,
+                                                          &pctx);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+
       result = nvkmd_nvgpu_sync_shadow_buffers(dev->nvkmd,
                                                nvk_shadow_upload_cb,
                                                nvk_shadow_sync_cb,
