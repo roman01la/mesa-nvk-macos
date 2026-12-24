@@ -147,6 +147,28 @@ nvk_as_size_internal(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count)
 
 #include "nvk_ttu_build.h"
 
+static bool
+nvk_bvh_use_ploc(void)
+{
+   static int s_ploc = -1;
+   if (s_ploc < 0) {
+      const char *v = getenv("NVK_BVH_LBVH");
+      s_ploc = (v && v[0] == '1') ? 0 : 1;
+   }
+   return s_ploc != 0;
+}
+
+static bool
+nvk_bvh_tlas_ploc(void)
+{
+   static int s_tlas_ploc = -1;
+   if (s_tlas_ploc < 0) {
+      const char *v = getenv("NVK_BVH_TLAS_PLOC");
+      s_tlas_ploc = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_tlas_ploc != 0;
+}
+
 static void
 nvk_as_get_build_config(VkDevice device,
                         struct vk_acceleration_structure_build_state *state)
@@ -161,10 +183,25 @@ nvk_as_get_build_config(VkDevice device,
                       (type == VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
                        type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
                        type == VK_GEOMETRY_TYPE_AABBS_KHR);
-   state->config.internal_type = refit ? VK_INTERNAL_BUILD_TYPE_REFIT : VK_INTERNAL_BUILD_TYPE_LBVH;
+   /* Use Mesa's PLOC SAH builder for static BLASes (matches Mesa runtime default:
+    * skips ALLOW_UPDATE / PREFER_FAST_BUILD so refits keep LBVH topology & fast build). */
+   const bool static_blas_ploc =
+      !refit && nvk_bvh_use_ploc() && state->leaf_node_count > 4 &&
+      type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+      !(info->flags & (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR));
+   const bool tlas_ploc =
+      !refit && nvk_bvh_use_ploc() && nvk_bvh_tlas_ploc() && state->leaf_node_count > 4 &&
+      type == VK_GEOMETRY_TYPE_INSTANCES_KHR && !allow;
+   const bool use_ploc = static_blas_ploc || tlas_ploc;
+   state->config.internal_type = refit ? VK_INTERNAL_BUILD_TYPE_REFIT :
+                                 (use_ploc ? VK_INTERNAL_BUILD_TYPE_PLOC :
+                                  VK_INTERNAL_BUILD_TYPE_LBVH);
    /* Vulkan preserves inactive primitive membership, but instance masks may change. */
    state->config.updateable = allow && type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-   state->config.u64_keys = false;
+   /* 60-bit Morton keys (20 bits/axis) prevent coarse-grid collisions on large TLAS scenes. */
+   state->config.u64_keys = !refit && nvk_bvh_use_ploc() &&
+                            (type == VK_GEOMETRY_TYPE_INSTANCES_KHR);
    state->config.late_pair_compression = false;
    state->config.build_flags = 0;
 }
@@ -611,6 +648,34 @@ nvk_CmdBuildAccelerationStructuresKHR(
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+
+#ifdef __APPLE__
+   for (uint32_t i = 0; i < infoCount; i++) {
+      const bool static_blas =
+         pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+         pInfos[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
+         !(pInfos[i].flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
+      for (uint32_t g = 0; g < pInfos[i].geometryCount; g++) {
+         const VkAccelerationStructureGeometryKHR *geom =
+            pInfos[i].ppGeometries ? pInfos[i].ppGeometries[g] : &pInfos[i].pGeometries[g];
+         if (!geom)
+            continue;
+         if (geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+            if (static_blas) {
+               nvkmd_nvgpu_record_geom_va(geom->geometry.triangles.vertexData.deviceAddress, 64U);
+               nvkmd_nvgpu_record_geom_va(geom->geometry.triangles.indexData.deviceAddress, 64U);
+               nvkmd_nvgpu_record_geom_va(geom->geometry.triangles.transformData.deviceAddress, 64U);
+            } else {
+               nvkmd_nvgpu_record_bda_va(geom->geometry.triangles.vertexData.deviceAddress, 8U);
+               nvkmd_nvgpu_record_bda_va(geom->geometry.triangles.indexData.deviceAddress, 8U);
+               nvkmd_nvgpu_record_bda_va(geom->geometry.triangles.transformData.deviceAddress, 8U);
+            }
+         } else if (geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+            nvkmd_nvgpu_record_bda_va(geom->geometry.instances.data.deviceAddress, 8U);
+         }
+      }
+   }
+#endif
 
    struct nvk_compute_state save = nvk_bvh_begin(cmd);
 

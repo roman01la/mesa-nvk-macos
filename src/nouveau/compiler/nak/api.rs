@@ -591,6 +591,33 @@ fn nak_compile_shader_internal(
     }
 
     let code = sm.encode_shader(&s);
+    if env::var_os("NVK_SHADER_STATS").is_some_and(|v| v == "1")
+        && (s.info.uses_ttu || s.info.num_gprs >= 64 || s.info.slm_size > 0)
+    {
+        let stage_name = match &s.info.stage {
+            ShaderStageInfo::Compute(_) => "cs",
+            ShaderStageInfo::Vertex(_) => "vs",
+            ShaderStageInfo::Fragment(_) => "fs",
+            ShaderStageInfo::Geometry(_) => "gs",
+            ShaderStageInfo::TessellationInit(_) => "tcs",
+            ShaderStageInfo::Tessellation(_) => "tes",
+            ShaderStageInfo::Task(_) => "task",
+            ShaderStageInfo::Mesh(_) => "mesh",
+        };
+        let hw_gprs = max(4, s.info.num_gprs as u32 + sm.hw_reserved_gprs());
+        eprintln!(
+            "[nak-stats] stage={} sm={} ttu={} gprs={} warps/sm={} slm={} spills={} fills={} instrs={}",
+            stage_name,
+            sm.sm(),
+            u8::from(s.info.uses_ttu),
+            hw_gprs,
+            s.info.max_warps_per_sm,
+            s.info.slm_size,
+            s.info.num_spills_to_mem,
+            s.info.num_fills_from_mem,
+            s.info.num_instrs,
+        );
+    }
     let bin = Box::new(ShaderBin::new(&sm, &s.info, fs_key, code, &asm));
     Box::into_raw(bin) as *mut nak_shader_bin
 }

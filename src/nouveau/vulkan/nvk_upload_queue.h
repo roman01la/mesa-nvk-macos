@@ -58,4 +58,9 @@ VkResult nvk_upload_queue_fill(struct nvk_device *dev,
                                struct nvk_upload_queue *queue,
                                uint64_t dst_addr, uint32_t data, size_t size);
 
+VkResult nvk_upload_queue_copy_va(struct nvk_device *dev,
+                                  struct nvk_upload_queue *queue,
+                                  uint64_t dst_addr, uint64_t src_addr,
+                                  size_t size, bool disjoint);
+
 #endif /* NVK_UPLOAD_QUEUE_H */

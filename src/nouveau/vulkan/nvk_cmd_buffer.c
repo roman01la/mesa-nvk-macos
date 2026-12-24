@@ -69,6 +69,9 @@ nvk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    nvk_cmd_pool_free_qmd_list(pool, &cmd->owned_qmd);
    util_dynarray_fini(&cmd->pushes);
    util_dynarray_fini(&cmd->copy_memory_indirect_temps);
+#ifdef __APPLE__
+   util_dynarray_fini(&cmd->upload_mems);
+#endif
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -104,6 +107,9 @@ nvk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    list_inithead(&cmd->owned_qmd);
    cmd->pushes = UTIL_DYNARRAY_INIT;
    cmd->copy_memory_indirect_temps = UTIL_DYNARRAY_INIT;
+#ifdef __APPLE__
+   cmd->upload_mems = UTIL_DYNARRAY_INIT;
+#endif
 
    cmd->prev_subc = ffs(nvk_cmd_buffer_subchannel_mask(cmd)) - 1;
 
@@ -139,6 +145,9 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
 
    util_dynarray_clear(&cmd->pushes);
    util_dynarray_clear(&cmd->copy_memory_indirect_temps);
+#ifdef __APPLE__
+   util_dynarray_clear(&cmd->upload_mems);
+#endif
 
    memset(&cmd->state, 0, sizeof(cmd->state));
 }
@@ -184,10 +193,15 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
    if (result != VK_SUCCESS)
       return result;
 
-   if (force_gart)
+   if (force_gart) {
       list_addtail(&(*mem_out)->link, &cmd->owned_gart_mem);
-   else
+   } else {
       list_addtail(&(*mem_out)->link, &cmd->owned_mem);
+#ifdef __APPLE__
+      if ((*mem_out)->staging_mem != NULL)
+         util_dynarray_append_typed(&cmd->upload_mems, struct nvk_cmd_mem *, *mem_out);
+#endif
+   }
 
    return VK_SUCCESS;
 }
@@ -269,10 +283,20 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
 
    assert(offset <= NVK_CMD_MEM_SIZE);
    if (cmd->upload_mem != NULL && size <= NVK_CMD_MEM_SIZE - offset) {
+#ifdef __APPLE__
+      *addr = cmd->upload_mem->mem->va->addr + cmd->upload_mem->mem_offset_B + offset;
+      void *cpu_base = cmd->upload_mem->staging_mem
+                          ? ((char *)cmd->upload_mem->staging_mem->map + cmd->upload_mem->mem_offset_B)
+                          : ((char *)cmd->upload_mem->mem->map + cmd->upload_mem->mem_offset_B);
+      *ptr = (char *)cpu_base + offset;
+      cmd->upload_offset = offset + size;
+      if (cmd->upload_offset > cmd->upload_mem->used_B)
+         cmd->upload_mem->used_B = cmd->upload_offset;
+#else
       *addr = cmd->upload_mem->mem->va->addr + offset;
       *ptr = (char *)cmd->upload_mem->mem->map + offset;
-
       cmd->upload_offset = offset + size;
+#endif
 
       return VK_SUCCESS;
    }
@@ -282,8 +306,15 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
    if (unlikely(result != VK_SUCCESS))
       return result;
 
+#ifdef __APPLE__
+   *addr = mem->mem->va->addr + mem->mem_offset_B;
+   *ptr = mem->staging_mem ? ((char *)mem->staging_mem->map + mem->mem_offset_B)
+                           : ((char *)mem->mem->map + mem->mem_offset_B);
+   mem->used_B = size;
+#else
    *addr = mem->mem->va->addr;
    *ptr = mem->mem->map;
+#endif
 
    /* Pick whichever of the current upload BO and the new BO will have more
     * room left to be the BO for the next upload.  If our upload size is
@@ -390,8 +421,18 @@ nvk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 static void
 flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
 {
-   list_for_each_entry_safe(struct nvk_cmd_mem, mem, mem_list, link)
+   list_for_each_entry_safe(struct nvk_cmd_mem, mem, mem_list, link) {
+#ifdef __APPLE__
+      if (mem->staging_mem != NULL) {
+         if (mem->used_B > 0)
+            nvkmd_mem_sync_map_to_gpu(mem->staging_mem, mem->mem_offset_B, mem->used_B);
+      } else {
+         nvkmd_mem_sync_map_to_gpu(mem->mem, mem->mem_offset_B, NVK_CMD_MEM_SIZE);
+      }
+#else
       nvkmd_mem_sync_map_to_gpu(mem->mem, 0, mem->mem->size_B);
+#endif
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -440,6 +481,9 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
        * do with it is reset it.  vkResetCommandPool() has similar language.
        */
       util_dynarray_append_dynarray(&cmd->pushes, &other->pushes);
+#ifdef __APPLE__
+      util_dynarray_append_dynarray(&cmd->upload_mems, &other->upload_mems);
+#endif
 
       cmd->prev_subc = nvk_cmd_buffer_last_subchannel(other);
    }
@@ -1250,8 +1294,13 @@ nvk_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer,
 
    nvk_cmd_bind_device_heaps(cmd);
 
-   for (uint32_t i = 0; i < bufferCount; i++)
+   for (uint32_t i = 0; i < bufferCount; i++) {
       cmd->state.descriptor_buffers[i] = pBindingInfos[i].address;
+#ifdef __APPLE__
+      if (pBindingInfos[i].address != 0)
+         nvkmd_nvgpu_record_bda_va(pBindingInfos[i].address, 8U);
+#endif
+   }
 }
 
 static void

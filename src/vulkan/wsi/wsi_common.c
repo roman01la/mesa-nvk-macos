@@ -43,6 +43,9 @@
 
 #include <assert.h>
 #include <time.h>
+#ifdef __APPLE__
+#include "wsi_pack_ycocg422_spv.h"
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -190,27 +193,46 @@ wsi_device_init(struct wsi_device *wsi,
    wsi->func = (PFN_vk##func)proc_addr(pdevice, "vk" #func)
    WSI_GET_CB(AllocateMemory);
    WSI_GET_CB(AllocateCommandBuffers);
+   WSI_GET_CB(AllocateDescriptorSets);
    WSI_GET_CB(BindBufferMemory);
    WSI_GET_CB(BindImageMemory);
    WSI_GET_CB(BeginCommandBuffer);
+   WSI_GET_CB(CmdBindDescriptorSets);
+   WSI_GET_CB(CmdBindPipeline);
+   WSI_GET_CB(CmdCopyBuffer);
+   WSI_GET_CB(CmdDispatch);
    WSI_GET_CB(CmdPipelineBarrier);
    WSI_GET_CB(CmdCopyImage);
    WSI_GET_CB(CmdCopyImageToBuffer);
+   WSI_GET_CB(CmdPushConstants);
    WSI_GET_CB(CmdResetQueryPool);
    WSI_GET_CB(ResetQueryPoolEXT);
    WSI_GET_CB(CmdWriteTimestamp);
    WSI_GET_CB(CreateBuffer);
    WSI_GET_CB(CreateCommandPool);
+   WSI_GET_CB(CreateComputePipelines);
+   WSI_GET_CB(CreateDescriptorPool);
+   WSI_GET_CB(CreateDescriptorSetLayout);
    WSI_GET_CB(CreateFence);
    WSI_GET_CB(CreateImage);
+   WSI_GET_CB(CreateImageView);
+   WSI_GET_CB(CreatePipelineLayout);
    WSI_GET_CB(CreateQueryPool);
    WSI_GET_CB(CreateSemaphore);
+   WSI_GET_CB(CreateShaderModule);
    WSI_GET_CB(DestroyBuffer);
    WSI_GET_CB(DestroyCommandPool);
+   WSI_GET_CB(DestroyDescriptorPool);
+   WSI_GET_CB(DestroyDescriptorSetLayout);
    WSI_GET_CB(DestroyFence);
    WSI_GET_CB(DestroyImage);
+   WSI_GET_CB(DestroyImageView);
+   WSI_GET_CB(DestroyPipeline);
+   WSI_GET_CB(DestroyPipelineLayout);
    WSI_GET_CB(DestroyQueryPool);
    WSI_GET_CB(DestroySemaphore);
+   WSI_GET_CB(DestroyShaderModule);
+   WSI_GET_CB(UpdateDescriptorSets);
    WSI_GET_CB(EndCommandBuffer);
    WSI_GET_CB(FreeMemory);
    WSI_GET_CB(FreeCommandBuffers);
@@ -596,6 +618,164 @@ wsi_swapchain_init(const struct wsi_device *wsi,
    if (result != VK_SUCCESS)
       goto fail;
 
+#ifdef __APPLE__
+   if (chain->image_info.pack_422 && chain->blit.queue != NULL &&
+       wsi->CreateShaderModule && wsi->CreateDescriptorSetLayout &&
+       wsi->CreatePipelineLayout && wsi->CreateComputePipelines &&
+       wsi->CreateDescriptorPool && wsi->AllocateDescriptorSets &&
+       wsi->CreateImageView && wsi->UpdateDescriptorSets &&
+       wsi->CmdBindPipeline && wsi->CmdBindDescriptorSets &&
+       wsi->CmdPushConstants && wsi->CmdDispatch && wsi->CmdCopyBuffer) {
+      VkResult pres = VK_SUCCESS;
+      VkShaderModule sm = VK_NULL_HANDLE;
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+         {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+      };
+      const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindings = bindings,
+      };
+      pres = wsi->CreateDescriptorSetLayout(_device, &dsl_ci, &chain->alloc,
+                                            &chain->blit.pack_ds_layout);
+      if (pres == VK_SUCCESS) {
+         const VkPushConstantRange pcr = {
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .offset = 0,
+            .size = 16,
+         };
+         const VkPipelineLayoutCreateInfo pl_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1,
+            .pSetLayouts = &chain->blit.pack_ds_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &pcr,
+         };
+         pres = wsi->CreatePipelineLayout(_device, &pl_ci, &chain->alloc,
+                                          &chain->blit.pack_pipe_layout);
+      }
+      if (pres == VK_SUCCESS) {
+         const VkShaderModuleCreateInfo sm_ci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(wsi_pack_ycocg422_spv),
+            .pCode = wsi_pack_ycocg422_spv,
+         };
+         pres = wsi->CreateShaderModule(_device, &sm_ci, &chain->alloc, &sm);
+      }
+      if (pres == VK_SUCCESS) {
+         const VkComputePipelineCreateInfo cp_ci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+               .module = sm,
+               .pName = "main",
+            },
+            .layout = chain->blit.pack_pipe_layout,
+         };
+         pres = wsi->CreateComputePipelines(_device, VK_NULL_HANDLE, 1, &cp_ci,
+                                            &chain->alloc, &chain->blit.pack_pipeline);
+      }
+      if (sm != VK_NULL_HANDLE)
+         wsi->DestroyShaderModule(_device, sm, &chain->alloc);
+
+      if (pres == VK_SUCCESS) {
+         const uint32_t max_pack_sets = MAX2(pCreateInfo->minImageCount * 2U, 16U);
+         const VkDescriptorPoolSize psizes[2] = {
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, max_pack_sets },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_pack_sets },
+         };
+         const VkDescriptorPoolCreateInfo dp_ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = max_pack_sets,
+            .poolSizeCount = 2,
+            .pPoolSizes = psizes,
+         };
+         pres = wsi->CreateDescriptorPool(_device, &dp_ci, &chain->alloc,
+                                          &chain->blit.pack_desc_pool);
+      }
+      if (pres == VK_SUCCESS) {
+         chain->blit.pack_cmd_pools =
+            vk_zalloc(&chain->alloc,
+                      sizeof(VkCommandPool) * wsi->queue_family_count, 8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!chain->blit.pack_cmd_pools) {
+            pres = VK_ERROR_OUT_OF_HOST_MEMORY;
+         } else {
+            uint32_t qf_cnt = wsi->queue_family_count;
+            VkQueueFamilyProperties *qprops =
+               malloc(sizeof(*qprops) * qf_cnt);
+            if (qprops) {
+               wsi->GetPhysicalDeviceQueueFamilyProperties(
+                  wsi->pdevice, &qf_cnt, qprops);
+               for (uint32_t qi = 0; qi < wsi->queue_family_count; qi++) {
+                  if (!(qprops[qi].queueFlags & VK_QUEUE_COMPUTE_BIT))
+                     continue;
+                  const VkCommandPoolCreateInfo pci = {
+                     .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                     .queueFamilyIndex = qi,
+                  };
+                  if (wsi->CreateCommandPool(_device, &pci, &chain->alloc,
+                                             &chain->blit.pack_cmd_pools[qi]) != VK_SUCCESS) {
+                     pres = VK_ERROR_OUT_OF_HOST_MEMORY;
+                     break;
+                  }
+               }
+               free(qprops);
+            } else {
+               pres = VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+         }
+      }
+      if (pres == VK_SUCCESS) {
+         chain->blit.pack_422 = true;
+         fprintf(stderr, "[wsi-pack] 2:1 YCoCg422 GPU compute pack enabled (%ux%u, stride=%u B, %.2f MB/frame)\n",
+                 pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+                 chain->image_info.linear_stride,
+                 chain->image_info.linear_size / (1024.0 * 1024.0));
+      } else {
+         /* Clean fallback to uncompressed readback */
+         chain->image_info.pack_422 = false;
+         wsi_configure_buffer_image(chain, pCreateInfo, 1, 1, &chain->image_info);
+         if (chain->blit.pack_cmd_pools) {
+            for (uint32_t qi = 0; qi < wsi->queue_family_count; qi++) {
+               if (chain->blit.pack_cmd_pools[qi])
+                  wsi->DestroyCommandPool(_device, chain->blit.pack_cmd_pools[qi], &chain->alloc);
+            }
+            vk_free(&chain->alloc, chain->blit.pack_cmd_pools);
+            chain->blit.pack_cmd_pools = NULL;
+         }
+         if (chain->blit.pack_desc_pool) {
+            wsi->DestroyDescriptorPool(_device, chain->blit.pack_desc_pool, &chain->alloc);
+            chain->blit.pack_desc_pool = VK_NULL_HANDLE;
+         }
+         if (chain->blit.pack_pipeline) {
+            wsi->DestroyPipeline(_device, chain->blit.pack_pipeline, &chain->alloc);
+            chain->blit.pack_pipeline = VK_NULL_HANDLE;
+         }
+         if (chain->blit.pack_pipe_layout) {
+            wsi->DestroyPipelineLayout(_device, chain->blit.pack_pipe_layout, &chain->alloc);
+            chain->blit.pack_pipe_layout = VK_NULL_HANDLE;
+         }
+         if (chain->blit.pack_ds_layout) {
+            wsi->DestroyDescriptorSetLayout(_device, chain->blit.pack_ds_layout, &chain->alloc);
+            chain->blit.pack_ds_layout = VK_NULL_HANDLE;
+         }
+      }
+   }
+#endif
+
 #ifdef HAVE_LIBDRM
    result = wsi_drm_init_swapchain_implicit_sync(chain);
    if (result != VK_SUCCESS)
@@ -713,6 +893,36 @@ wsi_swapchain_finish(struct wsi_swapchain *chain)
                                        &chain->alloc);
       }
       vk_free(&chain->alloc, chain->cmd_pools);
+   }
+
+   if (chain->blit.pack_cmd_pools) {
+      for (uint32_t i = 0; i < chain->wsi->queue_family_count; i++) {
+         if (chain->blit.pack_cmd_pools[i])
+            chain->wsi->DestroyCommandPool(chain->device, chain->blit.pack_cmd_pools[i],
+                                           &chain->alloc);
+      }
+      vk_free(&chain->alloc, chain->blit.pack_cmd_pools);
+      chain->blit.pack_cmd_pools = NULL;
+   }
+   if (chain->blit.pack_desc_pool) {
+      chain->wsi->DestroyDescriptorPool(chain->device, chain->blit.pack_desc_pool,
+                                        &chain->alloc);
+      chain->blit.pack_desc_pool = VK_NULL_HANDLE;
+   }
+   if (chain->blit.pack_pipeline) {
+      chain->wsi->DestroyPipeline(chain->device, chain->blit.pack_pipeline,
+                                  &chain->alloc);
+      chain->blit.pack_pipeline = VK_NULL_HANDLE;
+   }
+   if (chain->blit.pack_pipe_layout) {
+      chain->wsi->DestroyPipelineLayout(chain->device, chain->blit.pack_pipe_layout,
+                                        &chain->alloc);
+      chain->blit.pack_pipe_layout = VK_NULL_HANDLE;
+   }
+   if (chain->blit.pack_ds_layout) {
+      chain->wsi->DestroyDescriptorSetLayout(chain->device, chain->blit.pack_ds_layout,
+                                             &chain->alloc);
+      chain->blit.pack_ds_layout = VK_NULL_HANDLE;
    }
 
    if (chain->present_timing.active) {
@@ -1071,6 +1281,28 @@ wsi_destroy_image(const struct wsi_swapchain *chain,
                                  1, &image->blit.cmd_buffers[i]);
       }
       vk_free(&chain->alloc, image->blit.cmd_buffers);
+   }
+
+   if (image->blit.pack_cmd_buffers && chain->blit.pack_cmd_pools) {
+      for (uint32_t i = 0; i < wsi->queue_family_count; i++) {
+         if (chain->blit.pack_cmd_pools[i] && image->blit.pack_cmd_buffers[i])
+            wsi->FreeCommandBuffers(chain->device, chain->blit.pack_cmd_pools[i],
+                                    1, &image->blit.pack_cmd_buffers[i]);
+      }
+      vk_free(&chain->alloc, image->blit.pack_cmd_buffers);
+      image->blit.pack_cmd_buffers = NULL;
+   }
+   if (image->blit.pack_view) {
+      wsi->DestroyImageView(chain->device, image->blit.pack_view, &chain->alloc);
+      image->blit.pack_view = VK_NULL_HANDLE;
+   }
+   if (image->blit.vram_pack_memory) {
+      wsi->FreeMemory(chain->device, image->blit.vram_pack_memory, &chain->alloc);
+      image->blit.vram_pack_memory = VK_NULL_HANDLE;
+   }
+   if (image->blit.vram_pack_buffer) {
+      wsi->DestroyBuffer(chain->device, image->blit.vram_pack_buffer, &chain->alloc);
+      image->blit.vram_pack_buffer = VK_NULL_HANDLE;
    }
 
    wsi->DestroyQueryPool(chain->device, image->query_pool, NULL);
@@ -2546,7 +2778,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
           * long as we use it for all the semaphore ops on queues (to ensure
           * transitivity).
           */
-         .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_TRANSFER_BIT,
       };
    }
 
@@ -2739,7 +2972,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
        results[0] == VK_SUCCESS) {
       VK_FROM_HANDLE(wsi_swapchain, sc0, pPresentInfo->pSwapchains[0]);
       direct_separate_blit = sc0->blit.type != WSI_SWAPCHAIN_NO_BLIT &&
-                             sc0->blit.queue != NULL;
+                             sc0->blit.queue != NULL &&
+                             !sc0->blit.pack_422;
    }
 
    if (!direct_separate_blit) {
@@ -2796,9 +3030,20 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                   continue;
             }
 
+            if (swapchain->blit.pack_422 && image->blit.pack_cmd_buffers &&
+                image->blit.pack_cmd_buffers[queue->queue_family_index] != VK_NULL_HANDLE) {
+               command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                  .commandBuffer =
+                     image->blit.pack_cmd_buffers[queue->queue_family_index],
+               };
+            }
+
             signal_semaphore_infos[signal_semaphore_count++] = (VkSemaphoreSubmitInfo) {
                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-               .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+               .stageMask = swapchain->blit.pack_422
+                               ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+                               : VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                .semaphore = swapchain->blit.semaphores[image_index],
             };
             continue;
@@ -3252,6 +3497,40 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
    if (result != VK_SUCCESS)
       return result;
 
+   if (info->pack_422 && chain->blit.pack_422) {
+      const VkBufferCreateInfo pack_buf_ci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = info->linear_size,
+         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      };
+      result = wsi->CreateBuffer(chain->device, &pack_buf_ci, &chain->alloc,
+                                 &image->blit.vram_pack_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+
+      VkMemoryRequirements preqs;
+      wsi->GetBufferMemoryRequirements(chain->device, image->blit.vram_pack_buffer, &preqs);
+      const VkMemoryDedicatedAllocateInfo pded = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+         .buffer = image->blit.vram_pack_buffer,
+      };
+      const VkMemoryAllocateInfo pmai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &pded,
+         .allocationSize = preqs.size,
+         .memoryTypeIndex = info->select_image_memory_type(wsi, preqs.memoryTypeBits),
+      };
+      result = wsi->AllocateMemory(chain->device, &pmai, &chain->alloc,
+                                   &image->blit.vram_pack_memory);
+      if (result != VK_SUCCESS)
+         return result;
+      result = wsi->BindBufferMemory(chain->device, image->blit.vram_pack_buffer,
+                                     image->blit.vram_pack_memory, 0);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
 
    const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
@@ -3521,9 +3800,36 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
 
       switch (chain->blit.type) {
       case WSI_SWAPCHAIN_BUFFER_BLIT: {
-         wsi_cmd_blit_image_to_buffer(
-            cmd_buffer, wsi, info, image,
-            chain->blit.queue ? chain->blit.queue->queue_family_index : i);
+         if (info->pack_422 && chain->blit.pack_422 &&
+             image->blit.vram_pack_buffer != VK_NULL_HANDLE) {
+            const VkBufferCopy copy_region = {
+               .srcOffset = 0,
+               .dstOffset = 0,
+               .size = info->linear_size,
+            };
+            wsi->CmdCopyBuffer(cmd_buffer,
+                               image->blit.vram_pack_buffer,
+                               image->blit.buffer,
+                               1, &copy_region);
+            const VkBufferMemoryBarrier buf_barrier = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+               .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .buffer = image->blit.buffer,
+               .offset = 0,
+               .size = VK_WHOLE_SIZE,
+            };
+            wsi->CmdPipelineBarrier(cmd_buffer,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_HOST_BIT,
+                                    0, 0, NULL, 1, &buf_barrier, 0, NULL);
+         } else {
+            wsi_cmd_blit_image_to_buffer(
+               cmd_buffer, wsi, info, image,
+               chain->blit.queue ? chain->blit.queue->queue_family_index : i);
+         }
          break;
       }
       case WSI_SWAPCHAIN_IMAGE_BLIT:
@@ -3536,6 +3842,160 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
       result = wsi->EndCommandBuffer(cmd_buffer);
       if (result != VK_SUCCESS)
          return result;
+   }
+
+   if (info->pack_422 && chain->blit.pack_422 &&
+       image->blit.vram_pack_buffer != VK_NULL_HANDLE &&
+       chain->blit.pack_cmd_pools != NULL) {
+      const VkImageViewCreateInfo iv_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = image->image,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = info->create.format,
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         },
+      };
+      result = wsi->CreateImageView(chain->device, &iv_ci, &chain->alloc,
+                                    &image->blit.pack_view);
+      if (result != VK_SUCCESS)
+         return result;
+
+      const VkDescriptorSetAllocateInfo dsa_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = chain->blit.pack_desc_pool,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &chain->blit.pack_ds_layout,
+      };
+      result = wsi->AllocateDescriptorSets(chain->device, &dsa_ci,
+                                           &image->blit.pack_ds);
+      if (result != VK_SUCCESS)
+         return result;
+
+      const VkDescriptorImageInfo dii = {
+         .imageView = image->blit.pack_view,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkDescriptorBufferInfo dbi = {
+         .buffer = image->blit.vram_pack_buffer,
+         .offset = 0,
+         .range = info->linear_size,
+      };
+      const VkWriteDescriptorSet writes[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = image->blit.pack_ds,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .pImageInfo = &dii,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = image->blit.pack_ds,
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &dbi,
+         },
+      };
+      wsi->UpdateDescriptorSets(chain->device, 2, writes, 0, NULL);
+
+      image->blit.pack_cmd_buffers =
+         vk_zalloc(&chain->alloc,
+                   sizeof(VkCommandBuffer) * wsi->queue_family_count, 8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!image->blit.pack_cmd_buffers)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      const uint32_t pc[4] = {
+         info->create.extent.width,
+         info->create.extent.height,
+         info->linear_stride / 4U,
+         vk_format_is_srgb(info->create.format) ? 1U : 0U,
+      };
+      const uint32_t gx = DIV_ROUND_UP(info->create.extent.width / 2U, 16U);
+      const uint32_t gy = DIV_ROUND_UP(info->create.extent.height, 8U);
+
+      for (uint32_t qi = 0; qi < wsi->queue_family_count; qi++) {
+         if (!chain->blit.pack_cmd_pools[qi])
+            continue;
+         const VkCommandBufferAllocateInfo cbi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = chain->blit.pack_cmd_pools[qi],
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+         };
+         VkCommandBuffer pcb = VK_NULL_HANDLE;
+         result = wsi->AllocateCommandBuffers(chain->device, &cbi, &pcb);
+         if (result != VK_SUCCESS)
+            return result;
+         image->blit.pack_cmd_buffers[qi] = pcb;
+         wsi_label_cmd_buffer(wsi, chain->device, pcb, "wsi ycocg422 pack");
+
+         const VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         };
+         wsi->BeginCommandBuffer(pcb, &bi);
+
+         VkImageMemoryBarrier img_bar = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image->image,
+            .subresourceRange = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .baseMipLevel = 0,
+               .levelCount = 1,
+               .baseArrayLayer = 0,
+               .layerCount = 1,
+            },
+         };
+         wsi->CmdPipelineBarrier(pcb,
+                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &img_bar);
+
+         wsi->CmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              chain->blit.pack_pipeline);
+         wsi->CmdBindDescriptorSets(pcb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    chain->blit.pack_pipe_layout, 0, 1,
+                                    &image->blit.pack_ds, 0, NULL);
+         wsi->CmdPushConstants(pcb, chain->blit.pack_pipe_layout,
+                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+         wsi->CmdDispatch(pcb, gx, gy, 1);
+
+         img_bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         img_bar.dstAccessMask = 0;
+         img_bar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         img_bar.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+         const VkBufferMemoryBarrier buf_bar = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = image->blit.vram_pack_buffer,
+            .offset = 0,
+            .size = info->linear_size,
+         };
+         wsi->CmdPipelineBarrier(pcb,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 1, &buf_bar, 1, &img_bar);
+
+         result = wsi->EndCommandBuffer(pcb);
+         if (result != VK_SUCCESS)
+            return result;
+      }
    }
 
    return VK_SUCCESS;
@@ -3716,6 +4176,33 @@ wsi_cpu_image_needs_buffer_blit(const struct wsi_device *wsi,
    return true;
 }
 
+#ifdef __APPLE__
+static bool
+wsi_pack_422_supported(const struct wsi_swapchain *chain,
+                       const VkSwapchainCreateInfoKHR *pCreateInfo)
+{
+   static int s_pack_env = -1;
+   if (s_pack_env < 0) {
+      const char *e = getenv("NVK_WSI_PACK_422");
+      s_pack_env = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+   }
+   if (!s_pack_env || chain->blit.queue == NULL)
+      return false;
+   if ((pCreateInfo->imageExtent.width & 1U) != 0U ||
+       pCreateInfo->imageExtent.width < 64U)
+      return false;
+   switch (pCreateInfo->imageFormat) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      return true;
+   default:
+      return false;
+   }
+}
+#endif
+
 VkResult
 wsi_configure_cpu_image(const struct wsi_swapchain *chain,
                         const VkSwapchainCreateInfoKHR *pCreateInfo,
@@ -3740,6 +4227,16 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
                                  1 /* stride_align */,
                                  1 /* size_align */,
                                  info);
+#ifdef __APPLE__
+      if (wsi_pack_422_supported(chain, pCreateInfo)) {
+         info->pack_422 = true;
+         info->create.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+         info->usage2.usage |= VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR;
+         info->linear_stride = align((pCreateInfo->imageExtent.width / 2U) * 4U, 16U);
+         info->linear_size = (uint64_t)info->linear_stride *
+                             pCreateInfo->imageExtent.height;
+      }
+#endif
 
       info->select_blit_dst_memory_type = wsi_select_host_memory_type;
       info->select_image_memory_type = wsi_select_device_memory_type;

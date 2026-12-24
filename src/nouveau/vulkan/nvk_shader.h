@@ -49,6 +49,10 @@ struct vk_shader_module;
     VK_SHADER_STAGE_INTERSECTION_BIT_KHR | \
     VK_SHADER_STAGE_CALLABLE_BIT_KHR)
 
+/* Internal NVK ray-query flag: unconditionally confirm every non-culled
+ * triangle candidate (used by VK_KHR_ray_tracing_pipeline when !has_ahit && !has_isect). */
+#define NVK_RAY_FLAG_AUTO_CONFIRM_TRIANGLES (1u << 30)
+
 static inline mesa_shader_stage
 nvk_last_vtgm_shader_stage(VkShaderStageFlags stages)
 {

@@ -108,6 +108,7 @@ struct wsi_image_info {
    bool explicit_sync;
 
    bool prime_use_linear_modifier;
+   bool pack_422;
 
    /* Not really part of VkImageCreateInfo but needed to figure out the
     * number of planes we need to bind.
@@ -168,6 +169,12 @@ struct wsi_image {
       VkImage image;
       VkDeviceMemory memory;
       VkCommandBuffer *cmd_buffers;
+      /* Optional 2:1 YCoCg422 GPU compute pack path (macOS Metal WSI over USB4) */
+      VkBuffer vram_pack_buffer;
+      VkDeviceMemory vram_pack_memory;
+      VkImageView pack_view;
+      VkDescriptorSet pack_ds;
+      VkCommandBuffer *pack_cmd_buffers;
       /* Whether the backing memory of the blit dst buffer is shared directly
        * with the compositor instead of being mapped via vkMapMemory locally.
        */
@@ -271,6 +278,14 @@ struct wsi_swapchain {
        * buffer blit instead of using the present queue.
        */
       struct vk_queue *queue;
+
+      /* Optional 2:1 YCoCg422 GPU compute packer (cuts USB4 WSI readback 50%) */
+      bool pack_422;
+      VkDescriptorSetLayout pack_ds_layout;
+      VkPipelineLayout pack_pipe_layout;
+      VkPipeline pack_pipeline;
+      VkDescriptorPool pack_desc_pool;
+      VkCommandPool *pack_cmd_pools;
    } blit;
 
    struct {

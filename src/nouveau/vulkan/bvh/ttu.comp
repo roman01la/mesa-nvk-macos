@@ -63,7 +63,7 @@ bool triangle(uint64_t src, uint64_t dst, uint i, out vk_aabb b,
 }
 
 void put_instance(uint64_t base, uint leaf_slot, uint orig_idx, bool spatial,
-                  uint64_t blas, mat3x4 otw, mat3x4 wto)
+                  uint64_t blas, mat3x4 otw, mat3x4 wto, uint64_t hw_flags)
 {
    if (!spatial && leaf_slot < 12u) {
       Words desc = Words(base + 0x180u + 8u * leaf_slot);
@@ -76,7 +76,7 @@ void put_instance(uint64_t base, uint leaf_slot, uint orig_idx, bool spatial,
    uint64_t dst = base + 0x600u + 64u * leaf_slot;
    Words(dst).w[0] = 0u;
    Words(dst).w[1] = orig_idx + 1u;
-   DEREF(REF(uint64_t)(dst + 8u)) = (blas + 0x380u) | (0x14ul << 56);
+   DEREF(REF(uint64_t)(dst + 8u)) = (blas + 0x380u) | (hw_flags << 56);
    for (uint k = 0u; k < 3u; k++)
       DEREF(INDEX(vec4, dst + 16u, k)) = wto[k];
 }
@@ -145,7 +145,13 @@ bool instance_leaf(uint64_t src, uint64_t base, uint leaf_slot, uint orig_idx,
       err = 0x80u;
       return false;
    }
-   put_instance(base, leaf_slot, orig_idx, spatial, blas, inst.otw_matrix, inst.wto_matrix);
+   /* GB205 HW instance flags (bits 56..63): 0x04 base, 0x08 = FLIP_FACING, 0x10 = CULL_DISABLE. */
+   uint64_t hw_flags = 0x04ul;
+   if ((inst.sbt_offset_and_flags & NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE) != 0u)
+      hw_flags |= 0x10ul;
+   if ((inst.sbt_offset_and_flags & NVK_INSTANCE_TRIANGLE_FLIP_FACING) != 0u)
+      hw_flags |= 0x08ul;
+   put_instance(base, leaf_slot, orig_idx, spatial, blas, inst.otw_matrix, inst.wto_matrix, hw_flags);
    return true;
 }
 
@@ -304,7 +310,7 @@ bool widen(uint ref, uint start, bool top, out uint used, out bool bottom)
    return !bottom || candidates == 0u;
 }
 
-uint build(uint gid, REF(nvk_bvh_header) h)
+uint build(uint gid, uint level, uint begin_override, bool use_begin_override, REF(nvk_bvh_header) h)
 {
    bool top = args.is_tlas != 0u;
    uint count = args.leaf_count;
@@ -347,7 +353,6 @@ uint build(uint gid, REF(nvk_bvh_header) h)
       // One count per level, followed by the allocated leaf count.
       // The host emits a compute barrier between each pair of levels.
       Words counts = Words(args.scratch);
-      uint level = args.level;
       if (level == NVK_TTU_CLASSIFY) {
          if (gid >= active_internal)
             return 0u;
@@ -363,9 +368,12 @@ uint build(uint gid, REF(nvk_bvh_header) h)
          counts.w[NVK_TTU_LEVELS + 1u + gid] = uint(fits);
          return 0u;
       }
-      uint begin = 0u;
-      for (uint i = 0u; i < level; ++i)
-         begin += counts.w[i];
+      uint begin = begin_override;
+      if (!use_begin_override) {
+         begin = 0u;
+         for (uint i = 0u; i < level; ++i)
+            begin += counts.w[i];
+      }
       if (level == args.levels) {
          if (begin > nodes || counts.w[NVK_TTU_LEVELS] != active_leaves)
             return 0x10u;
@@ -518,7 +526,7 @@ uint build(uint gid, REF(nvk_bvh_header) h)
          // Hybrid mode sends an object-space ray through one identity leaf.
          uint64_t wrapper = base + bytes - NVK_TTU_WRAPPER_SIZE;
          clear_header(wrapper, NVK_TTU_WRAPPER_SIZE);
-         put_instance(wrapper, 0u, 0u, false, base, mat3x4(1.0), mat3x4(1.0));
+         put_instance(wrapper, 0u, 0u, false, base, mat3x4(1.0), mat3x4(1.0), 0x14ul);
          header(wrapper, NVK_TTU_WRAPPER_ROOT, 0x600u, 1u, b, true, 1u);
          Words w = Words(wrapper + NVK_TTU_WRAPPER_ROOT);
          w.w[0] = (node.w[0] & 0xffffff00u) | 0xa0u;
@@ -537,13 +545,49 @@ uint build(uint gid, REF(nvk_bvh_header) h)
 
 void main()
 {
+   REF(nvk_bvh_header) h = REF(nvk_bvh_header)(args.bvh);
+   if (args.level == NVK_TTU_BUILD_ALL || args.level == NVK_TTU_BUILD_TOP3) {
+      if ((atomicLoad(DEREF(h).ttu_invalid, gl_ScopeDevice, gl_StorageSemanticsNone,
+                      gl_SemanticsRelaxed) & ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) != 0u)
+         return;
+      uint lane = gl_LocalInvocationIndex;
+      Words counts = Words(args.scratch);
+      uint begin = 0u;
+      const uint end_lv = (args.level == NVK_TTU_BUILD_TOP3) ? min(3u, args.levels) : args.levels;
+      for (uint lv = 0u; lv < end_lv; ++lv) {
+         uint width = counts.w[lv];
+         if (width == 0u)
+            break;
+         bool ok = (atomicLoad(DEREF(h).ttu_invalid, gl_ScopeDevice, gl_StorageSemanticsNone,
+                               gl_SemanticsRelaxed) & ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) == 0u;
+         if (ok) {
+            for (uint g = lane; g < width; g += 64u) {
+               uint err = build(g, lv, begin, true, h);
+               if (err != 0u) {
+                  atomicOr(DEREF(h).ttu_invalid, err);
+                  break;
+               }
+            }
+         }
+         begin += width;
+         memoryBarrier();
+         barrier();
+      }
+      if (args.level == NVK_TTU_BUILD_ALL && lane == 0u &&
+          (atomicLoad(DEREF(h).ttu_invalid, gl_ScopeDevice, gl_StorageSemanticsNone,
+                      gl_SemanticsRelaxed) & ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) == 0u) {
+         uint err = build(0u, args.levels, begin, true, h);
+         if (err != 0u)
+            atomicOr(DEREF(h).ttu_invalid, err);
+      }
+      return;
+   }
    uint gid = gl_GlobalInvocationID.x;
    if ((args.level == 0u || args.level == args.levels) && gid != 0u)
       return;
-   REF(nvk_bvh_header) h = REF(nvk_bvh_header)(args.bvh);
    if ((atomicLoad(DEREF(h).ttu_invalid, gl_ScopeDevice, gl_StorageSemanticsNone,
                    gl_SemanticsRelaxed) & ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) == 0u) {
-      uint err = build(gid, h);
+      uint err = build(gid, args.level, 0u, false, h);
       if (err != 0u)
          atomicOr(DEREF(h).ttu_invalid, err);
    }

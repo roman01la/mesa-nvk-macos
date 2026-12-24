@@ -70,6 +70,17 @@ nvk_ttu_destination(bool enabled, const struct vk_acceleration_structure_build_s
    return l;
 }
 
+static bool
+nvk_ttu_coop_enabled(void)
+{
+   static int s_coop = -1;
+   if (s_coop < 0) {
+      const char *v = getenv("NVK_TTU_NO_COOP");
+      s_coop = (v && v[0] == '1') ? 0 : 1;
+   }
+   return s_coop != 0;
+}
+
 static void
 nvk_ttu_build(VkCommandBuffer cb, struct vk_device *device,
               struct vk_meta_device *meta,
@@ -81,6 +92,7 @@ nvk_ttu_build(VkCommandBuffer cb, struct vk_device *device,
    if (!nvk_device_physical(nvk_cmd_buffer_device(cmd))->gb205_ttu)
       return;
 
+   const bool coop_on = nvk_ttu_coop_enabled();
    VkPipelineLayout layout = VK_NULL_HANDLE;
    VkPipeline pipeline = VK_NULL_HANDLE;
    const uint32_t size = sizeof(struct nvk_ttu_args);
@@ -92,8 +104,17 @@ nvk_ttu_build(VkCommandBuffer cb, struct vk_device *device,
          const VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
          VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
          struct nvk_ttu_layout l = nvk_ttu_destination(true, state, dst);
-         /* Small BLASes and single-node TLASes need only the first pass. */
-         if (!l.offset || pass > (l.levels == 1 ? 0u : l.levels + 1u))
+         const bool use_coop = coop_on && l.levels > 1u &&
+                               count >= 4u &&
+                               type != VK_GEOMETRY_TYPE_INSTANCES_KHR &&
+                               state->leaf_node_count <= 512u;
+         const bool use_top3 = coop_on && !use_coop && l.levels > 3u;
+         /* Small BLASes and single-node TLASes need only pass 0; cooperative builds need pass 0 + 1;
+          * TOP3 fuses levels 0..2 into pass 1 (saving 2 global barriers) while keeping full SM fanout on levels 3+. */
+         const unsigned max_pass = (l.levels == 1u) ? 0u :
+                                   (use_coop ? 1u :
+                                    (use_top3 ? (l.levels - 1u) : (l.levels + 1u)));
+         if (!l.offset || pass > max_pass)
             continue;
 
          if (!pipeline) {
@@ -114,10 +135,16 @@ nvk_ttu_build(VkCommandBuffer cb, struct vk_device *device,
          }
          /* The common build reserves sort buffers for both LBVH and
           * refit. These are available after the binary encode barrier. */
-         unsigned level = l.levels == 1 ? 0 : (pass == 0 ? NVK_TTU_CLASSIFY : pass - 1);
+         unsigned level = l.levels == 1 ? 0 :
+                          (pass == 0 ? NVK_TTU_CLASSIFY :
+                           (use_coop ? NVK_TTU_BUILD_ALL :
+                            (use_top3 ? (pass == 1 ? NVK_TTU_BUILD_TOP3 : pass + 1) :
+                             pass - 1)));
          uint32_t nodes = 1;
          if (level == NVK_TTU_CLASSIFY) {
             nodes = state->leaf_node_count - 1;
+         } else if (level == NVK_TTU_BUILD_ALL || level == NVK_TTU_BUILD_TOP3) {
+            nodes = 1;
          } else if (level < l.levels) {
             for (unsigned d = 0; d < level; d++)
                nodes = MIN2(nodes * 12u, l.nodes);

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "vk_format.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "vk_util.h"
@@ -892,7 +893,22 @@ wsi_metal_dump_frame_if_requested(struct wsi_metal_swapchain *chain,
          const uint8_t *base = (const uint8_t *)image->base.cpu_map;
          for (uint32_t y = 0; y < h; y++) {
             const uint8_t *src = base + (size_t)y * pitch;
-            if (is_abgr10 || is_argb10) {
+            if (chain->base.blit.pack_422) {
+               const uint32_t *pw = (const uint32_t *)src;
+               for (uint32_t x = 0; x < w; x++) {
+                  uint32_t wd = pw[x >> 1];
+                  int Y  = (int)((wd >> ((x & 1u) ? 8u : 0u)) & 0xFFu);
+                  int Co = ((int)((wd >> 16u) & 0xFFu) - 128) << 1;
+                  int Cg = ((int)((wd >> 24u) & 0xFFu) - 128) << 1;
+                  int t  = Y - (Cg >> 1);
+                  int b  = t - (Co >> 1);
+                  int r  = b + Co;
+                  int g  = Cg + t;
+                  row_rgb[x * 3 + 0] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+                  row_rgb[x * 3 + 1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+                  row_rgb[x * 3 + 2] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+               }
+            } else if (is_abgr10 || is_argb10) {
                const uint32_t *px = (const uint32_t *)src;
                for (uint32_t x = 0; x < w; x++) {
                   uint32_t v = px[x];
@@ -1051,6 +1067,8 @@ wsi_metal_present_thread_main(void *arg)
          image->base.cpu_map, image->mtl_buffer,
          chain->extent.width, chain->extent.height,
          image->base.row_pitches[0],
+         chain->base.blit.pack_422,
+         vk_format_is_srgb(chain->vk_format),
          wsi_metal_blit_completed, &image->blit_cb_ctx);
 
       wsi_metal_fps_log_record(chain, t_blit0);
@@ -1120,6 +1138,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
          image->mtl_buffer,
          chain->extent.width, chain->extent.height,
          image->base.row_pitches[0],
+         chain->base.blit.pack_422,
+         vk_format_is_srgb(chain->vk_format),
          NULL, NULL);
    } else {
       /* Blit is already recorded, just present now */

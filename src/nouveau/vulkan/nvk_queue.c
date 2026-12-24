@@ -11,6 +11,7 @@
 #include "nvk_physical_device.h"
 #include "nvk_rust.h"
 #include "vk_sync.h"
+#include "util/os_time.h"
 #include "util/u_memory.h"
 #include "nv_push.h"
 
@@ -449,6 +450,21 @@ fail:
 }
 
 #ifdef __APPLE__
+static int s_q_prof_submit = -1;
+static inline bool q_prof_submit_on(void) {
+   if (unlikely(s_q_prof_submit < 0)) {
+      const char *v = getenv("NVK_PROFILE_SUBMIT");
+      s_q_prof_submit = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_q_prof_submit != 0;
+}
+static simple_mtx_t g_q_prof_mtx = SIMPLE_MTX_INITIALIZER;
+static int64_t g_q_prof_t0;
+static uint64_t g_q_prof_submits, g_q_prof_cbs;
+static uint64_t g_q_prof_promo_ns, g_q_prof_shadow_ns, g_q_prof_desc_ns;
+static uint64_t g_q_prof_cmdup_ns, g_q_prof_upflush_ns, g_q_prof_waitup_ns;
+static uint64_t g_q_prof_waitapp_ns, g_q_prof_exec_ns, g_q_prof_sig_ns;
+
 static VkResult
 nvk_shadow_upload_cb(void *ctx, uint64_t dst_gpu_va,
                      const void *src_host_ptr, size_t size_B)
@@ -498,6 +514,12 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
 {
    struct nvk_device *dev = nvk_queue_device(queue);
    VkResult result;
+#ifdef __APPLE__
+   const bool prof = q_prof_submit_on();
+   int64_t t_a = 0, t_b = 0;
+   uint64_t d_promo = 0, d_shadow = 0, d_desc = 0, d_cmdup = 0;
+   uint64_t d_upflush = 0, d_waitup = 0, d_waitapp = 0, d_exec = 0, d_sig = 0;
+#endif
 
    if (submit->command_buffer_count > 0) {
       nvk_descriptor_table_flush_map(dev, &dev->images);
@@ -510,51 +532,105 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
          return result;
 
 #ifdef __APPLE__
+      nvkmd_nvgpu_note_queue_submit(dev->nvkmd);
+
       if (nvkmd_nvgpu_has_pending_vram_promotions()) {
+         if (prof) t_a = os_time_get_nano();
          struct nvk_promote_cb_ctx pctx = { .dev = dev, .queue = queue };
          result = nvkmd_nvgpu_promote_pending_vram_shadow(dev->nvkmd,
                                                           nvk_promote_queue_sync_cb,
                                                           nvk_promote_upload_cb,
                                                           nvk_promote_sync_cb,
                                                           &pctx);
+         if (prof) d_promo = (uint64_t)(os_time_get_nano() - t_a);
          if (result != VK_SUCCESS)
             return result;
       }
 
+      if (prof) t_a = os_time_get_nano();
       result = nvkmd_nvgpu_sync_shadow_buffers(dev->nvkmd,
                                                nvk_shadow_upload_cb,
                                                nvk_shadow_sync_cb,
                                                dev);
+      if (prof) d_shadow = (uint64_t)(os_time_get_nano() - t_a);
       if (result != VK_SUCCESS)
          return result;
 
+      if (prof) t_a = os_time_get_nano();
       result = nvk_device_flush_vram_desc_pools(dev);
+      if (prof) d_desc = (uint64_t)(os_time_get_nano() - t_a);
       if (result != VK_SUCCESS)
          return result;
+
+      if (nvk_cmd_upload_vram_enabled()) {
+         if (prof) t_a = os_time_get_nano();
+         for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+            struct nvk_cmd_buffer *cmd =
+               container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+            util_dynarray_foreach(&cmd->upload_mems, struct nvk_cmd_mem *, pcm) {
+               struct nvk_cmd_mem *cm = *pcm;
+               if (cm && cm->staging_mem != NULL && cm->used_B > cm->synced_B) {
+                  const uint32_t off = cm->synced_B & ~15U;
+                  const uint32_t end = MIN2((uint32_t)NVK_CMD_MEM_SIZE, align(cm->used_B, 16));
+                  if (end > off) {
+                     result = nvk_upload_queue_copy_va(dev, &dev->upload,
+                                                       cm->mem->va->addr + cm->mem_offset_B + off,
+                                                       cm->staging_mem->va->addr + cm->mem_offset_B + off,
+                                                       end - off, true);
+                     if (result != VK_SUCCESS)
+                        return result;
+                     cm->synced_B = cm->used_B;
+                  }
+               }
+            }
+         }
+         if (prof) d_cmdup = (uint64_t)(os_time_get_nano() - t_a);
+      }
 #endif
 
+#ifdef __APPLE__
+      if (prof) t_a = os_time_get_nano();
+#endif
       uint64_t upload_time_point;
       result = nvk_upload_queue_flush(dev, &dev->upload, &upload_time_point);
+#ifdef __APPLE__
+      if (prof) d_upflush = (uint64_t)(os_time_get_nano() - t_a);
+#endif
       if (result != VK_SUCCESS)
          return result;
 
       if (upload_time_point > 0) {
+#ifdef __APPLE__
+         if (prof) t_a = os_time_get_nano();
+#endif
          struct vk_sync_wait wait = {
             .sync = dev->upload.stream.sync,
             .stage_mask = ~0,
             .wait_value = upload_time_point,
          };
          result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base, 1, &wait);
+#ifdef __APPLE__
+         if (prof) d_waitup = (uint64_t)(os_time_get_nano() - t_a);
+#endif
          if (result != VK_SUCCESS)
             return result;
       }
    }
 
+#ifdef __APPLE__
+   if (prof) t_a = os_time_get_nano();
+#endif
    result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base,
                            submit->wait_count, submit->waits);
+#ifdef __APPLE__
+   if (prof) d_waitapp = (uint64_t)(os_time_get_nano() - t_a);
+#endif
    if (result != VK_SUCCESS)
       return result;
 
+#ifdef __APPLE__
+   if (prof) t_a = os_time_get_nano();
+#endif
    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
       struct nvk_cmd_buffer *cmd =
          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
@@ -562,9 +638,68 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
       if (result != VK_SUCCESS)
          return result;
    }
+#ifdef __APPLE__
+   if (prof) d_exec = (uint64_t)(os_time_get_nano() - t_a);
+   if (prof) t_a = os_time_get_nano();
+#endif
 
    result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
                              submit->signal_count, submit->signals);
+#ifdef __APPLE__
+   if (prof) {
+      t_b = os_time_get_nano();
+      d_sig = (uint64_t)(t_b - t_a);
+      simple_mtx_lock(&g_q_prof_mtx);
+      if (g_q_prof_t0 == 0) g_q_prof_t0 = t_b;
+      g_q_prof_submits++;
+      g_q_prof_cbs += submit->command_buffer_count;
+      g_q_prof_promo_ns += d_promo;
+      g_q_prof_shadow_ns += d_shadow;
+      g_q_prof_desc_ns += d_desc;
+      g_q_prof_cmdup_ns += d_cmdup;
+      g_q_prof_upflush_ns += d_upflush;
+      g_q_prof_waitup_ns += d_waitup;
+      g_q_prof_waitapp_ns += d_waitapp;
+      g_q_prof_exec_ns += d_exec;
+      g_q_prof_sig_ns += d_sig;
+      int64_t dt = t_b - g_q_prof_t0;
+      if (dt >= 5000000000LL) {
+         struct nvkmd_shadow_prof_stats sp;
+         nvkmd_nvgpu_prof_shadow_take(&sp);
+         double dt_s = (double)dt / 1e9;
+         double tot_ms = (double)(g_q_prof_promo_ns + g_q_prof_shadow_ns + g_q_prof_desc_ns +
+                                  g_q_prof_cmdup_ns + g_q_prof_upflush_ns + g_q_prof_waitup_ns +
+                                  g_q_prof_waitapp_ns + g_q_prof_exec_ns + g_q_prof_sig_ns) / 1e6;
+         fprintf(stderr,
+                 "[nvk-prof-submit dt=%.2fs] sub=%llu cb=%llu tot=%.1fms (%.1f%% wall) | "
+                 "sh=%.1fms(diff=%.1f m1=%.1f up=%.1f mpr=%.1f[%llu] sync=%.1f sp=%llu %.1fMiB flt=%llu) "
+                 "desc=%.1f cmdup=%.1f upfl=%.1f wup=%.1f wapp=%.1f exec=%.1f sig=%.1f promo=%.1f\n",
+                 dt_s, (unsigned long long)g_q_prof_submits, (unsigned long long)g_q_prof_cbs,
+                 tot_ms, 100.0 * tot_ms / (dt_s * 1000.0),
+                 g_q_prof_shadow_ns / 1e6, sp.diff_ns / 1e6, sp.memcpy1_ns / 1e6,
+                 sp.upload_fn_ns / 1e6, sp.mprotect_ns / 1e6, (unsigned long long)sp.mprotect_calls,
+                 sp.sync_fn_ns / 1e6, (unsigned long long)sp.spans,
+                 sp.bytes / (1024.0 * 1024.0), (unsigned long long)sp.faults,
+                 g_q_prof_desc_ns / 1e6, g_q_prof_cmdup_ns / 1e6, g_q_prof_upflush_ns / 1e6,
+                 g_q_prof_waitup_ns / 1e6, g_q_prof_waitapp_ns / 1e6,
+                 g_q_prof_exec_ns / 1e6, g_q_prof_sig_ns / 1e6, g_q_prof_promo_ns / 1e6);
+         fprintf(stderr,
+                 "[nvk-prof-gart] local_map=%.1fM small=%.1fM large=%.1fM promoted=%.1fM shared=%.1fM\n",
+                 sp.gart_local_map_B / (1024.0 * 1024.0),
+                 sp.gart_small_B / (1024.0 * 1024.0),
+                 sp.gart_large_B / (1024.0 * 1024.0),
+                 sp.gart_promoted_B / (1024.0 * 1024.0),
+                 sp.gart_shared_B / (1024.0 * 1024.0));
+         fflush(stderr);
+         g_q_prof_t0 = t_b;
+         g_q_prof_submits = g_q_prof_cbs = 0;
+         g_q_prof_promo_ns = g_q_prof_shadow_ns = g_q_prof_desc_ns = 0;
+         g_q_prof_cmdup_ns = g_q_prof_upflush_ns = g_q_prof_waitup_ns = 0;
+         g_q_prof_waitapp_ns = g_q_prof_exec_ns = g_q_prof_sig_ns = 0;
+      }
+      simple_mtx_unlock(&g_q_prof_mtx);
+   }
+#endif
    if (result != VK_SUCCESS)
       return result;
 

@@ -334,6 +334,10 @@ struct nvk_cmd_buffer {
 
    struct nvk_cmd_mem *upload_mem;
    uint32_t upload_offset;
+#ifdef __APPLE__
+   /** Array of struct nvk_cmd_mem* used for upload_mem (including secondaries) */
+   struct util_dynarray upload_mems;
+#endif
 
    struct nvk_cmd_mem *cond_render_mem;
    /** Array of struct nvk_cmd_mem* */

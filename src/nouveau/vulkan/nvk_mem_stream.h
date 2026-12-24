@@ -15,7 +15,7 @@ struct nvkmd_ctx;
 struct vk_sync;
 struct vk_sync_wait;
 
-#define NVK_MEM_STREAM_MAX_ALLOC_SIZE (64*1024)
+#define NVK_MEM_STREAM_MAX_ALLOC_SIZE (128*1024)
 
 /** A streaming memory allocator */
 struct nvk_mem_stream {

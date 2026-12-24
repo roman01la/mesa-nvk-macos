@@ -20,10 +20,175 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <string.h>
 #include <unistd.h>
 
 #define NVK_BRIDGE_EXPORT __attribute__((visibility("default")))
+
+/* Shared cross-process promotion table ABI (mirrors vk_thunk_proto.h). */
+#define NVK_BRIDGE_PROMO_MAGIC     0x4E565052U /* "NVPR" */
+#define NVK_BRIDGE_PROMO_MAX_SLOTS 63U
+#define NVK_BRIDGE_PROMO_SHM_SIZE  (256U * 1024U)
+
+struct nvk_bridge_promo_slot {
+   uint32_t state; /* 0 = empty, 1 = promoted, 2 = demoted */
+   uint32_t flags;
+   uint64_t mem_handle;
+   uint64_t va_addr;
+   uint64_t size_B;
+   struct nvk_shadow_ext_meta ext;
+   uint64_t dirty_bits_storage[64];
+   uint8_t  _pad[4096 - 32 - 16 - 512];
+};
+
+struct nvk_bridge_promo_table {
+   uint32_t magic;
+   uint32_t epoch;
+   uint32_t slot_count;
+   uint32_t _pad_hdr[1021];
+   struct nvk_bridge_promo_slot slots[NVK_BRIDGE_PROMO_MAX_SLOTS];
+};
+
+_Static_assert(sizeof(struct nvk_bridge_promo_slot) == 4096, "promo slot size");
+_Static_assert(sizeof(struct nvk_bridge_promo_table) == NVK_BRIDGE_PROMO_SHM_SIZE, "promo table size");
+
+#define NVK_BRIDGE_MEM_MAP_BUCKETS 1024U
+struct nvk_bridge_mem_entry {
+   struct nvkmd_nvgpu_mem *mem;
+   uint64_t mem_handle;
+   struct nvk_bridge_mem_entry *next;
+};
+
+struct nvk_bridge_promo_ctx {
+   struct nvkmd_dev *dev;
+   struct nvk_bridge_promo_table *tbl;
+   struct nvk_bridge_mem_entry *buckets[NVK_BRIDGE_MEM_MAP_BUCKETS];
+   struct nvk_bridge_promo_ctx *next;
+};
+
+static pthread_mutex_t g_bridge_promo_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct nvk_bridge_promo_ctx *g_bridge_promo_ctxs = NULL;
+
+static inline uint32_t
+bridge_mem_hash(const void *p)
+{
+   uint64_t x = (uint64_t)(uintptr_t)p;
+   x ^= x >> 33;
+   x *= 0xff51afd7ed558ccdULL;
+   x ^= x >> 33;
+   return (uint32_t)(x & (NVK_BRIDGE_MEM_MAP_BUCKETS - 1U));
+}
+
+static struct nvk_bridge_promo_ctx *
+bridge_find_ctx_locked(struct nvkmd_dev *dev)
+{
+   for (struct nvk_bridge_promo_ctx *c = g_bridge_promo_ctxs; c; c = c->next) {
+      if (c->dev == dev)
+         return c;
+   }
+   return NULL;
+}
+
+static void
+bridge_record_mem_handle(struct nvkmd_dev *dev, struct nvkmd_nvgpu_mem *mem,
+                         uint64_t handle)
+{
+   pthread_mutex_lock(&g_bridge_promo_mtx);
+   struct nvk_bridge_promo_ctx *c = bridge_find_ctx_locked(dev);
+   if (c) {
+      uint32_t b = bridge_mem_hash(mem);
+      struct nvk_bridge_mem_entry *e = c->buckets[b];
+      while (e && e->mem != mem)
+         e = e->next;
+      if (e) {
+         e->mem_handle = handle;
+      } else {
+         e = calloc(1, sizeof(*e));
+         if (e) {
+            e->mem = mem;
+            e->mem_handle = handle;
+            e->next = c->buckets[b];
+            c->buckets[b] = e;
+         }
+      }
+   }
+   pthread_mutex_unlock(&g_bridge_promo_mtx);
+}
+
+static struct nvk_shadow_ext_meta *
+bridge_ext_promo_attach(struct nvkmd_dev *dev, struct nvkmd_nvgpu_mem *mem,
+                        uint32_t num_chunks, uint32_t dirty_words,
+                        uint32_t *slot_out)
+{
+   if (slot_out)
+      *slot_out = UINT32_MAX;
+   if (dirty_words > 64U)
+      return NULL;
+
+   struct nvk_shadow_ext_meta *ret = NULL;
+   pthread_mutex_lock(&g_bridge_promo_mtx);
+   struct nvk_bridge_promo_ctx *c = bridge_find_ctx_locked(dev);
+   if (c && c->tbl) {
+      uint32_t b = bridge_mem_hash(mem);
+      struct nvk_bridge_mem_entry *e = c->buckets[b];
+      while (e && e->mem != mem)
+         e = e->next;
+      if (e && e->mem_handle != 0ULL) {
+         for (uint32_t i = 0; i < NVK_BRIDGE_PROMO_MAX_SLOTS; i++) {
+            struct nvk_bridge_promo_slot *s = &c->tbl->slots[i];
+            if (__atomic_load_n(&s->state, __ATOMIC_RELAXED) != 0U)
+               continue;
+            memset(s->dirty_bits_storage, 0, sizeof(s->dirty_bits_storage));
+            s->mem_handle = e->mem_handle;
+            s->va_addr = mem->base.va ? mem->base.va->addr : 0ULL;
+            s->size_B = mem->base.size_B;
+            s->flags = mem->is_quiet_promoted ? 1U : 0U;
+            s->ext.magic = NVK_SHADOW_EXT_META_MAGIC;
+            s->ext.num_chunks = num_chunks;
+            s->ext.dirty_words = dirty_words;
+            s->ext.has_dirty = 0U;
+            __atomic_store_n(&s->state, 1U, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&c->tbl->epoch, 1U, __ATOMIC_RELEASE);
+            if (slot_out)
+               *slot_out = i;
+            ret = &s->ext;
+            break;
+         }
+      }
+   }
+   pthread_mutex_unlock(&g_bridge_promo_mtx);
+   return ret;
+}
+
+static void
+bridge_ext_promo_detach(struct nvkmd_dev *dev, struct nvkmd_nvgpu_mem *mem,
+                        uint32_t slot, bool is_free)
+{
+   pthread_mutex_lock(&g_bridge_promo_mtx);
+   struct nvk_bridge_promo_ctx *c = bridge_find_ctx_locked(dev);
+   if (c) {
+      if (c->tbl && slot < NVK_BRIDGE_PROMO_MAX_SLOTS) {
+         struct nvk_bridge_promo_slot *s = &c->tbl->slots[slot];
+         __atomic_store_n(&s->state, is_free ? 0U : 2U, __ATOMIC_RELEASE);
+         if (is_free)
+            s->mem_handle = 0ULL;
+         __atomic_fetch_add(&c->tbl->epoch, 1U, __ATOMIC_RELEASE);
+      }
+      if (is_free && mem) {
+         uint32_t b = bridge_mem_hash(mem);
+         for (struct nvk_bridge_mem_entry **pp = &c->buckets[b]; *pp; pp = &(*pp)->next) {
+            if ((*pp)->mem == mem) {
+               struct nvk_bridge_mem_entry *dead = *pp;
+               *pp = dead->next;
+               free(dead);
+               break;
+            }
+         }
+      }
+   }
+   pthread_mutex_unlock(&g_bridge_promo_mtx);
+}
 
 NVK_BRIDGE_EXPORT int
 nvk_macos_bridge_query_device(VkDevice _device,
@@ -108,6 +273,7 @@ nvk_macos_bridge_query_mem(VkDevice _device, VkDeviceMemory _memory,
                                         want_fd ? out_dup_fd : NULL);
       if (rc != 0)
          return rc;
+      bridge_record_mem_handle(dev->nvkmd, mem, (uint64_t)_memory);
       out->kind = NVK_MACOS_MEM_GART;
       out->slab_id = slab_id;
       out->slab_off = slab_off;
@@ -204,4 +370,70 @@ nvk_macos_bridge_pack_buffer_desc(VkDevice _device, VkDescriptorType type,
    if (out_size)
       *out_size = sizeof(desc);
    return 0;
+}
+
+NVK_BRIDGE_EXPORT int
+nvk_macos_bridge_register_promo_table(VkDevice _device,
+                                      void *promo_tbl, uint32_t tbl_size)
+{
+   if (!_device)
+      return -EINVAL;
+   VK_FROM_HANDLE(nvk_device, dev, _device);
+   if (!dev->nvkmd)
+      return -EINVAL;
+
+   pthread_mutex_lock(&g_bridge_promo_mtx);
+   struct nvk_bridge_promo_ctx *c = bridge_find_ctx_locked(dev->nvkmd);
+   if (!promo_tbl || tbl_size < NVK_BRIDGE_PROMO_SHM_SIZE) {
+      nvkmd_nvgpu_set_ext_promo_callbacks(dev->nvkmd, NULL, NULL);
+      if (c) {
+         for (struct nvk_bridge_promo_ctx **pp = &g_bridge_promo_ctxs; *pp; pp = &(*pp)->next) {
+            if (*pp == c) {
+               *pp = c->next;
+               break;
+            }
+         }
+         for (uint32_t i = 0; i < NVK_BRIDGE_MEM_MAP_BUCKETS; i++) {
+            struct nvk_bridge_mem_entry *e = c->buckets[i];
+            while (e) {
+               struct nvk_bridge_mem_entry *nx = e->next;
+               free(e);
+               e = nx;
+            }
+         }
+         free(c);
+      }
+      pthread_mutex_unlock(&g_bridge_promo_mtx);
+      return promo_tbl ? -EINVAL : 0;
+   }
+
+   if (!c) {
+      c = calloc(1, sizeof(*c));
+      if (!c) {
+         pthread_mutex_unlock(&g_bridge_promo_mtx);
+         return -ENOMEM;
+      }
+      c->dev = dev->nvkmd;
+      c->next = g_bridge_promo_ctxs;
+      g_bridge_promo_ctxs = c;
+   }
+   struct nvk_bridge_promo_table *tbl = (struct nvk_bridge_promo_table *)promo_tbl;
+   memset(tbl, 0, sizeof(*tbl));
+   tbl->magic = NVK_BRIDGE_PROMO_MAGIC;
+   tbl->slot_count = NVK_BRIDGE_PROMO_MAX_SLOTS;
+   tbl->epoch = 1U;
+   c->tbl = tbl;
+   nvkmd_nvgpu_set_ext_promo_callbacks(dev->nvkmd,
+                                       bridge_ext_promo_attach,
+                                       bridge_ext_promo_detach);
+   pthread_mutex_unlock(&g_bridge_promo_mtx);
+   return 0;
+}
+
+NVK_BRIDGE_EXPORT void
+nvk_macos_bridge_record_bda_hint(VkDevice _device, uint64_t va, uint32_t weight)
+{
+   (void)_device;
+   if (va != 0ULL && weight != 0U)
+      nvkmd_nvgpu_record_bda_va(va, weight);
 }

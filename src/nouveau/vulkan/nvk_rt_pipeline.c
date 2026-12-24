@@ -838,8 +838,17 @@ nvk_rt_emit_traversal_state(nir_builder *b,
       nir_local_variable_create(b->impl, glsl_uint_type(), "rt_comm_hit_kind");
    nir_store_var(b, comm_hit_kind_var, nir_imm_int(b, 0xFE), 1);
 
-   nir_variable *ahit_result_var =
-      nir_variable_create(b->shader, nir_var_shader_temp, glsl_uint_type(), "rt_ahit_res");
+   bool has_ahit  = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_ANY_HIT);
+   bool has_isect = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_INTERSECTION);
+   bool has_chit  = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_CLOSEST_HIT);
+   bool has_miss  = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_MISS);
+
+   nir_variable *ahit_result_var = NULL;
+   if (has_ahit || has_isect) {
+      ahit_result_var =
+         nir_variable_create(b->shader, nir_var_shader_temp, glsl_uint_type(),
+                             "rt_ahit_res");
+   }
 
    nir_def *hit_addr = nvk_rt_load_root(
       b, 1, 64, nvk_root_descriptor_offset(rt.hit_addr));
@@ -850,12 +859,19 @@ nvk_rt_emit_traversal_state(nir_builder *b,
    nir_def *miss_stride = nvk_rt_load_root(
       b, 1, 32, nvk_root_descriptor_offset(rt.miss_stride));
 
+   nir_def *rq_flags = ray_flags;
+   if (!has_isect) {
+      uint32_t forced_rq_flags = SpvRayFlagsSkipAABBsKHRMask |
+                                 (!has_ahit ? NVK_RAY_FLAG_AUTO_CONFIRM_TRIANGLES : 0u);
+      rq_flags = nir_ior_imm(b, ray_flags, forced_rq_flags);
+   }
+
    {
       nir_intrinsic_instr *rq_init =
          nir_intrinsic_instr_create(b->shader, nir_intrinsic_rq_initialize);
       rq_init->src[0] = nir_src_for_ssa(&nir_build_deref_var(b, rq_var)->def);
       rq_init->src[1] = nir_src_for_ssa(accel);
-      rq_init->src[2] = nir_src_for_ssa(ray_flags);
+      rq_init->src[2] = nir_src_for_ssa(rq_flags);
       rq_init->src[3] = nir_src_for_ssa(cull_mask);
       rq_init->src[4] = nir_src_for_ssa(origin);
       rq_init->src[5] = nir_src_for_ssa(tmin);
@@ -863,11 +879,6 @@ nvk_rt_emit_traversal_state(nir_builder *b,
       rq_init->src[7] = nir_src_for_ssa(tmax);
       nir_builder_instr_insert(b, &rq_init->instr);
    }
-
-   bool has_ahit  = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_ANY_HIT);
-   bool has_isect = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_INTERSECTION);
-   bool has_chit  = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_CLOSEST_HIT);
-   bool has_miss  = nvk_rt_has_stage_kind(pipeline, MESA_SHADER_MISS);
 
    nir_push_loop(b);
    {
@@ -878,92 +889,82 @@ nvk_rt_emit_traversal_state(nir_builder *b,
       }
       nir_pop_if(b, NULL);
 
-      nir_def *cand_type = nir_rq_load(
-         b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
-         .ray_query_value = nir_ray_query_value_intersection_type,
-         .committed = false);
+      if (!has_ahit && !has_isect) {
+         /* Opaque/auto-confirm triangle-only pipeline: ttu_only handles all hits
+          * inside nir_rq_proceed with zero candidate loads and zero traversal SLM. */
+      } else if (has_ahit && !has_isect) {
+         /* Triangle-only AnyHit pipeline: no procedural AABB candidates exist. */
+         nir_def *inst_sbt = nir_rq_load(
+            b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
+            .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
+            .committed = false);
+         nir_def *geom_idx = nir_rq_load(
+            b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
+            .ray_query_value = nir_ray_query_value_intersection_geometry_index,
+            .committed = false);
+         nir_def *hit_idx = nir_iadd(b, nir_iadd(b, sbt_offset, inst_sbt),
+                                        nir_imul(b, geom_idx, sbt_stride));
+         nir_def *hit_rec_addr = nir_iadd(
+            b, hit_addr, nir_imul(b, nir_u2u64(b, hit_idx), nir_u2u64(b, hit_stride)));
+         nir_def *hit_rec_ptr = nir_iadd_imm(b, hit_rec_addr, NVK_RT_HANDLE_SIZE);
 
-      nir_def *inst_sbt = nir_rq_load(
-         b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
-         .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
-         .committed = false);
-      nir_def *geom_idx = nir_rq_load(
-         b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
-         .ray_query_value = nir_ray_query_value_intersection_geometry_index,
-         .committed = false);
-      nir_def *hit_idx = nir_iadd(b, nir_iadd(b, sbt_offset, inst_sbt),
-                                     nir_imul(b, geom_idx, sbt_stride));
-      nir_def *hit_rec_addr = nir_iadd(
-         b, hit_addr, nir_imul(b, nir_u2u64(b, hit_idx), nir_u2u64(b, hit_stride)));
-      nir_def *hit_rec_ptr = nir_iadd_imm(b, hit_rec_addr, NVK_RT_HANDLE_SIZE);
+         nir_push_if(b, nir_ine_imm(b, hit_addr, 0));
+         {
+            nir_def *ahit_id = nir_load_global(
+               b, 1, 32, nir_iadd_imm(b, hit_rec_addr,
+                  offsetof(struct nvk_rt_group_handle, any_hit)),
+               .align_mul = 4);
 
-      nir_push_if(b, nir_ieq_imm(b, cand_type, 0));
-      {
-         /* Non-opaque triangle candidate */
-         if (has_ahit) {
-            nir_push_if(b, nir_ine_imm(b, hit_addr, 0));
+            nir_push_if(b, nir_ine_imm(b, ahit_id, 0));
             {
-               nir_def *ahit_id = nir_load_global(
-                  b, 1, 32, nir_iadd_imm(b, hit_rec_addr,
-                     offsetof(struct nvk_rt_group_handle, any_hit)),
-                  .align_mul = 4);
+               nir_def *bary = nir_rq_load(
+                  b, 2, 32, &nir_build_deref_var(b, rq_var)->def,
+                  .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+                  .committed = false);
+               nir_store_scratch(b, bary, nir_imm_int(b, NVK_RT_SCRATCH_CAND_ATTRIB_OFF),
+                                 .write_mask = 0x3, .align_mul = 4);
 
-               nir_push_if(b, nir_ine_imm(b, ahit_id, 0));
-               {
-                  nir_def *bary = nir_rq_load(
-                     b, 2, 32, &nir_build_deref_var(b, rq_var)->def,
-                     .ray_query_value = nir_ray_query_value_intersection_barycentrics,
-                     .committed = false);
-                  nir_store_scratch(b, bary, nir_imm_int(b, NVK_RT_SCRATCH_CAND_ATTRIB_OFF),
-                                    .write_mask = 0x3, .align_mul = 4);
+               nir_def *front = nir_rq_load(
+                  b, 1, 1, &nir_build_deref_var(b, rq_var)->def,
+                  .ray_query_value = nir_ray_query_value_intersection_front_face,
+                  .committed = false);
+               nir_def *tri_hit_kind = nir_bcsel(b, front,
+                                                 nir_imm_int(b, 0xFE),
+                                                 nir_imm_int(b, 0xFF));
 
-                  nir_def *front = nir_rq_load(
-                     b, 1, 1, &nir_build_deref_var(b, rq_var)->def,
-                     .ray_query_value = nir_ray_query_value_intersection_front_face,
-                     .committed = false);
-                  nir_def *tri_hit_kind = nir_bcsel(b, front,
-                                                    nir_imm_int(b, 0xFE),
-                                                    nir_imm_int(b, 0xFF));
+               nir_store_var(b, ahit_result_var, nir_imm_int(b, 0), 1);
 
-                  nir_store_var(b, ahit_result_var, nir_imm_int(b, 0), 1);
+               struct nvk_rt_traversal_stage_ctx actx = {
+                  .pipeline = pipeline,
+                  .cps = cps,
+                  .dst_nir = b->shader,
+                  .rq_var = rq_var,
+                  .is_isect = false,
+                  .launch_id = launch_id,
+                  .launch_size = launch_size,
+                  .shader_record_ptr = hit_rec_ptr,
+                  .orig_origin = origin,
+                  .orig_dir = dir,
+                  .orig_tmin = tmin,
+                  .orig_tmax = tmax,
+                  .orig_flags = ray_flags,
+                  .orig_cull_mask = cull_mask,
+                  .hit_kind_val = tri_hit_kind,
+                  .ahit_result_var = ahit_result_var,
+               };
+               nvk_rt_emit_trav_stage_switch(b, pipeline, MESA_SHADER_ANY_HIT,
+                                             ahit_id, &actx);
 
-                  struct nvk_rt_traversal_stage_ctx actx = {
-                     .pipeline = pipeline,
-                     .cps = cps,
-                     .dst_nir = b->shader,
-                     .rq_var = rq_var,
-                     .is_isect = false,
-                     .launch_id = launch_id,
-                     .launch_size = launch_size,
-                     .shader_record_ptr = hit_rec_ptr,
-                     .orig_origin = origin,
-                     .orig_dir = dir,
-                     .orig_tmin = tmin,
-                     .orig_tmax = tmax,
-                     .orig_flags = ray_flags,
-                     .orig_cull_mask = cull_mask,
-                     .hit_kind_val = tri_hit_kind,
-                     .ahit_result_var = ahit_result_var,
-                  };
-                  nvk_rt_emit_trav_stage_switch(b, pipeline, MESA_SHADER_ANY_HIT,
-                                                ahit_id, &actx);
-
-                  nir_def *ares = nir_load_var(b, ahit_result_var);
-                  nir_push_if(b, nir_ine_imm(b, ares, 1));
-                  {
-                     nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
-                     nir_store_var(b, comm_hit_kind_var, tri_hit_kind, 1);
-                  }
-                  nir_pop_if(b, NULL);
-                  nir_push_if(b, nir_ieq_imm(b, ares, 2));
-                  {
-                     nir_rq_terminate(b, &nir_build_deref_var(b, rq_var)->def);
-                  }
-                  nir_pop_if(b, NULL);
-               }
-               nir_push_else(b, NULL);
+               nir_def *ares = nir_load_var(b, ahit_result_var);
+               nir_push_if(b, nir_ine_imm(b, ares, 1));
                {
                   nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
+                  nir_store_var(b, comm_hit_kind_var, tri_hit_kind, 1);
+               }
+               nir_pop_if(b, NULL);
+               nir_push_if(b, nir_ieq_imm(b, ares, 2));
+               {
+                  nir_rq_terminate(b, &nir_build_deref_var(b, rq_var)->def);
                }
                nir_pop_if(b, NULL);
             }
@@ -972,57 +973,159 @@ nvk_rt_emit_traversal_state(nir_builder *b,
                nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
             }
             nir_pop_if(b, NULL);
-         } else {
+         }
+         nir_push_else(b, NULL);
+         {
             nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
          }
-      }
-      nir_push_else(b, NULL);
-      {
-         /* Procedural AABB candidate */
-         if (has_isect) {
-            nir_push_if(b, nir_ine_imm(b, hit_addr, 0));
-            {
-               nir_def *isect_id = nir_load_global(
-                  b, 1, 32, nir_iadd_imm(b, hit_rec_addr,
-                     offsetof(struct nvk_rt_group_handle, intersection)),
-                  .align_mul = 4);
-               nir_def *ahit_id = nir_load_global(
-                  b, 1, 32, nir_iadd_imm(b, hit_rec_addr,
-                     offsetof(struct nvk_rt_group_handle, any_hit)),
-                  .align_mul = 4);
+         nir_pop_if(b, NULL);
+      } else {
+         nir_def *cand_type = nir_rq_load(
+            b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
+            .ray_query_value = nir_ray_query_value_intersection_type,
+            .committed = false);
 
-               nir_push_if(b, nir_ine_imm(b, isect_id, 0));
+         nir_def *inst_sbt = nir_rq_load(
+            b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
+            .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
+            .committed = false);
+         nir_def *geom_idx = nir_rq_load(
+            b, 1, 32, &nir_build_deref_var(b, rq_var)->def,
+            .ray_query_value = nir_ray_query_value_intersection_geometry_index,
+            .committed = false);
+         nir_def *hit_idx = nir_iadd(b, nir_iadd(b, sbt_offset, inst_sbt),
+                                        nir_imul(b, geom_idx, sbt_stride));
+         nir_def *hit_rec_addr = nir_iadd(
+            b, hit_addr, nir_imul(b, nir_u2u64(b, hit_idx), nir_u2u64(b, hit_stride)));
+         nir_def *hit_rec_ptr = nir_iadd_imm(b, hit_rec_addr, NVK_RT_HANDLE_SIZE);
+
+         nir_push_if(b, nir_ieq_imm(b, cand_type, 0));
+         {
+            /* Non-opaque triangle candidate */
+            if (has_ahit) {
+               nir_push_if(b, nir_ine_imm(b, hit_addr, 0));
                {
-                  struct nvk_rt_traversal_stage_ctx ictx = {
-                     .pipeline = pipeline,
-                     .cps = cps,
-                     .dst_nir = b->shader,
-                     .rq_var = rq_var,
-                     .is_isect = true,
-                     .launch_id = launch_id,
-                     .launch_size = launch_size,
-                     .shader_record_ptr = hit_rec_ptr,
-                     .orig_origin = origin,
-                     .orig_dir = dir,
-                     .orig_tmin = tmin,
-                     .orig_tmax = tmax,
-                     .orig_flags = ray_flags,
-                     .orig_cull_mask = cull_mask,
-                     .hit_kind_val = nir_imm_int(b, 0),
-                     .ahit_result_var = ahit_result_var,
-                     .isect_ahit_id = ahit_id,
-                     .isect_hit_rec_ptr = hit_rec_ptr,
-                     .comm_hit_kind_var = comm_hit_kind_var,
-                  };
-                  nvk_rt_emit_trav_stage_switch(b, pipeline, MESA_SHADER_INTERSECTION,
-                                                isect_id, &ictx);
+                  nir_def *ahit_id = nir_load_global(
+                     b, 1, 32, nir_iadd_imm(b, hit_rec_addr,
+                        offsetof(struct nvk_rt_group_handle, any_hit)),
+                     .align_mul = 4);
+
+                  nir_push_if(b, nir_ine_imm(b, ahit_id, 0));
+                  {
+                     nir_def *bary = nir_rq_load(
+                        b, 2, 32, &nir_build_deref_var(b, rq_var)->def,
+                        .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+                        .committed = false);
+                     nir_store_scratch(b, bary, nir_imm_int(b, NVK_RT_SCRATCH_CAND_ATTRIB_OFF),
+                                       .write_mask = 0x3, .align_mul = 4);
+
+                     nir_def *front = nir_rq_load(
+                        b, 1, 1, &nir_build_deref_var(b, rq_var)->def,
+                        .ray_query_value = nir_ray_query_value_intersection_front_face,
+                        .committed = false);
+                     nir_def *tri_hit_kind = nir_bcsel(b, front,
+                                                       nir_imm_int(b, 0xFE),
+                                                       nir_imm_int(b, 0xFF));
+
+                     nir_store_var(b, ahit_result_var, nir_imm_int(b, 0), 1);
+
+                     struct nvk_rt_traversal_stage_ctx actx = {
+                        .pipeline = pipeline,
+                        .cps = cps,
+                        .dst_nir = b->shader,
+                        .rq_var = rq_var,
+                        .is_isect = false,
+                        .launch_id = launch_id,
+                        .launch_size = launch_size,
+                        .shader_record_ptr = hit_rec_ptr,
+                        .orig_origin = origin,
+                        .orig_dir = dir,
+                        .orig_tmin = tmin,
+                        .orig_tmax = tmax,
+                        .orig_flags = ray_flags,
+                        .orig_cull_mask = cull_mask,
+                        .hit_kind_val = tri_hit_kind,
+                        .ahit_result_var = ahit_result_var,
+                     };
+                     nvk_rt_emit_trav_stage_switch(b, pipeline, MESA_SHADER_ANY_HIT,
+                                                   ahit_id, &actx);
+
+                     nir_def *ares = nir_load_var(b, ahit_result_var);
+                     nir_push_if(b, nir_ine_imm(b, ares, 1));
+                     {
+                        nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
+                        nir_store_var(b, comm_hit_kind_var, tri_hit_kind, 1);
+                     }
+                     nir_pop_if(b, NULL);
+                     nir_push_if(b, nir_ieq_imm(b, ares, 2));
+                     {
+                        nir_rq_terminate(b, &nir_build_deref_var(b, rq_var)->def);
+                     }
+                     nir_pop_if(b, NULL);
+                  }
+                  nir_push_else(b, NULL);
+                  {
+                     nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
+                  }
+                  nir_pop_if(b, NULL);
+               }
+               nir_push_else(b, NULL);
+               {
+                  nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
+               }
+               nir_pop_if(b, NULL);
+            } else {
+               nir_rq_confirm_intersection(b, &nir_build_deref_var(b, rq_var)->def);
+            }
+         }
+         nir_push_else(b, NULL);
+         {
+            /* Procedural AABB candidate */
+            if (has_isect) {
+               nir_push_if(b, nir_ine_imm(b, hit_addr, 0));
+               {
+                  nir_def *isect_id = nir_load_global(
+                     b, 1, 32, nir_iadd_imm(b, hit_rec_addr,
+                        offsetof(struct nvk_rt_group_handle, intersection)),
+                     .align_mul = 4);
+                  nir_def *ahit_id = nir_load_global(
+                     b, 1, 32, nir_iadd_imm(b, hit_rec_addr,
+                        offsetof(struct nvk_rt_group_handle, any_hit)),
+                     .align_mul = 4);
+
+                  nir_push_if(b, nir_ine_imm(b, isect_id, 0));
+                  {
+                     struct nvk_rt_traversal_stage_ctx ictx = {
+                        .pipeline = pipeline,
+                        .cps = cps,
+                        .dst_nir = b->shader,
+                        .rq_var = rq_var,
+                        .is_isect = true,
+                        .launch_id = launch_id,
+                        .launch_size = launch_size,
+                        .shader_record_ptr = hit_rec_ptr,
+                        .orig_origin = origin,
+                        .orig_dir = dir,
+                        .orig_tmin = tmin,
+                        .orig_tmax = tmax,
+                        .orig_flags = ray_flags,
+                        .orig_cull_mask = cull_mask,
+                        .hit_kind_val = nir_imm_int(b, 0),
+                        .ahit_result_var = ahit_result_var,
+                        .isect_ahit_id = ahit_id,
+                        .isect_hit_rec_ptr = hit_rec_ptr,
+                        .comm_hit_kind_var = comm_hit_kind_var,
+                     };
+                     nvk_rt_emit_trav_stage_switch(b, pipeline, MESA_SHADER_INTERSECTION,
+                                                   isect_id, &ictx);
+                  }
+                  nir_pop_if(b, NULL);
                }
                nir_pop_if(b, NULL);
             }
-            nir_pop_if(b, NULL);
          }
+         nir_pop_if(b, NULL);
       }
-      nir_pop_if(b, NULL);
    }
    nir_pop_loop(b, NULL);
 
@@ -2352,6 +2455,13 @@ nvk_rt_set_sbt_root(struct nvk_cmd_buffer *cmd,
                            ? pHitShaderBindingTable->deviceAddress : 0;
    uint64_t call_addr = (pCallableShaderBindingTable && pCallableShaderBindingTable->size > 0)
                            ? pCallableShaderBindingTable->deviceAddress : 0;
+
+#ifdef __APPLE__
+   if (rgen_addr) nvkmd_nvgpu_record_bda_va(rgen_addr, 16U);
+   if (miss_addr) nvkmd_nvgpu_record_bda_va(miss_addr, 16U);
+   if (hit_addr)  nvkmd_nvgpu_record_bda_va(hit_addr, 16U);
+   if (call_addr) nvkmd_nvgpu_record_bda_va(call_addr, 16U);
+#endif
 
    uint32_t miss_stride = pMissShaderBindingTable ? (uint32_t)pMissShaderBindingTable->stride : 0;
    uint32_t hit_stride  = pHitShaderBindingTable ? (uint32_t)pHitShaderBindingTable->stride : 0;

@@ -45,10 +45,20 @@ struct nvkmd_nvgpu_domain {
    uint64_t replay_end;
 };
 
+struct nvkmd_nvgpu_mem;
+typedef struct nvk_shadow_ext_meta *(*nvkmd_nvgpu_ext_promo_attach_fn)(
+   struct nvkmd_dev *dev, struct nvkmd_nvgpu_mem *mem,
+   uint32_t num_chunks, uint32_t dirty_words, uint32_t *slot_out);
+typedef void (*nvkmd_nvgpu_ext_promo_detach_fn)(
+   struct nvkmd_dev *dev, struct nvkmd_nvgpu_mem *mem,
+   uint32_t slot, bool is_free);
+
 struct nvkmd_nvgpu_dev {
    struct nvkmd_dev base;
    NVGPUContext *nvgpu;
    struct nvkmd_nvgpu_domain *domain;
+   nvkmd_nvgpu_ext_promo_attach_fn ext_promo_attach_fn;
+   nvkmd_nvgpu_ext_promo_detach_fn ext_promo_detach_fn;
 };
 
 NVKMD_DECL_SUBCLASS(dev, nvgpu);
@@ -89,7 +99,13 @@ struct nvkmd_nvgpu_mem {
    uint64_t promoted_gart_iova;    /* Non-zero if promoted in place from GART (freed on mem_free, NOT munmapped) */
    uint32_t promo_fault_count;     /* Post-promotion PROT_READ write faults */
    uint32_t promo_dirty_submits;   /* Post-promotion submits with dirty chunks */
+   uint64_t promo_uploaded_bytes;  /* Post-promotion dirty shadow bytes uploaded */
    bool promo_demote_queued;       /* Queued for in-place demotion back to GART_RO */
+   bool is_quiet_promoted;         /* Promoted via write-quiet probe budget */
+   bool use_active_cooldown;       /* Opt-in active ring hot-window cooldown + diff */
+   struct nvk_shadow_ext_meta *shadow_ext_meta_ptr; /* External promo-table dirty bitmap (nvk-vkd) */
+   uint32_t promo_tbl_slot;        /* Slot index in nvk_vkd_promo_table (UINT32_MAX if none) */
+   bool shadow_ext_from_promo_tbl; /* True if shadow_ext_meta_ptr points into promo table */
 };
 
 #define NVK_SHADOW_EXT_META_MAGIC 0x4E565348U /* "NVSH" */
@@ -207,5 +223,9 @@ struct nvkmd_nvgpu_sync *nvkmd_nvgpu_sync_from_vk(struct vk_sync *sync);
 /* Opt-in NVK_DIAG_DEPTH=1 residency & allocation diagnostics */
 const char *nvkmd_nvgpu_classify_va(struct nvkmd_dev *dev, uint64_t va);
 void nvkmd_nvgpu_diag_dump_mem(const char *tag);
+
+void nvkmd_nvgpu_set_ext_promo_callbacks(struct nvkmd_dev *dev,
+                                         nvkmd_nvgpu_ext_promo_attach_fn attach_fn,
+                                         nvkmd_nvgpu_ext_promo_detach_fn detach_fn);
 
 #endif /* NVKMD_NVGPU_H */

@@ -440,3 +440,81 @@ nvk_upload_queue_fill(struct nvk_device *dev,
 
    return result;
 }
+
+VkResult
+nvk_upload_queue_copy_va(struct nvk_device *dev,
+                         struct nvk_upload_queue *queue,
+                         uint64_t dst_addr, uint64_t src_addr,
+                         size_t size, bool disjoint)
+{
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&queue->mutex);
+   if (vk_device_is_lost(&dev->vk)) {
+      result = VK_ERROR_DEVICE_LOST;
+      goto out;
+   }
+   assert(dst_addr % 4 == 0);
+   assert(src_addr % 4 == 0);
+   assert(size % 4 == 0);
+
+   bool first_need_sync;
+   if (disjoint) {
+      if (!queue->shadow_disjoint_batch) {
+         first_need_sync = queue->disable_pipeline ? true : (queue->last_launch_dma_dw != NULL);
+         queue->shadow_disjoint_batch = true;
+         queue->dirty_all = true;
+      } else {
+         first_need_sync = queue->disable_pipeline;
+      }
+   } else {
+      queue->shadow_disjoint_batch = false;
+      first_need_sync = nvk_upload_queue_check_and_mark_hazard(queue, dst_addr, size);
+   }
+   while (size > 0) {
+      const uint32_t cmd_size_dw = 12;
+      if (queue->push.end + cmd_size_dw > queue->push.limit) {
+         result = nvk_upload_queue_flush_locked(dev, queue, NULL);
+         if (result != VK_SUCCESS)
+            goto out;
+         first_need_sync = queue->disable_pipeline;
+      }
+      struct nv_push *p = &queue->push;
+      const uint32_t data_size = (uint32_t)MIN2(size, (size_t)(1U << 17));
+
+      P_MTHD(p, NV90B5, OFFSET_IN_UPPER);
+      P_NV90B5_OFFSET_IN_UPPER(p, src_addr >> 32);
+      P_NV90B5_OFFSET_IN_LOWER(p, src_addr & 0xffffffff);
+      P_NV90B5_OFFSET_OUT_UPPER(p, dst_addr >> 32);
+      P_NV90B5_OFFSET_OUT_LOWER(p, dst_addr & 0xffffffff);
+      P_NV90B5_PITCH_IN(p, data_size);
+      P_NV90B5_PITCH_OUT(p, data_size);
+      P_NV90B5_LINE_LENGTH_IN(p, data_size);
+      P_NV90B5_LINE_COUNT(p, 1);
+
+      const bool need_sync = first_need_sync;
+      first_need_sync = queue->disable_pipeline;
+      uint32_t launch_val;
+      VA_NV90B5_LAUNCH_DMA(launch_val, {
+         .data_transfer_type = need_sync ? DATA_TRANSFER_TYPE_NON_PIPELINED
+                                         : DATA_TRANSFER_TYPE_PIPELINED,
+         .multi_line_enable = MULTI_LINE_ENABLE_FALSE,
+         .flush_enable = queue->disable_pipeline ? FLUSH_ENABLE_TRUE
+                                                 : FLUSH_ENABLE_FALSE,
+         .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+      });
+      assert(!(launch_val & ~0x1fff));
+      __push_immd(p, SUBC_NV90B5, NV90B5_LAUNCH_DMA, launch_val);
+      queue->last_launch_dma_dw = p->end - 1;
+      queue->last_launch_dma_val = launch_val;
+
+      src_addr += data_size;
+      dst_addr += data_size;
+      size -= data_size;
+   }
+
+out:
+   simple_mtx_unlock(&queue->mutex);
+   return result;
+}

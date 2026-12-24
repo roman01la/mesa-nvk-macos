@@ -86,6 +86,10 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
       | (use_edb_buffer_views ? 1 << 13 : 0)
       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
       | (pdev->gb205_ttu ? 1 << 15 : 0)
+#ifdef __APPLE__
+      | (getenv("NVK_NO_TTU_ONLY") ? (1ULL << 16) : 0)
+      | (getenv("NVK_NO_TTU_CAND_ONLY") ? (1ULL << 17) : 0)
+#endif
       | (nak_flags << 48);
 }
 

@@ -244,13 +244,34 @@ nvk_AllocateMemory(VkDevice device,
    const bool is_readback_type =
       nvkmd_nvgpu_vram_shadow_enabled() &&
       (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+   if (wsi_info == NULL && is_readback_type &&
+       (flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
+       dedicated_info && dedicated_info->buffer != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(nvk_buffer, buffer, dedicated_info->buffer);
+      const VkBufferUsageFlags2KHR write_usages =
+         VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR |
+         VK_BUFFER_USAGE_2_TRANSFER_DST_BIT_KHR |
+         VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+         VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+         VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+         VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR;
+      if ((buffer->vk.usage & write_usages) == 0)
+         flags |= NVKMD_MEM_GART_CACHED_RO;
+   }
    if (wsi_info == NULL && !is_readback_type &&
        (flags & NVKMD_MEM_GART) && !(flags & NVKMD_MEM_SHARED) &&
        !(dedicated_info && dedicated_info->image != VK_NULL_HANDLE)) {
       bool gpu_ro = false;
-      bool dedicated_transfer_only = false;
+      bool pure_transfer_staging = false;
+      bool prefer_gart_initial = false;
       if (dedicated_info && dedicated_info->buffer != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(nvk_buffer, buffer, dedicated_info->buffer);
+         const VkBufferUsageFlags2KHR pure_xfer_mask =
+            VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR |
+            VK_BUFFER_USAGE_2_TRANSFER_DST_BIT_KHR;
+         if ((buffer->vk.usage & ~pure_xfer_mask) == 0)
+            pure_transfer_staging = true;
          const VkBufferUsageFlags2KHR gart_keep_mask =
             VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR |
             VK_BUFFER_USAGE_2_TRANSFER_DST_BIT_KHR |
@@ -261,7 +282,7 @@ nvk_AllocateMemory(VkDevice device,
             VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
             VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR;
          if ((buffer->vk.usage & ~gart_keep_mask) == 0)
-            dedicated_transfer_only = true;
+            prefer_gart_initial = true;
          const VkBufferUsageFlags write_usages =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
@@ -279,14 +300,15 @@ nvk_AllocateMemory(VkDevice device,
          gpu_ro = true;
       }
       flags |= gpu_ro ? NVKMD_MEM_GART_CACHED_RO : NVKMD_MEM_GART_CACHED;
-      /* Allow VRAM-backed host-shadowed overflow ONLY for non-HOST_CACHED,
-       * non-WSI UPLOAD allocations so GPU->CPU READBACK & Metal WSI staging
-       * buffers always stay in real zero-copy DART GART. */
+      /* Allow VRAM-backed host-shadowed overflow/promotion ONLY for non-HOST_CACHED,
+       * non-WSI, non-pure-transfer UPLOAD allocations so GPU->CPU READBACK, Metal WSI
+       * staging, and TRANSFER_SRC/DST-only staging always stay in real zero-copy GART. */
       if ((flags & NVKMD_MEM_CAN_MAP) &&
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
-          !dedicated_transfer_only) {
+          !pure_transfer_staging) {
          flags |= NVKMD_MEM_ALLOW_VRAM_SHADOW;
-         if ((int)pAllocateInfo->memoryTypeIndex == pdev->upload_vram_mem_type_idx)
+         if (!prefer_gart_initial &&
+             (int)pAllocateInfo->memoryTypeIndex == pdev->upload_vram_mem_type_idx)
             flags |= NVKMD_MEM_PREFER_VRAM_UPLOAD;
       }
    }

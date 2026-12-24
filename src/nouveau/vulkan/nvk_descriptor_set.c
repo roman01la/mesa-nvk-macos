@@ -18,6 +18,9 @@
 #include "nvk_sampler.h"
 #include "nvk_upload_queue.h"
 #include "nvkmd/nvkmd.h"
+#ifdef __APPLE__
+#include "nvkmd/nvgpu/nvkmd_nvgpu.h"
+#endif
 
 #include <stdlib.h>
 
@@ -360,6 +363,10 @@ write_ubo_desc(struct nvk_descriptor_writer *w,
    VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
       vk_device_address_range(&buffer->vk, info->offset, info->range);
+#ifdef __APPLE__
+   if (addr_range.address != 0)
+      nvkmd_nvgpu_record_bda_va(addr_range.address, 1U);
+#endif
 
    const union nvk_buffer_descriptor desc =
       nvk_ubo_descriptor(w->pdev, addr_range);
@@ -389,6 +396,10 @@ write_ssbo_desc(struct nvk_descriptor_writer *w,
    VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
       vk_device_address_range(&buffer->vk, info->offset, info->range);
+#ifdef __APPLE__
+   if (addr_range.address != 0)
+      nvkmd_nvgpu_record_bda_va(addr_range.address, 1U);
+#endif
 
    const union nvk_buffer_descriptor desc = nvk_ssbo_descriptor(w->pdev, addr_range);
    write_desc(w, binding, elem, &desc, sizeof(desc));
@@ -430,6 +441,10 @@ write_buffer_view_desc(struct nvk_descriptor_writer *w,
                        VkDescriptorType descType)
 {
    VK_FROM_HANDLE(nvk_buffer_view, view, bufferView);
+#ifdef __APPLE__
+   if (view != NULL && view->vk.buffer != NULL && view->vk.buffer->device_address != 0)
+      nvkmd_nvgpu_record_bda_va(view->vk.buffer->device_address + view->vk.offset, 1U);
+#endif
 
    if (nvk_use_edb_buffer_views(w->pdev)) {
       struct nvk_edb_buffer_view_descriptor desc = { };
@@ -1307,6 +1322,11 @@ nvk_GetDescriptorEXT(VkDevice _device,
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: {
+#ifdef __APPLE__
+      if (pDescriptorInfo->data.pUniformTexelBuffer != NULL &&
+          pDescriptorInfo->data.pUniformTexelBuffer->address != 0)
+         nvkmd_nvgpu_record_bda_va(pDescriptorInfo->data.pUniformTexelBuffer->address, 2U);
+#endif
       struct nvk_edb_buffer_view_descriptor desc =
          get_edb_buffer_view_desc(dev, pDescriptorInfo->data.pUniformTexelBuffer);
       assert(sizeof(desc) <= dataSize);
@@ -1315,6 +1335,11 @@ nvk_GetDescriptorEXT(VkDevice _device,
    }
 
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+#ifdef __APPLE__
+      if (pDescriptorInfo->data.pStorageTexelBuffer != NULL &&
+          pDescriptorInfo->data.pStorageTexelBuffer->address != 0)
+         nvkmd_nvgpu_record_bda_va(pDescriptorInfo->data.pStorageTexelBuffer->address, 2U);
+#endif
       struct nvk_edb_buffer_view_descriptor desc =
          get_edb_buffer_view_desc(dev, pDescriptorInfo->data.pStorageTexelBuffer);
       assert(sizeof(desc) <= dataSize);
@@ -1330,6 +1355,9 @@ nvk_GetDescriptorEXT(VkDevice _device,
             .address = pDescriptorInfo->data.pUniformBuffer->address,
             .size = pDescriptorInfo->data.pUniformBuffer->range,
          };
+#ifdef __APPLE__
+         nvkmd_nvgpu_record_bda_va(addr_range.address, 1U);
+#endif
       }
       union nvk_buffer_descriptor desc = nvk_ubo_descriptor(pdev, addr_range);
       assert(sizeof(desc) <= dataSize);
@@ -1345,6 +1373,9 @@ nvk_GetDescriptorEXT(VkDevice _device,
             .address = pDescriptorInfo->data.pStorageBuffer->address,
             .size = pDescriptorInfo->data.pStorageBuffer->range,
          };
+#ifdef __APPLE__
+         nvkmd_nvgpu_record_bda_va(addr_range.address, 2U);
+#endif
       }
       union nvk_buffer_descriptor desc = nvk_ssbo_descriptor(pdev, addr_range);
       assert(sizeof(desc) <= dataSize);
@@ -1366,6 +1397,10 @@ nvk_GetDescriptorEXT(VkDevice _device,
 
    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
       uint64_t va = pDescriptorInfo->data.accelerationStructure;
+#ifdef __APPLE__
+      if (va != 0)
+         nvkmd_nvgpu_record_bda_va(va, 16U);
+#endif
       assert(sizeof(va) <= dataSize);
       memcpy(pDescriptor, &va, sizeof(va));
       break;

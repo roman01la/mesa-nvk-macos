@@ -5463,6 +5463,10 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
    if (unlikely(!pInfo->drawCount))
       return;
 
+#ifdef __APPLE__
+   nvkmd_nvgpu_record_geom_va(pInfo->addressRange.address, 1U);
+#endif
+
    /* From the Vulkan 1.3.238 spec:
     *
     *    VUID-vkCmdDrawIndirect-drawCount-00476
@@ -5594,6 +5598,7 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
 
    nvk_cmd_flush_gfx_state(cmd);
 #ifdef __APPLE__
+   nvkmd_nvgpu_record_geom_va(pInfo->addressRange.address, 1U);
    dd_record_draw(cmd, true, true, pInfo->drawCount, 1);
 #endif
 
@@ -5680,6 +5685,10 @@ nvk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
    assert(nvk_cmd_buffer_3d_cls(cmd) >= TURING_A);
 
    nvk_cmd_flush_gfx_state(cmd);
+#ifdef __APPLE__
+   nvkmd_nvgpu_record_geom_va(pInfo->addressRange.address, 1U);
+   nvkmd_nvgpu_record_geom_va(pInfo->countAddressRange.address, 1U);
+#endif
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT_COUNT));
@@ -5736,6 +5745,8 @@ nvk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
 
    nvk_cmd_flush_gfx_state(cmd);
 #ifdef __APPLE__
+   nvkmd_nvgpu_record_geom_va(pInfo->addressRange.address, 1U);
+   nvkmd_nvgpu_record_geom_va(pInfo->countAddressRange.address, 1U);
    dd_record_draw(cmd, true, true, pInfo->maxDrawCount, 1);
 #endif
 

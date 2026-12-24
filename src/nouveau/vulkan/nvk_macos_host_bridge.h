@@ -78,6 +78,9 @@ int nvk_macos_bridge_dup_sem_pool(VkDevice device, uint64_t *out_sem_size);
 int nvk_macos_bridge_pack_buffer_desc(VkDevice device, VkDescriptorType type,
                                       uint64_t address, uint64_t range,
                                       void *out_16b, uint32_t *out_size);
+int nvk_macos_bridge_register_promo_table(VkDevice device,
+                                          void *promo_tbl, uint32_t tbl_size);
+void nvk_macos_bridge_record_bda_hint(VkDevice device, uint64_t va, uint32_t weight);
 
 #ifdef __cplusplus
 }

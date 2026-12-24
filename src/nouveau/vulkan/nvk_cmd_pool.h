@@ -16,6 +16,15 @@ struct nvkmd_mem;
 /* Recyclable command buffer BO, used for both push buffers and upload */
 struct nvk_cmd_mem {
    struct nvkmd_mem *mem;
+#ifdef __APPLE__
+   /* When non-NULL, mem is pure unmapped GDDR7 VRAM and staging_mem is the
+    * CPU-writable coherent DART GART backing DMA'd to mem on queue submit.
+    * mem_offset_B is the sub-allocation offset inside a 2 MiB huge-page slab. */
+   struct nvkmd_mem *staging_mem;
+   uint32_t mem_offset_B;
+   uint32_t used_B;
+   uint32_t synced_B;
+#endif
 
    /** Link in nvk_cmd_pool::free_bos or nvk_cmd_buffer::bos */
    struct list_head link;
@@ -61,4 +70,8 @@ void nvk_cmd_pool_free_gart_mem_list(struct nvk_cmd_pool *pool,
                                      struct list_head *mem_list);
 void nvk_cmd_pool_free_qmd_list(struct nvk_cmd_pool *pool,
                                 struct list_head *mem_list);
+
+#ifdef __APPLE__
+bool nvk_cmd_upload_vram_enabled(void);
+#endif
 #endif /* NVK_CMD_POOL_H */

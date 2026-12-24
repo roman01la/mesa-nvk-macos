@@ -333,7 +333,73 @@ wsi_metal_layer_get_refresh_period_ns(const CAMetalLayer *metal_layer)
 struct wsi_metal_layer_blit_context {
    id<MTLDevice> device;
    id<MTLCommandQueue> commandQueue;
+   id<MTLLibrary> unpackLib;
+   id<MTLFunction> unpackVS;
+   id<MTLFunction> unpackFS;
+   id<MTLRenderPipelineState> unpackPSO[4];
+   MTLPixelFormat unpackFmt[4];
+   uint32_t unpackPSOCount;
 };
+
+static const char *k_wsi_ycocg422_msl =
+   "#include <metal_stdlib>\n"
+   "using namespace metal;\n"
+   "struct VSOut { float4 pos [[position]]; };\n"
+   "vertex VSOut ycocg_vs(uint vid [[vertex_id]]) {\n"
+   "   VSOut o;\n"
+   "   float2 p = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);\n"
+   "   o.pos = float4(p, 0.0f, 1.0f);\n"
+   "   return o;\n"
+   "}\n"
+   "static inline float srgb_to_linear(float c) {\n"
+   "   return (c <= 0.04045f) ? (c * (1.0f / 12.92f)) : pow((c + 0.055f) * (1.0f / 1.055f), 2.4f);\n"
+   "}\n"
+   "fragment float4 ycocg_fs(VSOut in [[stage_in]],\n"
+   "                         device const uint *packed [[buffer(0)]],\n"
+   "                         constant uint4 &params [[buffer(1)]]) {\n"
+   "   uint x = min(uint(in.pos.x), params.x - 1u);\n"
+   "   uint y = min(uint(in.pos.y), params.y - 1u);\n"
+   "   uint w = packed[y * params.z + (x >> 1u)];\n"
+   "   int Y  = int((w >> ((x & 1u) != 0u ? 8u : 0u)) & 0xFFu);\n"
+   "   int Co = (int((w >> 16u) & 0xFFu) - 128) << 1;\n"
+   "   int Cg = (int((w >> 24u) & 0xFFu) - 128) << 1;\n"
+   "   int t  = Y - (Cg >> 1);\n"
+   "   int b  = t - (Co >> 1);\n"
+   "   int r  = b + Co;\n"
+   "   int g  = Cg + t;\n"
+   "   float3 rgb = float3(clamp(r, 0, 255), clamp(g, 0, 255), clamp(b, 0, 255)) * (1.0f / 255.0f);\n"
+   "   if (params.w != 0u)\n"
+   "      rgb = float3(srgb_to_linear(rgb.r), srgb_to_linear(rgb.g), srgb_to_linear(rgb.b));\n"
+   "   return float4(rgb, 1.0f);\n"
+   "}\n";
+
+static id<MTLRenderPipelineState>
+wsi_metal_get_unpack_pso(struct wsi_metal_layer_blit_context *ctx, MTLPixelFormat fmt)
+{
+   for (uint32_t i = 0; i < ctx->unpackPSOCount; i++) {
+      if (ctx->unpackFmt[i] == fmt)
+         return ctx->unpackPSO[i];
+   }
+   if (!ctx->unpackVS || !ctx->unpackFS || ctx->unpackPSOCount >= 4)
+      return nil;
+
+   MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+   desc.vertexFunction = ctx->unpackVS;
+   desc.fragmentFunction = ctx->unpackFS;
+   desc.colorAttachments[0].pixelFormat = fmt;
+   NSError *err = nil;
+   id<MTLRenderPipelineState> pso = [ctx->device newRenderPipelineStateWithDescriptor:desc error:&err];
+   [desc release];
+   if (!pso) {
+      if (err)
+         NSLog(@"[wsi-metal] Failed to build YCoCg422 unpack PSO (fmt=%lu): %@", (unsigned long)fmt, err);
+      return nil;
+   }
+   uint32_t idx = ctx->unpackPSOCount++;
+   ctx->unpackFmt[idx] = fmt;
+   ctx->unpackPSO[idx] = pso;
+   return pso;
+}
 
 struct wsi_metal_layer_blit_context *
 wsi_create_metal_layer_blit_context()
@@ -344,6 +410,17 @@ wsi_create_metal_layer_blit_context()
 
       context->device = MTLCreateSystemDefaultDevice();
       context->commandQueue = [context->device newCommandQueue];
+      if (context->device) {
+         NSError *err = nil;
+         NSString *src = [NSString stringWithUTF8String:k_wsi_ycocg422_msl];
+         context->unpackLib = [context->device newLibraryWithSource:src options:nil error:&err];
+         if (context->unpackLib) {
+            context->unpackVS = [context->unpackLib newFunctionWithName:@"ycocg_vs"];
+            context->unpackFS = [context->unpackLib newFunctionWithName:@"ycocg_fs"];
+         } else if (err) {
+            NSLog(@"[wsi-metal] Failed to compile YCoCg422 MSL library: %@", err);
+         }
+      }
 
       return context;
    }
@@ -352,6 +429,13 @@ wsi_create_metal_layer_blit_context()
 void
 wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context)
 {
+   for (uint32_t i = 0; i < context->unpackPSOCount; i++) {
+      [context->unpackPSO[i] release];
+      context->unpackPSO[i] = nil;
+   }
+   [context->unpackFS release];
+   [context->unpackVS release];
+   [context->unpackLib release];
    [context->commandQueue release];
    [context->device release];
    context->device = nil;
@@ -394,6 +478,7 @@ void
 wsi_metal_layer_blit_and_present_ex(struct wsi_metal_layer_blit_context *context,
    CAMetalDrawable **drawable_ptr, void *buffer, void *cached_mtl_buffer,
    uint32_t width, uint32_t height, uint32_t row_pitch,
+   bool packed_422, bool is_srgb,
    wsi_metal_blit_complete_cb completed_cb, void *completed_ctx)
 {
    @autoreleasepool {
@@ -407,7 +492,6 @@ wsi_metal_layer_blit_and_present_ex(struct wsi_metal_layer_blit_context *context
          return;
       }
 
-      id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
       NSUInteger image_size = (NSUInteger)height * (NSUInteger)row_pitch;
       id<MTLBuffer> image_buffer = (id<MTLBuffer>)cached_mtl_buffer;
       if (!image_buffer) {
@@ -419,19 +503,42 @@ wsi_metal_layer_blit_and_present_ex(struct wsi_metal_layer_blit_context *context
             deallocator:nil] autorelease];
       }
 
-      if (commandEncoder && image_buffer) {
-         [commandEncoder copyFromBuffer:image_buffer
-            sourceOffset:0
-            sourceBytesPerRow:row_pitch
-            sourceBytesPerImage:image_size
-            sourceSize:MTLSizeMake(width, height, 1)
-            toTexture:drawable.texture
-            destinationSlice:0
-            destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-         [commandEncoder endEncoding];
-      } else if (commandEncoder) {
-         [commandEncoder endEncoding];
+      if (packed_422 && image_buffer) {
+         id<MTLRenderPipelineState> pso =
+            wsi_metal_get_unpack_pso(context, drawable.texture.pixelFormat);
+         if (pso) {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = drawable.texture;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> renc = [commandBuffer renderCommandEncoderWithDescriptor:rpd];
+            if (renc) {
+               uint32_t params[4] = { width, height, row_pitch / 4U, is_srgb ? 1U : 0U };
+               [renc setRenderPipelineState:pso];
+               [renc setFragmentBuffer:image_buffer offset:0 atIndex:0];
+               [renc setFragmentBytes:params length:sizeof(params) atIndex:1];
+               [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+               [renc endEncoding];
+            }
+         }
+      } else {
+         id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
+         if (commandEncoder && image_buffer) {
+            uint32_t copy_w = width < (uint32_t)drawable.texture.width ? width : (uint32_t)drawable.texture.width;
+            uint32_t copy_h = height < (uint32_t)drawable.texture.height ? height : (uint32_t)drawable.texture.height;
+            [commandEncoder copyFromBuffer:image_buffer
+               sourceOffset:0
+               sourceBytesPerRow:row_pitch
+               sourceBytesPerImage:image_size
+               sourceSize:MTLSizeMake(copy_w, copy_h, 1)
+               toTexture:drawable.texture
+               destinationSlice:0
+               destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [commandEncoder endEncoding];
+         } else if (commandEncoder) {
+            [commandEncoder endEncoding];
+         }
       }
 
       if (completed_cb) {
@@ -452,7 +559,7 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
    uint32_t width, uint32_t height, uint32_t row_pitch)
 {
    wsi_metal_layer_blit_and_present_ex(context, drawable_ptr, buffer, NULL,
-      width, height, row_pitch, NULL, NULL);
+      width, height, row_pitch, false, false, NULL, NULL);
 }
 
 void

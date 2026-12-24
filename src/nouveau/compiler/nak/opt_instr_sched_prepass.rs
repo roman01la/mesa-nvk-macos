@@ -875,6 +875,7 @@ impl Function {
         shared_mem: u32,
         block_size: u32,
         is_compute: bool,
+        tight_pressure_retry: bool,
     ) {
         let liveness = SimpleLiveness::for_function(self);
         let mut live_out_sets: Vec<LiveSet> = Vec::new();
@@ -1007,7 +1008,9 @@ impl Function {
 
                 u.schedule(sm, max_regs, schedule_type, thresholds);
 
-                if u.new_order.is_none() && is_compute && block_size >= 128 {
+                if u.new_order.is_none()
+                    && ((is_compute && block_size >= 128) || tight_pressure_retry)
+                {
                     if let ScheduleType::RegLimit(gpr_target) = schedule_type {
                         let retry_thresh = (i32::from(gpr_target) - 12).max(4);
                         if retry_thresh < thresholds.heuristic_threshold {
@@ -1127,6 +1130,10 @@ impl Shader<'_> {
 
         let (shared_mem, block_size) = self.info.stage.occupancy_params();
         let is_compute = matches!(self.info.stage, ShaderStageInfo::Compute(_));
+        let tight_pressure_retry = self.info.uses_ttu
+            && self.sm.sm() >= 120
+            && std::env::var_os("NAK_NO_TTU_SCHED_PRESSURE")
+                .is_none_or(|v| v != "1");
         for f in &mut self.functions {
             f.opt_instr_sched_prepass(
                 self.sm,
@@ -1134,6 +1141,7 @@ impl Shader<'_> {
                 shared_mem,
                 block_size,
                 is_compute,
+                tight_pressure_retry,
             );
         }
     }

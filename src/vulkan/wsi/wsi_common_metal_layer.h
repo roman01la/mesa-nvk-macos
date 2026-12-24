@@ -68,6 +68,7 @@ void
 wsi_metal_layer_blit_and_present_ex(struct wsi_metal_layer_blit_context *context,
    CAMetalDrawable **drawable_ptr, void *buffer, void *cached_mtl_buffer,
    uint32_t width, uint32_t height, uint32_t row_pitch,
+   bool packed_422, bool is_srgb,
    wsi_metal_blit_complete_cb completed_cb, void *completed_ctx);
 
 void

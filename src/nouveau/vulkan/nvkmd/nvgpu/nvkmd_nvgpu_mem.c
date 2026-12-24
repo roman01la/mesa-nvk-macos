@@ -5,6 +5,7 @@
 
 #include "nvkmd_nvgpu.h"
 #include "vk_log.h"
+#include "util/os_time.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -16,9 +17,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include "nvk_bar1_align_emu.h"
+#endif
+#if defined(__x86_64__)
+#include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 /* ============================================================================
@@ -50,16 +57,35 @@ static int s_bar1_client_shadow = 0;
 static int s_vram_shadow_trap_diff = 0;
 static int s_shadow_bar1_write = 0;
 static int s_auto_vram_promote = 0;
-static uint64_t s_vb_promo_budget_B = 0;
+static int s_auto_vram_promote_quiet = 0;
+static int s_promote_bda = 0;
+static int s_promote_active_bda = 0;
+static uint32_t s_bda_promo_hits = 16384U;
+static uint64_t s_vb_promo_budget_B = 2048ULL << 20;
+static uint64_t s_vb_promo_quiet_budget_B = 1024ULL << 20;
 static uint64_t s_vb_promo_reserve_B = 1024ULL << 20;
-static uint32_t s_vb_promo_hits = 1024U;
+static uint32_t s_vb_promo_hits = 16U;
 static uint32_t s_vb_demote_submits = 0U;
 static uint32_t s_vb_demote_faults = 24U;
 static uint64_t s_vram_shadow_threshold_B = 0;
 static uint64_t s_vram_shadow_min_size_B = 0;
-static uint32_t s_vram_shadow_cooldown = 0u;
+static uint32_t s_vram_shadow_cooldown = 2u;
 static uint32_t s_vram_shadow_fault_window = 8u;
 static int s_vram_shadow_log = -1;
+static int s_prof_submit = -1;
+static inline bool prof_submit_on(void) {
+   if (unlikely(s_prof_submit < 0)) {
+      const char *v = getenv("NVK_PROFILE_SUBMIT");
+      s_prof_submit = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_prof_submit != 0;
+}
+static uint64_t g_prof_diff_ns, g_prof_memcpy1_ns, g_prof_upload_fn_ns;
+static uint64_t g_prof_sync_fn_ns, g_prof_mprotect_ns;
+static uint64_t g_prof_spans, g_prof_bytes, g_prof_mprotect_calls;
+static uint64_t g_prof_last_faults;
+static int64_t g_prof_gart_local_map_B, g_prof_gart_small_B;
+static int64_t g_prof_gart_large_B, g_prof_gart_promoted_B, g_prof_gart_shared_B;
 
 static void
 vram_shadow_load_config(void)
@@ -146,12 +172,56 @@ vram_shadow_load_config(void)
    }
 
    const char *ph_env = getenv("NVK_VRAM_PROMOTE_HITS");
-   uint32_t promo_hits = 1024U;
+   uint32_t promo_hits = 16U;
    if (ph_env && ph_env[0] != '\0') {
       char *end = NULL;
       unsigned long v = strtoul(ph_env, &end, 10);
       if (end != ph_env)
-         promo_hits = (uint32_t)MAX2(v, 64UL);
+         promo_hits = (uint32_t)MAX2(v, 16UL);
+   }
+
+   const char *aq_env = getenv("NVK_AUTO_VRAM_PROMOTE_QUIET");
+   int auto_promote_quiet = 0;
+   if (auto_promote && aq_env &&
+       (aq_env[0] == '1' || aq_env[0] == 'y' || aq_env[0] == 'Y' ||
+        aq_env[0] == 't' || aq_env[0] == 'T'))
+      auto_promote_quiet = 1;
+
+   const char *pq_env = getenv("NVK_VRAM_PROMOTE_QUIET_BUDGET_MB");
+   uint64_t promo_quiet_mb = 1024ULL;
+   if (pq_env && pq_env[0] != '\0') {
+      char *end = NULL;
+      unsigned long long v = strtoull(pq_env, &end, 10);
+      if (end != pq_env)
+         promo_quiet_mb = MIN2((uint64_t)v, 4096ULL);
+   }
+
+   const char *bda_env = getenv("NVK_PROMOTE_BDA");
+   int promote_bda = (auto_promote && !export_shm) ? 1 : 0;
+   if (bda_env && bda_env[0] != '\0') {
+      if (bda_env[0] == '0' || bda_env[0] == 'n' || bda_env[0] == 'N' ||
+          bda_env[0] == 'f' || bda_env[0] == 'F')
+         promote_bda = 0;
+      else if (auto_promote && !export_shm)
+         promote_bda = 1;
+   }
+   if (export_shm)
+      promote_bda = 0;
+
+   const char *ab_env = getenv("NVK_PROMOTE_ACTIVE_BDA");
+   int promote_active_bda = 0;
+   if (auto_promote && !export_shm && ab_env &&
+       (ab_env[0] == '1' || ab_env[0] == 'y' || ab_env[0] == 'Y' ||
+        ab_env[0] == 't' || ab_env[0] == 'T'))
+      promote_active_bda = 1;
+
+   const char *bh_env = getenv("NVK_BDA_PROMOTE_HITS");
+   uint32_t bda_hits = 16384U;
+   if (bh_env && bh_env[0] != '\0') {
+      char *end = NULL;
+      unsigned long v = strtoul(bh_env, &end, 10);
+      if (end != bh_env)
+         bda_hits = (uint32_t)MAX2(v, 8UL);
    }
 
    const char *ds_env = getenv("NVK_VRAM_DEMOTE_SUBMITS");
@@ -193,7 +263,7 @@ vram_shadow_load_config(void)
    }
 
    const char *cd_env = getenv("NVK_VRAM_SHADOW_COOLDOWN");
-   uint32_t cd = 0u; /* Trap-only dirty chunks by default; avoids O(hot_ring) memcmp on multi-submit DX12 frames */
+   uint32_t cd = 2u; /* Zero-pass-2 pre-diff cooldown + behind-cursor fast-cool cuts Mach traps ~37% */
    if (cd_env && cd_env[0] != '\0') {
       char *end = NULL;
       unsigned long v = strtoul(cd_env, &end, 10);
@@ -202,13 +272,13 @@ vram_shadow_load_config(void)
    }
 
    const char *win_env = getenv("NVK_VRAM_SHADOW_FAULT_WINDOW");
-   uint32_t win = 4u; /* 256 KiB aligned speculative fault window */
+   uint32_t win = 8u; /* 512 KiB aligned speculative fault window (1 KiB diff trims upload bytes) */
    if (win_env && win_env[0] != '\0') {
       char *end = NULL;
       unsigned long v = strtoul(win_env, &end, 10);
       if (end != win_env) {
          if (v < 1UL) v = 1UL;
-         if (v > 16UL) v = 16UL;
+         if (v > 32UL) v = 32UL;
          uint32_t pow2 = 1u;
          while ((pow2 << 1) <= (uint32_t)v)
             pow2 <<= 1;
@@ -226,7 +296,12 @@ vram_shadow_load_config(void)
    s_vram_shadow_trap_diff = trap_diff;
    s_shadow_bar1_write = shadow_bar1_write;
    s_auto_vram_promote = auto_promote;
+   s_auto_vram_promote_quiet = auto_promote_quiet;
+   s_promote_bda = promote_bda;
+   s_promote_active_bda = promote_active_bda;
+   s_bda_promo_hits = bda_hits;
    s_vb_promo_budget_B = promo_mb << 20;
+   s_vb_promo_quiet_budget_B = promo_quiet_mb << 20;
    s_vb_promo_reserve_B = reserve_mb << 20;
    s_vb_promo_hits = promo_hits;
    s_vb_demote_submits = demote_submits;
@@ -246,9 +321,14 @@ vram_shadow_load_config(void)
    s_vram_shadow_trap_diff = 0;
    s_shadow_bar1_write = 0;
    s_auto_vram_promote = 0;
+   s_auto_vram_promote_quiet = 0;
+   s_promote_bda = 0;
+   s_promote_active_bda = 0;
+   s_bda_promo_hits = 16384U;
    s_vb_promo_budget_B = 0;
+   s_vb_promo_quiet_budget_B = 0;
    s_vb_promo_reserve_B = 0;
-   s_vb_promo_hits = 1024U;
+   s_vb_promo_hits = 256U;
    s_vb_demote_submits = 0;
    s_vb_demote_faults = 0;
    s_vram_shadow_cooldown = 0;
@@ -335,62 +415,468 @@ static uint64_t g_shadow_alloc_count = 0;
 static uint64_t g_shadow_alloc_bytes = 0;
 static uint64_t g_shadow_fault_count = 0;
 
-/* Game-agnostic in-place hot VB/IB GART -> GDDR7 VRAM_SHADOW auto-promoter */
+/* Game-agnostic in-place hot geom & write-quiet UPLOAD GART -> GDDR7 auto-promoter */
 #define NVK_VB_PROMO_MAX_CANDS 256U
 struct vb_promo_cand {
    struct nvkmd_nvgpu_mem *mem;
+   void *probe_map;
    uint64_t va_start;
    uint64_t va_end;
    uint64_t size_B;
+   uint64_t promo_sample_hash;
    uint32_t hits;
-   uint32_t state; /* 0=empty, 1=tracking, 2=pending */
+   uint32_t bda_hits;
+   uint32_t alloc_seq;
+   uint32_t probe_seq;
+   uint8_t  probe_fails;
+   uint8_t  is_quiet_promo;
+   uint8_t  bda_probe_ready;
+   uint8_t  is_active_ring_promo;
+   uint32_t state; /* 0=empty, 1=tracking, 2=pending, 3=probing_quiet, 4=promoting */
 };
 static pthread_mutex_t g_vb_promo_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct vb_promo_cand g_vb_promo_cands[NVK_VB_PROMO_MAX_CANDS];
 static uint32_t g_vb_promo_active = 0U;
 static uint32_t g_vb_promo_pending = 0U;
 static uint32_t g_vb_demote_pending = 0U;
+static uint32_t g_bda_probe_candidates = 0U;
+static uint32_t g_vb_promo_probing_count = 0U;
 static uint64_t g_vb_promo_bytes = 0ULL;
+static uint64_t g_vb_quiet_promo_bytes = 0ULL;
+static uint64_t g_vb_promo_geom_peak_B = 0ULL;
+static uint64_t g_vb_promo_bda_peak_B = 0ULL;
+static uint32_t g_vb_promo_geom_count = 0U;
+static uint32_t g_vb_promo_bda_count = 0U;
+static uint32_t g_vb_demote_count = 0U;
+static uint64_t g_vb_promo_min_va = UINT64_MAX;
+static uint64_t g_vb_promo_max_va = 0ULL;
+static uint32_t g_vb_promo_high_water = 0U;
+static uint32_t g_vb_promo_gen = 1U;
+static uint32_t g_vb_submit_seq = 0U;
+
+static bool shadow_exc_ensure_started(void);
+static void nvk_demoted_register_range(uintptr_t base, size_t len);
+static void nvk_demoted_unregister_range(uintptr_t base, size_t len);
+
+static uint64_t
+promo_hash_sample(const void *ptr, uint64_t size_B)
+{
+   const uint8_t *p = (const uint8_t *)ptr;
+   uint64_t h = 14695981039346656037ULL;
+   if (!p || size_B < 8ULL)
+      return h;
+   const uint64_t max_off = size_B - 8ULL;
+   const uint64_t samples = 64ULL;
+   for (uint64_t i = 0; i < samples; i++) {
+      uint64_t off = ((max_off / samples) * i) & ~7ULL;
+      uint64_t v = 0;
+      memcpy(&v, p + off, 8);
+      h ^= v;
+      h *= 1099511628211ULL;
+   }
+   return h;
+}
 
 static void
 vb_promo_refresh_active_locked(void)
 {
    uint32_t active = 0U;
-   if (s_auto_vram_promote != 0 && s_shadow_export_shm == 0 &&
-       g_vb_promo_bytes < s_vb_promo_budget_B) {
-      for (uint32_t i = 0; i < NVK_VB_PROMO_MAX_CANDS; i++) {
-         if (__atomic_load_n(&g_vb_promo_cands[i].state, __ATOMIC_RELAXED) == 1U) {
-            active = 1U;
-            break;
-         }
+   uint32_t probing = 0U;
+   uint32_t hw = 0U;
+   uint64_t min_va = UINT64_MAX;
+   uint64_t max_va = 0ULL;
+   const bool allow_active = (s_auto_vram_promote != 0 &&
+                              g_vb_promo_bytes < s_vb_promo_budget_B);
+   for (uint32_t i = 0; i < NVK_VB_PROMO_MAX_CANDS; i++) {
+      uint32_t st = __atomic_load_n(&g_vb_promo_cands[i].state, __ATOMIC_RELAXED);
+      if (st != 0U)
+         hw = i + 1U;
+      if (st == 3U)
+         probing++;
+      if (allow_active && (st == 1U || st == 3U)) {
+         active = 1U;
+         if (g_vb_promo_cands[i].va_start < min_va)
+            min_va = g_vb_promo_cands[i].va_start;
+         if (g_vb_promo_cands[i].va_end > max_va)
+            max_va = g_vb_promo_cands[i].va_end;
       }
    }
+   __atomic_store_n(&g_vb_promo_probing_count, probing, __ATOMIC_RELEASE);
+   __atomic_store_n(&g_vb_promo_min_va, min_va, __ATOMIC_RELEASE);
+   __atomic_store_n(&g_vb_promo_max_va, max_va, __ATOMIC_RELEASE);
+   __atomic_store_n(&g_vb_promo_high_water, hw, __ATOMIC_RELEASE);
+   __atomic_fetch_add(&g_vb_promo_gen, 1U, __ATOMIC_RELEASE);
    __atomic_store_n(&g_vb_promo_active, active, __ATOMIC_RELEASE);
+}
+
+static bool
+nvk_vb_probe_handle_fault(uintptr_t fault_addr)
+{
+   bool handled = false;
+   pthread_mutex_lock(&g_vb_promo_lock);
+   const uint32_t hw = g_vb_promo_high_water;
+   for (uint32_t i = 0; i < hw; i++) {
+      struct vb_promo_cand *c = &g_vb_promo_cands[i];
+      if (!c->mem || !c->probe_map)
+         continue;
+      const uint32_t st = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+      if (st == 4U) {
+         const uintptr_t base = (uintptr_t)c->probe_map;
+         if (fault_addr < base || fault_addr >= base + c->size_B)
+            continue;
+         (void)mprotect(c->probe_map, (size_t)c->size_B, PROT_READ | PROT_WRITE);
+         handled = true;
+         break;
+      }
+      if (st != 3U && st != 2U)
+         continue;
+      const uintptr_t base = (uintptr_t)c->probe_map;
+      if (fault_addr < base || fault_addr >= base + c->size_B)
+         continue;
+
+      (void)mprotect(c->probe_map, (size_t)c->size_B, PROT_READ | PROT_WRITE);
+      c->probe_map = NULL;
+      c->probe_fails++;
+      c->is_quiet_promo = 0;
+      c->is_active_ring_promo = 0;
+      c->alloc_seq = __atomic_load_n(&g_vb_submit_seq, __ATOMIC_RELAXED) + 512U;
+      if (st == 2U && __atomic_load_n(&g_vb_promo_pending, __ATOMIC_RELAXED) > 0U)
+         __atomic_fetch_sub(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+      __atomic_store_n(&c->state, 1U, __ATOMIC_RELEASE);
+      vb_promo_refresh_active_locked();
+      handled = true;
+      break;
+   }
+   pthread_mutex_unlock(&g_vb_promo_lock);
+   return handled;
+}
+
+void
+nvkmd_nvgpu_record_geom_va(uint64_t va, uint32_t weight)
+{
+   if (__atomic_load_n(&g_vb_promo_active, __ATOMIC_RELAXED) == 0U ||
+       va == 0ULL || weight == 0U)
+      return;
+   if (va < __atomic_load_n(&g_vb_promo_min_va, __ATOMIC_RELAXED) ||
+       va >= __atomic_load_n(&g_vb_promo_max_va, __ATOMIC_RELAXED))
+      return;
+
+   static _Thread_local struct {
+      uint64_t miss_mb;
+      uint64_t hit_mb;
+      uint32_t slot;
+      uint32_t gen;
+   } tl_vb_cache;
+
+   const uint64_t mb = va >> 20;
+   const uint32_t gen = __atomic_load_n(&g_vb_promo_gen, __ATOMIC_ACQUIRE);
+   if (tl_vb_cache.gen == gen) {
+      if (mb == tl_vb_cache.miss_mb)
+         return;
+      if (mb == tl_vb_cache.hit_mb && tl_vb_cache.slot < NVK_VB_PROMO_MAX_CANDS) {
+         struct vb_promo_cand *c = &g_vb_promo_cands[tl_vb_cache.slot];
+         uint32_t st = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+         if ((st == 1U || st == 3U) && va >= c->va_start && va < c->va_end) {
+            uint32_t h = __atomic_fetch_add(&c->hits, weight, __ATOMIC_RELAXED) + weight;
+            if (h >= s_vb_promo_hits) {
+               if (__atomic_compare_exchange_n(&c->state, &st, 2U, false,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                  c->is_quiet_promo = 0;
+                  __atomic_fetch_add(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+               }
+            }
+            return;
+         }
+      }
+   } else {
+      tl_vb_cache.gen = gen;
+      tl_vb_cache.miss_mb = ~0ULL;
+      tl_vb_cache.hit_mb = ~0ULL;
+   }
+
+   const uint32_t hw = __atomic_load_n(&g_vb_promo_high_water, __ATOMIC_ACQUIRE);
+   for (uint32_t i = 0; i < hw; i++) {
+      struct vb_promo_cand *c = &g_vb_promo_cands[i];
+      uint32_t st = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+      if (st != 1U && st != 3U)
+         continue;
+      const uint64_t start = c->va_start;
+      const uint64_t end = c->va_end;
+      if (va >= start && va < end) {
+         tl_vb_cache.hit_mb = mb;
+         tl_vb_cache.slot = i;
+         uint32_t h = __atomic_fetch_add(&c->hits, weight, __ATOMIC_RELAXED) + weight;
+         if (h >= s_vb_promo_hits) {
+            if (__atomic_compare_exchange_n(&c->state, &st, 2U, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+               c->is_quiet_promo = 0;
+               __atomic_fetch_add(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+            }
+         }
+         return;
+      }
+   }
+   tl_vb_cache.miss_mb = mb;
 }
 
 void
 nvkmd_nvgpu_record_vb_va(uint64_t va)
 {
-   if (__atomic_load_n(&g_vb_promo_active, __ATOMIC_RELAXED) == 0U || va == 0ULL)
+   nvkmd_nvgpu_record_geom_va(va, 1U);
+}
+
+void
+nvkmd_nvgpu_record_bda_va(uint64_t va, uint32_t weight)
+{
+   if (s_promote_bda == 0 ||
+       __atomic_load_n(&g_vb_promo_active, __ATOMIC_RELAXED) == 0U ||
+       va == 0ULL || weight == 0U)
       return;
-   for (uint32_t i = 0; i < NVK_VB_PROMO_MAX_CANDS; i++) {
-      struct vb_promo_cand *c = &g_vb_promo_cands[i];
-      if (__atomic_load_n(&c->state, __ATOMIC_ACQUIRE) != 1U)
-         continue;
-      const uint64_t start = c->va_start;
-      const uint64_t end = c->va_end;
-      if (va >= start && va < end) {
-         uint32_t h = __atomic_fetch_add(&c->hits, 1U, __ATOMIC_RELAXED) + 1U;
-         if (h >= s_vb_promo_hits) {
-            uint32_t exp = 1U;
-            if (__atomic_compare_exchange_n(&c->state, &exp, 2U, false,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-               __atomic_fetch_add(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+   if (va < __atomic_load_n(&g_vb_promo_min_va, __ATOMIC_RELAXED) ||
+       va >= __atomic_load_n(&g_vb_promo_max_va, __ATOMIC_RELAXED))
+      return;
+
+   static _Thread_local struct {
+      uint64_t miss_mb;
+      uint64_t hit_mb;
+      uint32_t slot;
+      uint32_t gen;
+   } tl_bda_cache;
+
+   const uint64_t mb = va >> 20;
+   const uint32_t gen = __atomic_load_n(&g_vb_promo_gen, __ATOMIC_ACQUIRE);
+   if (tl_bda_cache.gen == gen) {
+      if (mb == tl_bda_cache.miss_mb)
+         return;
+      if (mb == tl_bda_cache.hit_mb && tl_bda_cache.slot < NVK_VB_PROMO_MAX_CANDS) {
+         struct vb_promo_cand *c = &g_vb_promo_cands[tl_bda_cache.slot];
+         uint32_t st = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+         if (st == 1U && va >= c->va_start && va < c->va_end) {
+            if (c->probe_fails < 2U) {
+               uint32_t h = __atomic_fetch_add(&c->bda_hits, weight, __ATOMIC_RELAXED) + weight;
+               if (h >= s_bda_promo_hits &&
+                   __atomic_exchange_n(&c->bda_probe_ready, 1U, __ATOMIC_ACQ_REL) == 0U)
+                  __atomic_fetch_add(&g_bda_probe_candidates, 1U, __ATOMIC_RELEASE);
             }
+            return;
          }
-         break;
+      }
+   } else {
+      tl_bda_cache.gen = gen;
+      tl_bda_cache.miss_mb = ~0ULL;
+      tl_bda_cache.hit_mb = ~0ULL;
+   }
+
+   const uint32_t hw = __atomic_load_n(&g_vb_promo_high_water, __ATOMIC_ACQUIRE);
+   for (uint32_t i = 0; i < hw; i++) {
+      struct vb_promo_cand *c = &g_vb_promo_cands[i];
+      uint32_t st = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+      if (st != 1U && st != 3U)
+         continue;
+      if (va >= c->va_start && va < c->va_end) {
+         tl_bda_cache.hit_mb = mb;
+         tl_bda_cache.slot = i;
+         if (st == 1U && c->probe_fails < 2U) {
+            uint32_t h = __atomic_fetch_add(&c->bda_hits, weight, __ATOMIC_RELAXED) + weight;
+            if (h >= s_bda_promo_hits &&
+                __atomic_exchange_n(&c->bda_probe_ready, 1U, __ATOMIC_ACQ_REL) == 0U)
+               __atomic_fetch_add(&g_bda_probe_candidates, 1U, __ATOMIC_RELEASE);
+         }
+         return;
       }
    }
+   tl_bda_cache.miss_mb = mb;
+}
+
+void
+nvkmd_nvgpu_note_queue_submit(struct nvkmd_dev *dev)
+{
+   const uint32_t seq = __atomic_fetch_add(&g_vb_submit_seq, 1U, __ATOMIC_RELAXED) + 1U;
+   if (unlikely((seq & 16383U) == 0U))
+      nvkmd_nvgpu_diag_dump_shadow_summary();
+   if (s_auto_vram_promote == 0 || (seq & 7U) != 0U)
+      return;
+   const bool have_bda_work = (s_promote_bda != 0 &&
+                               (__atomic_load_n(&g_bda_probe_candidates, __ATOMIC_RELAXED) > 0U ||
+                                __atomic_load_n(&g_vb_promo_probing_count, __ATOMIC_RELAXED) > 0U));
+   const bool shm_mode = (s_shadow_export_shm != 0);
+   const bool have_blind_work = (s_auto_vram_promote_quiet != 0 && (seq & 31U) == 0U);
+   const bool have_active_bda_work = (s_promote_active_bda != 0 && !shm_mode && (seq & 31U) == 0U);
+   if (!have_bda_work && !have_blind_work && !have_active_bda_work)
+      return;
+   if (g_vb_quiet_promo_bytes >= s_vb_promo_quiet_budget_B ||
+       g_vb_promo_bytes >= s_vb_promo_budget_B)
+      return;
+
+   struct nvkmd_nvgpu_dev *nvdev = nvkmd_nvgpu_dev(dev);
+   if (shm_mode) {
+      if (nvdev->ext_promo_attach_fn == NULL)
+         return;
+   } else if (!shadow_exc_ensure_started()) {
+      return;
+   }
+
+   pthread_mutex_lock(&g_vb_promo_lock);
+   const uint32_t hw = g_vb_promo_high_water;
+   bool probing_any = false;
+   bool need_refresh = false;
+   for (uint32_t i = 0; i < hw; i++) {
+      struct vb_promo_cand *c = &g_vb_promo_cands[i];
+      if (__atomic_load_n(&c->state, __ATOMIC_RELAXED) != 3U)
+         continue;
+      probing_any = true;
+      const uint32_t req_quiet = (c->bda_hits >= s_bda_promo_hits) ? 64U : 128U;
+      if (c->mem && c->mem->base.dev == dev &&
+          (uint32_t)(seq - c->probe_seq) >= req_quiet) {
+         if (shm_mode) {
+            uint64_t h = promo_hash_sample(c->mem->gart_cpu_ptr, c->size_B);
+            if (h != c->promo_sample_hash) {
+               c->probe_fails++;
+               c->is_quiet_promo = 0U;
+               c->alloc_seq = seq + 512U;
+               __atomic_store_n(&c->state, 1U, __ATOMIC_RELEASE);
+               need_refresh = true;
+               continue;
+            }
+         }
+         c->is_quiet_promo = 1U;
+         __atomic_store_n(&c->state, 2U, __ATOMIC_RELEASE);
+         __atomic_fetch_add(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+         need_refresh = true;
+      }
+   }
+
+   if (!probing_any &&
+       g_vb_quiet_promo_bytes < s_vb_promo_quiet_budget_B &&
+       g_vb_promo_bytes < s_vb_promo_budget_B) {
+      int best_idx = -1;
+      uint32_t best_bda = 0U;
+      if (s_promote_bda != 0 && __atomic_load_n(&g_bda_probe_candidates, __ATOMIC_RELAXED) > 0U) {
+         for (uint32_t i = 0; i < hw; i++) {
+            struct vb_promo_cand *c = &g_vb_promo_cands[i];
+            if (__atomic_load_n(&c->state, __ATOMIC_RELAXED) != 1U)
+               continue;
+            struct nvkmd_nvgpu_mem *m = c->mem;
+            if (!m || m->base.dev != dev || !m->is_gart || m->is_bar1 || m->is_vram_shadow)
+               continue;
+            if (c->size_B < (512ULL << 10) || c->probe_fails >= 2U)
+               continue;
+            if (__atomic_load_n(&c->hits, __ATOMIC_RELAXED) >= 16U)
+               continue;
+            if (shm_mode && c->size_B > (256ULL << 20))
+               continue;
+            if (c->bda_hits < s_bda_promo_hits)
+               continue;
+            if ((int32_t)(seq - c->alloc_seq) < 32)
+               continue;
+            if (!shm_mode && (m->gart_client_map == NULL || m->gart_client_map_count != 1U))
+               continue;
+            if (shm_mode && m->gart_cpu_ptr == NULL)
+               continue;
+            if (g_vb_quiet_promo_bytes + c->size_B > s_vb_promo_quiet_budget_B)
+               continue;
+            if (c->bda_hits > best_bda) {
+               best_bda = c->bda_hits;
+               best_idx = (int)i;
+            }
+         }
+      }
+
+      if (best_idx < 0 && s_auto_vram_promote_quiet != 0 && (seq & 63U) == 0U) {
+         for (uint32_t i = 0; i < hw; i++) {
+            struct vb_promo_cand *c = &g_vb_promo_cands[i];
+            if (__atomic_load_n(&c->state, __ATOMIC_RELAXED) != 1U)
+               continue;
+            struct nvkmd_nvgpu_mem *m = c->mem;
+            if (!m || m->base.dev != dev || !m->is_gart || m->is_bar1 || m->is_vram_shadow)
+               continue;
+            if (c->size_B < (2ULL << 20) || c->probe_fails >= 2U)
+               continue;
+            if (shm_mode && c->size_B > (256ULL << 20))
+               continue;
+            if ((int32_t)(seq - c->alloc_seq) < 256)
+               continue;
+            if (!shm_mode && (m->gart_client_map == NULL || m->gart_client_map_count != 1U))
+               continue;
+            if (shm_mode && m->gart_cpu_ptr == NULL)
+               continue;
+            if (g_vb_quiet_promo_bytes + c->size_B > s_vb_promo_quiet_budget_B)
+               continue;
+            best_idx = (int)i;
+            break;
+         }
+      }
+
+      if (best_idx < 0 && s_promote_active_bda != 0 && !shm_mode && (seq & 31U) == 0U) {
+         uint32_t best_active_bda = 0U;
+         for (uint32_t i = 0; i < hw; i++) {
+            struct vb_promo_cand *c = &g_vb_promo_cands[i];
+            if (__atomic_load_n(&c->state, __ATOMIC_RELAXED) != 1U)
+               continue;
+            struct nvkmd_nvgpu_mem *m = c->mem;
+            if (!m || m->base.dev != dev || !m->is_gart || m->is_bar1 || m->is_vram_shadow)
+               continue;
+            if (c->size_B < (512ULL << 10) || c->size_B > (128ULL << 20))
+               continue;
+            if (__atomic_load_n(&c->hits, __ATOMIC_RELAXED) >= 16U)
+               continue;
+            if (c->probe_fails < 1U || c->bda_hits < 4096U)
+               continue;
+            if (m->gart_client_map == NULL || m->gart_client_map_count != 1U)
+               continue;
+            if (g_vb_quiet_promo_bytes + c->size_B > s_vb_promo_quiet_budget_B)
+               continue;
+            if (c->bda_hits > best_active_bda) {
+               best_active_bda = c->bda_hits;
+               best_idx = (int)i;
+            }
+         }
+         if (best_idx >= 0) {
+            struct vb_promo_cand *c = &g_vb_promo_cands[best_idx];
+            if (__atomic_exchange_n(&c->bda_probe_ready, 0U, __ATOMIC_ACQ_REL) != 0U &&
+                __atomic_load_n(&g_bda_probe_candidates, __ATOMIC_RELAXED) > 0U)
+               __atomic_fetch_sub(&g_bda_probe_candidates, 1U, __ATOMIC_RELEASE);
+            c->is_quiet_promo = 1U;
+            c->is_active_ring_promo = 1U;
+            c->probe_map = NULL;
+            __atomic_store_n(&c->state, 2U, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+            need_refresh = true;
+            best_idx = -1;
+         }
+      }
+
+      if (best_idx >= 0) {
+         struct vb_promo_cand *c = &g_vb_promo_cands[best_idx];
+         struct nvkmd_nvgpu_mem *m = c->mem;
+         if (__atomic_exchange_n(&c->bda_probe_ready, 0U, __ATOMIC_ACQ_REL) != 0U &&
+             __atomic_load_n(&g_bda_probe_candidates, __ATOMIC_RELAXED) > 0U)
+            __atomic_fetch_sub(&g_bda_probe_candidates, 1U, __ATOMIC_RELEASE);
+         c->probe_seq = seq;
+         c->is_active_ring_promo = 0U;
+         if (shm_mode) {
+            c->probe_map = NULL;
+            c->promo_sample_hash = promo_hash_sample(m->gart_cpu_ptr, c->size_B);
+            __atomic_store_n(&c->state, 3U, __ATOMIC_RELEASE);
+            need_refresh = true;
+         } else {
+            c->probe_map = m->gart_client_map;
+            __atomic_store_n(&c->state, 3U, __ATOMIC_RELEASE);
+            nvk_demoted_register_range((uintptr_t)c->probe_map, (size_t)c->size_B);
+            if (mprotect(c->probe_map, (size_t)c->size_B, PROT_READ) != 0) {
+               nvk_demoted_unregister_range((uintptr_t)c->probe_map, (size_t)c->size_B);
+               c->probe_map = NULL;
+               c->probe_fails++;
+               __atomic_store_n(&c->state, 1U, __ATOMIC_RELEASE);
+            } else {
+               need_refresh = true;
+            }
+         }
+      }
+   }
+   if (need_refresh)
+      vb_promo_refresh_active_locked();
+   pthread_mutex_unlock(&g_vb_promo_lock);
 }
 
 bool
@@ -504,7 +990,7 @@ nvk_demoted_register_range(uintptr_t base, size_t len)
    pthread_rwlock_wrlock(&g_shadow_rwlock);
    for (size_t i = 0; i < g_nvk_demoted_range_cnt; i++) {
       if (g_nvk_demoted_ranges[i].base == base && g_nvk_demoted_ranges[i].end == end) {
-         g_nvk_demoted_ranges[i].refs++;
+         g_nvk_demoted_ranges[i].refs = 1U;
          pthread_rwlock_unlock(&g_shadow_rwlock);
          return;
       }
@@ -531,11 +1017,12 @@ nvk_demoted_unregister_range(uintptr_t base, size_t len)
       return;
    uintptr_t end = base + len;
    pthread_rwlock_wrlock(&g_shadow_rwlock);
-   for (size_t i = 0; i < g_nvk_demoted_range_cnt; i++) {
-      if (g_nvk_demoted_ranges[i].base == base && g_nvk_demoted_ranges[i].end == end) {
-         if (--g_nvk_demoted_ranges[i].refs == 0)
-            g_nvk_demoted_ranges[i] = g_nvk_demoted_ranges[--g_nvk_demoted_range_cnt];
-         break;
+   size_t i = 0;
+   while (i < g_nvk_demoted_range_cnt) {
+      if (g_nvk_demoted_ranges[i].base < end && base < g_nvk_demoted_ranges[i].end) {
+         g_nvk_demoted_ranges[i] = g_nvk_demoted_ranges[--g_nvk_demoted_range_cnt];
+      } else {
+         i++;
       }
    }
    pthread_rwlock_unlock(&g_shadow_rwlock);
@@ -688,9 +1175,15 @@ shadow_exc_thread(void *arg)
             pthread_mutex_lock(&mem->shadow_lock);
             if (mem->shadow_client_map == cmap) {
                const uint32_t chunk = (uint32_t)((fault_addr - base) >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
-               if (s_vram_shadow_cooldown > 0 && mem->shadow_ref_ptr != NULL &&
+               const uint32_t eff_cooldown = mem->use_active_cooldown
+                                                ? MAX2(s_vram_shadow_cooldown, 8u)
+                                                : s_vram_shadow_cooldown;
+               const uint32_t eff_win_cfg = mem->use_active_cooldown
+                                               ? MAX2(s_vram_shadow_fault_window, 8u)
+                                               : s_vram_shadow_fault_window;
+               if (eff_cooldown > 0 && mem->shadow_ref_ptr != NULL &&
                    mem->shadow_hot_bits != NULL && mem->shadow_hot_idle != NULL) {
-                  const uint32_t win = mem->shadow_vram_zeroed ? s_vram_shadow_fault_window : 1u;
+                  const uint32_t win = mem->shadow_vram_zeroed ? eff_win_cfg : 1u;
                   const uint32_t win_start = chunk & ~(win - 1u);
                   const uint32_t win_end = MIN2(mem->shadow_num_chunks, win_start + win);
                   const uint64_t off = (uint64_t)win_start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
@@ -724,7 +1217,7 @@ shadow_exc_thread(void *arg)
                      ret = KERN_SUCCESS;
                   }
                } else {
-                  const uint32_t win = (mem->shadow_ref_ptr != NULL && mem->shadow_vram_zeroed)
+                  const uint32_t win = (mem->shadow_vram_zeroed || mem->shadow_ref_ptr == NULL)
                                           ? s_vram_shadow_fault_window : 1u;
                   const uint32_t win_start = chunk & ~(win - 1u);
                   const uint32_t win_end = MIN2(mem->shadow_num_chunks, win_start + win);
@@ -758,6 +1251,11 @@ shadow_exc_thread(void *arg)
                break;
          }
          pthread_rwlock_unlock(&g_shadow_rwlock);
+
+         if (!handled && nvk_vb_probe_handle_fault((uintptr_t)fault_addr)) {
+            handled = true;
+            ret = KERN_SUCCESS;
+         }
 
          if (!handled && nvk_demoted_find_range((uintptr_t)fault_addr)) {
             const uintptr_t pg = (uintptr_t)fault_addr & ~(uintptr_t)0x3FFFULL;
@@ -920,11 +1418,15 @@ struct shadow_sync_snap {
 static void
 shadow_harvest_ext_dirty_locked(struct nvkmd_nvgpu_mem *mem)
 {
-   if (!mem->is_vram_shadow || mem->shadow_shm_fd < 0 || !mem->gart_cpu_ptr ||
-       mem->shadow_ext_meta_off == 0)
+   if (!mem->is_vram_shadow)
       return;
-   struct nvk_shadow_ext_meta *ext =
-      (struct nvk_shadow_ext_meta *)((uint8_t *)mem->gart_cpu_ptr + mem->shadow_ext_meta_off);
+   struct nvk_shadow_ext_meta *ext = mem->shadow_ext_meta_ptr;
+   if (!ext) {
+      if (mem->shadow_shm_fd < 0 || !mem->gart_cpu_ptr ||
+          mem->shadow_ext_meta_off == 0)
+         return;
+      ext = (struct nvk_shadow_ext_meta *)((uint8_t *)mem->gart_cpu_ptr + mem->shadow_ext_meta_off);
+   }
    if (ext->magic != NVK_SHADOW_EXT_META_MAGIC)
       return;
    if (__atomic_exchange_n(&ext->has_dirty, 0U, __ATOMIC_ACQ_REL) == 0U)
@@ -945,6 +1447,9 @@ shadow_harvest_ext_dirty_locked(struct nvkmd_nvgpu_mem *mem)
    }
    if (added > 0) {
       mem->shadow_dirty_count += added;
+      if (mem->shadow_ext_from_promo_tbl &&
+          !(mem->promo_dirty_submits == 0U && added >= mem->shadow_num_chunks))
+         mem->promo_fault_count += added;
       __atomic_fetch_add(&g_shadow_dirty_total, added, __ATOMIC_RELEASE);
    }
 }
@@ -956,11 +1461,15 @@ shadow_harvest_all_ext_dirty(struct nvkmd_dev *dev)
       return;
    pthread_rwlock_rdlock(&g_shadow_rwlock);
    list_for_each_entry(struct nvkmd_nvgpu_mem, mem, &g_shadow_list, shadow_link) {
-      if (mem->base.dev != dev || mem->shadow_shm_fd < 0 || !mem->gart_cpu_ptr ||
-          mem->shadow_ext_meta_off == 0)
+      if (mem->base.dev != dev)
          continue;
-      struct nvk_shadow_ext_meta *ext =
-         (struct nvk_shadow_ext_meta *)((uint8_t *)mem->gart_cpu_ptr + mem->shadow_ext_meta_off);
+      struct nvk_shadow_ext_meta *ext = mem->shadow_ext_meta_ptr;
+      if (!ext) {
+         if (mem->shadow_shm_fd < 0 || !mem->gart_cpu_ptr ||
+             mem->shadow_ext_meta_off == 0)
+            continue;
+         ext = (struct nvk_shadow_ext_meta *)((uint8_t *)mem->gart_cpu_ptr + mem->shadow_ext_meta_off);
+      }
       if (__atomic_load_n(&ext->has_dirty, __ATOMIC_ACQUIRE) == 0U)
          continue;
       if (!nvkmd_mem_try_ref(&mem->base))
@@ -1056,11 +1565,21 @@ shadow_upload_span(struct nvkmd_nvgpu_mem *mem,
    uint64_t rem = span_end - span_start;
    const uint8_t *src_base = (const uint8_t *)mem->gart_cpu_ptr;
    uint8_t *ref_base = (uint8_t *)mem->shadow_ref_ptr;
+   const bool prof = prof_submit_on();
 
-   if (use_ref && ref_base != NULL)
+   if (use_ref && ref_base != NULL) {
+      int64_t t0 = prof ? os_time_get_nano() : 0;
       memcpy(ref_base + span_start, src_base + span_start, (size_t)rem);
+      if (prof)
+         __atomic_fetch_add(&g_prof_memcpy1_ns, (uint64_t)(os_time_get_nano() - t0), __ATOMIC_RELAXED);
+   }
 
-   const uint8_t *upload_base = (use_ref && ref_base != NULL) ? ref_base : src_base;
+   if (prof) {
+      __atomic_fetch_add(&g_prof_spans, 1ULL, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&g_prof_bytes, rem, __ATOMIC_RELAXED);
+   }
+
+   const uint8_t *upload_base = (ref_base != NULL) ? ref_base : src_base;
    if (mem->bar1_wc_ptr != NULL && s_shadow_bar1_write != 0) {
       bar1_wc_burst_write((uint8_t *)mem->bar1_wc_ptr + span_start,
                           upload_base + span_start, (size_t)rem);
@@ -1073,8 +1592,11 @@ shadow_upload_span(struct nvkmd_nvgpu_mem *mem,
                               ? (NVK_VRAM_SHADOW_SYNC_BATCH_B - *batch_bytes)
                               : NVK_VRAM_SHADOW_SYNC_BATCH_B;
       const size_t slice = (size_t)MIN2(rem, (uint64_t)avail);
+      int64_t tu0 = prof ? os_time_get_nano() : 0;
       result = upload_fn(ctx, mem->base.va->addr + off,
                          upload_base + off, slice);
+      if (prof)
+         __atomic_fetch_add(&g_prof_upload_fn_ns, (uint64_t)(os_time_get_nano() - tu0), __ATOMIC_RELAXED);
       if (result != VK_SUCCESS)
          break;
       off += slice;
@@ -1082,11 +1604,106 @@ shadow_upload_span(struct nvkmd_nvgpu_mem *mem,
       *batch_bytes += slice;
       *total_uploaded += slice;
       if (*batch_bytes >= NVK_VRAM_SHADOW_SYNC_BATCH_B && sync_fn) {
+         int64_t ts0 = prof ? os_time_get_nano() : 0;
          result = sync_fn(ctx);
+         if (prof)
+            __atomic_fetch_add(&g_prof_sync_fn_ns, (uint64_t)(os_time_get_nano() - ts0), __ATOMIC_RELAXED);
          *batch_bytes = 0;
       }
    }
    return result;
+}
+
+struct shadow_par_diff_ctx {
+   const uint8_t *src_base;
+   uint8_t *ref_base;
+   uint64_t size_B;
+   const uint32_t *chunks;
+   const uint8_t *force_full;
+   uint64_t *dirty_masks;
+   uint32_t count;
+   uint32_t tasks;
+};
+
+static inline bool
+shadow_mem_equal_subblock(const uint8_t *a, const uint8_t *b, size_t len)
+{
+   size_t i = 0;
+#if defined(__x86_64__)
+   const __m128i zero = _mm_setzero_si128();
+   for (; i + 64u <= len; i += 64u) {
+      __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i)),
+                                 _mm_loadu_si128((const __m128i *)(b + i)));
+      __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 16u)),
+                                 _mm_loadu_si128((const __m128i *)(b + i + 16u)));
+      __m128i d2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 32u)),
+                                 _mm_loadu_si128((const __m128i *)(b + i + 32u)));
+      __m128i d3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 48u)),
+                                 _mm_loadu_si128((const __m128i *)(b + i + 48u)));
+      __m128i d = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+      if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, zero)) != 0xFFFF)
+         return false;
+   }
+#elif defined(__aarch64__)
+   for (; i + 64u <= len; i += 64u) {
+      uint64x2_t d0 = veorq_u64(vld1q_u64((const uint64_t *)(a + i)),
+                                vld1q_u64((const uint64_t *)(b + i)));
+      uint64x2_t d1 = veorq_u64(vld1q_u64((const uint64_t *)(a + i + 16u)),
+                                vld1q_u64((const uint64_t *)(b + i + 16u)));
+      uint64x2_t d2 = veorq_u64(vld1q_u64((const uint64_t *)(a + i + 32u)),
+                                vld1q_u64((const uint64_t *)(b + i + 32u)));
+      uint64x2_t d3 = veorq_u64(vld1q_u64((const uint64_t *)(a + i + 48u)),
+                                vld1q_u64((const uint64_t *)(b + i + 48u)));
+      uint64x2_t d = vorrq_u64(vorrq_u64(d0, d1), vorrq_u64(d2, d3));
+      if ((vgetq_lane_u64(d, 0) | vgetq_lane_u64(d, 1)) != 0ULL)
+         return false;
+   }
+#endif
+   if (i < len)
+      return memcmp(a + i, b + i, len - i) == 0;
+   return true;
+}
+
+static void
+shadow_par_diff_worker(void *vctx, size_t task_idx)
+{
+   struct shadow_par_diff_ctx *c = vctx;
+   const uint32_t start = (uint32_t)((task_idx * c->count) / c->tasks);
+   const uint32_t end = (uint32_t)(((task_idx + 1u) * c->count) / c->tasks);
+
+   for (uint32_t i = start; i < end; i++) {
+      const uint32_t ch = c->chunks[i];
+      const uint64_t chunk_off = (uint64_t)ch << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+      const uint64_t chunk_end = MIN2(c->size_B, chunk_off + NVK_VRAM_SHADOW_CHUNK_B);
+      const uint32_t num_subs = (uint32_t)((chunk_end - chunk_off + NVK_VRAM_SHADOW_SUBBLOCK_B - 1) /
+                                           NVK_VRAM_SHADOW_SUBBLOCK_B);
+      if (c->force_full[i]) {
+         memcpy(c->ref_base + chunk_off, c->src_base + chunk_off, (size_t)(chunk_end - chunk_off));
+         c->dirty_masks[i] = (num_subs >= 64u) ? ~0ULL : ((1ULL << num_subs) - 1ULL);
+         continue;
+      }
+      uint64_t mask = 0ULL;
+      for (uint32_t s = 0; s < num_subs; s++) {
+         const uint64_t sub_off = chunk_off + (uint64_t)s * NVK_VRAM_SHADOW_SUBBLOCK_B;
+         const uint64_t sub_len = MIN2(NVK_VRAM_SHADOW_SUBBLOCK_B, chunk_end - sub_off);
+         if (!shadow_mem_equal_subblock(c->src_base + sub_off, c->ref_base + sub_off, (size_t)sub_len)) {
+            memcpy(c->ref_base + sub_off, c->src_base + sub_off, (size_t)sub_len);
+            mask |= (1ULL << s);
+         }
+      }
+      c->dirty_masks[i] = mask;
+   }
+}
+
+static bool
+shadow_par_diff_enabled(void)
+{
+   static int s_par = -1;
+   if (unlikely(s_par < 0)) {
+      const char *v = getenv("NVK_SHADOW_PAR_DIFF");
+      s_par = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_par != 0;
 }
 
 static VkResult
@@ -1109,6 +1726,137 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
    uint64_t span_start = 0;
    uint64_t span_end = 0;
    VkResult result = VK_SUCCESS;
+   const bool prof = prof_submit_on();
+   const int64_t td0 = prof ? os_time_get_nano() : 0;
+   const uint64_t m1_0 = prof ? __atomic_load_n(&g_prof_memcpy1_ns, __ATOMIC_RELAXED) : 0;
+   const uint64_t uf_0 = prof ? __atomic_load_n(&g_prof_upload_fn_ns, __ATOMIC_RELAXED) : 0;
+   const uint64_t sf_0 = prof ? __atomic_load_n(&g_prof_sync_fn_ns, __ATOMIC_RELAXED) : 0;
+
+   /* Collect active chunk indices; for >= 8 chunks (512 KiB), fan out fused
+    * 1 KiB memcmp + ref_base snapshot copy across Apple Silicon P-cores via GCD. */
+   uint32_t active_chunks[256];
+   uint8_t active_ff[256];
+   uint64_t dirty_masks[256];
+   uint32_t active_cnt = 0;
+   const bool can_par = shadow_par_diff_enabled() && nchunks <= ARRAY_SIZE(active_chunks);
+   if (can_par) {
+      const uint32_t nwords = mem->shadow_dirty_words;
+      for (uint32_t w = 0; w < nwords; w++) {
+         uint64_t bits = scan_bits[w];
+         while (bits) {
+            uint32_t b = (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            uint32_t c = (w << 6) + b;
+            if (c >= nchunks)
+               break;
+            active_chunks[active_cnt] = c;
+            const uint64_t bit = 1ULL << b;
+            active_ff[active_cnt] =
+               ((force_full_bits != NULL) &&
+                ((force_full_bits[w] & bit) != 0ULL) &&
+                !vram_zeroed &&
+                (mem->shadow_synced_bits == NULL ||
+                 (mem->shadow_synced_bits[w] & bit) == 0ULL)) ? 1u : 0u;
+            active_cnt++;
+         }
+      }
+   }
+
+   if (can_par && active_cnt >= 8u) {
+      const uint32_t tasks = MIN2(4u, active_cnt / 4u);
+      struct shadow_par_diff_ctx pctx = {
+         .src_base = src_base,
+         .ref_base = ref_base,
+         .size_B = mem->base.size_B,
+         .chunks = active_chunks,
+         .force_full = active_ff,
+         .dirty_masks = dirty_masks,
+         .count = active_cnt,
+         .tasks = tasks,
+      };
+      dispatch_apply_f(tasks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                       &pctx, shadow_par_diff_worker);
+
+      for (uint32_t i = 0; i < active_cnt && result == VK_SUCCESS; i++) {
+         const uint32_t c = active_chunks[i];
+         const uint64_t mask = dirty_masks[i];
+         if (mask == 0ULL) {
+            if (have_span) {
+               result = shadow_upload_span(mem, span_start, span_end, false,
+                                           upload_fn, sync_fn, ctx,
+                                           batch_bytes, total_uploaded);
+               have_span = false;
+            }
+            continue;
+         }
+         const uint32_t w = c >> 6;
+         const uint64_t bit = 1ULL << (c & 63u);
+         if (changed_bits_out)
+            changed_bits_out[w] |= bit;
+         if (mem->shadow_synced_bits)
+            mem->shadow_synced_bits[w] |= bit;
+
+         const uint64_t chunk_off = (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+         const uint64_t chunk_end = MIN2(mem->base.size_B, chunk_off + NVK_VRAM_SHADOW_CHUNK_B);
+         if (have_span && span_end != chunk_off) {
+            result = shadow_upload_span(mem, span_start, span_end, false,
+                                        upload_fn, sync_fn, ctx,
+                                        batch_bytes, total_uploaded);
+            have_span = false;
+            if (result != VK_SUCCESS)
+               break;
+         }
+         if (mask == ~0ULL && chunk_end - chunk_off == NVK_VRAM_SHADOW_CHUNK_B) {
+            if (!have_span) {
+               span_start = chunk_off;
+               span_end = chunk_end;
+               have_span = true;
+            } else {
+               span_end = chunk_end;
+            }
+            continue;
+         }
+         uint64_t m = mask;
+         while (m && result == VK_SUCCESS) {
+            const uint32_t s0 = (uint32_t)__builtin_ctzll(m);
+            uint64_t shifted = m >> s0;
+            uint32_t run = (~shifted == 0ULL) ? (64u - s0) : (uint32_t)__builtin_ctzll(~shifted);
+            const uint64_t r_start = chunk_off + (uint64_t)s0 * NVK_VRAM_SHADOW_SUBBLOCK_B;
+            const uint64_t r_end = MIN2(chunk_end, r_start + (uint64_t)run * NVK_VRAM_SHADOW_SUBBLOCK_B);
+            if (have_span && span_end == r_start) {
+               span_end = r_end;
+            } else {
+               if (have_span) {
+                  result = shadow_upload_span(mem, span_start, span_end, false,
+                                              upload_fn, sync_fn, ctx,
+                                              batch_bytes, total_uploaded);
+               }
+               span_start = r_start;
+               span_end = r_end;
+               have_span = true;
+            }
+            if (s0 + run >= 64u)
+               break;
+            m &= ~(((1ULL << run) - 1ULL) << s0);
+         }
+      }
+
+      if (have_span && result == VK_SUCCESS) {
+         result = shadow_upload_span(mem, span_start, span_end, false,
+                                     upload_fn, sync_fn, ctx,
+                                     batch_bytes, total_uploaded);
+      }
+
+      if (prof) {
+         uint64_t tot = (uint64_t)(os_time_get_nano() - td0);
+         uint64_t sub = (__atomic_load_n(&g_prof_memcpy1_ns, __ATOMIC_RELAXED) - m1_0) +
+                        (__atomic_load_n(&g_prof_upload_fn_ns, __ATOMIC_RELAXED) - uf_0) +
+                        (__atomic_load_n(&g_prof_sync_fn_ns, __ATOMIC_RELAXED) - sf_0);
+         if (tot > sub)
+            __atomic_fetch_add(&g_prof_diff_ns, tot - sub, __ATOMIC_RELAXED);
+      }
+      return result;
+   }
 
    for (uint32_t c = 0; c < nchunks && result == VK_SUCCESS; c++) {
       const uint32_t w = c >> 6;
@@ -1148,30 +1896,18 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
       }
 
       bool chunk_changed = false;
-      for (uint64_t off = chunk_off; off < chunk_end && result == VK_SUCCESS;
-           off += NVK_VRAM_SHADOW_DIFF_BLOCK_B) {
-         const uint64_t len = MIN2(NVK_VRAM_SHADOW_DIFF_BLOCK_B, chunk_end - off);
-         if (memcmp(src_base + off, ref_base + off, (size_t)len) != 0) {
-            /* Refine dirty 4 KiB block to 1 KiB sub-blocks to trim USB4 COPY5 traffic. */
-            for (uint64_t sub_off = off; sub_off < off + len && result == VK_SUCCESS;
-                 sub_off += NVK_VRAM_SHADOW_SUBBLOCK_B) {
-               const uint64_t sub_len = MIN2(NVK_VRAM_SHADOW_SUBBLOCK_B, (off + len) - sub_off);
-               if (memcmp(src_base + sub_off, ref_base + sub_off, (size_t)sub_len) != 0) {
-                  if (!have_span) {
-                     span_start = sub_off;
-                     span_end = sub_off + sub_len;
-                     have_span = true;
-                  } else {
-                     span_end = sub_off + sub_len;
-                  }
-                  chunk_changed = true;
-               } else if (have_span) {
-                  result = shadow_upload_span(mem, span_start, span_end, true,
-                                              upload_fn, sync_fn, ctx,
-                                              batch_bytes, total_uploaded);
-                  have_span = false;
-               }
+      for (uint64_t sub_off = chunk_off; sub_off < chunk_end && result == VK_SUCCESS;
+           sub_off += NVK_VRAM_SHADOW_SUBBLOCK_B) {
+         const uint64_t sub_len = MIN2(NVK_VRAM_SHADOW_SUBBLOCK_B, chunk_end - sub_off);
+         if (!shadow_mem_equal_subblock(src_base + sub_off, ref_base + sub_off, (size_t)sub_len)) {
+            if (!have_span) {
+               span_start = sub_off;
+               span_end = sub_off + sub_len;
+               have_span = true;
+            } else {
+               span_end = sub_off + sub_len;
             }
+            chunk_changed = true;
          } else if (have_span) {
             result = shadow_upload_span(mem, span_start, span_end, true,
                                         upload_fn, sync_fn, ctx,
@@ -1193,20 +1929,52 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
                                   batch_bytes, total_uploaded);
    }
 
+   if (prof) {
+      uint64_t tot = (uint64_t)(os_time_get_nano() - td0);
+      uint64_t sub = (__atomic_load_n(&g_prof_memcpy1_ns, __ATOMIC_RELAXED) - m1_0) +
+                     (__atomic_load_n(&g_prof_upload_fn_ns, __ATOMIC_RELAXED) - uf_0) +
+                     (__atomic_load_n(&g_prof_sync_fn_ns, __ATOMIC_RELAXED) - sf_0);
+      if (tot > sub)
+         __atomic_fetch_add(&g_prof_diff_ns, tot - sub, __ATOMIC_RELAXED);
+   }
+
    return result;
 }
 
 static void
-vb_promo_maybe_queue_demote(struct nvkmd_nvgpu_mem *mem)
+vb_promo_maybe_queue_demote(struct nvkmd_nvgpu_mem *mem, size_t uploaded_B)
 {
-   if (s_vb_demote_submits == 0U || s_vb_demote_faults == 0U)
+   if (mem->promoted_gart_iova == 0ULL)
       return;
+   const bool active_ring = mem->use_active_cooldown;
+   const bool quiet_auto_demote = mem->is_quiet_promoted && !active_ring;
+   const bool opt_in_demote = (s_vb_demote_submits > 0U && s_vb_demote_faults > 0U);
    pthread_mutex_lock(&mem->shadow_lock);
    if (mem->promoted_gart_iova != 0ULL && !mem->promo_demote_queued) {
       mem->promo_dirty_submits++;
-      if (mem->promo_dirty_submits >= s_vb_demote_submits &&
-          (uint64_t)mem->promo_fault_count >=
-             (uint64_t)mem->promo_dirty_submits * (uint64_t)s_vb_demote_faults) {
+      mem->promo_uploaded_bytes += (uint64_t)uploaded_B;
+      bool should_demote = false;
+      if (active_ring) {
+         if (mem->promo_dirty_submits >= 32U &&
+             ((uint64_t)mem->promo_fault_count >=
+                 (uint64_t)mem->promo_dirty_submits * 48ULL ||
+              mem->promo_uploaded_bytes >= mem->base.size_B * 8ULL)) {
+            should_demote = true;
+         }
+      } else if (opt_in_demote) {
+         if (mem->promo_dirty_submits >= s_vb_demote_submits &&
+             (uint64_t)mem->promo_fault_count >=
+                (uint64_t)mem->promo_dirty_submits * (uint64_t)s_vb_demote_faults) {
+            should_demote = true;
+         }
+      } else if (quiet_auto_demote) {
+         if (mem->promo_dirty_submits >= 16U &&
+             (uint64_t)mem->promo_fault_count >=
+                (uint64_t)mem->promo_dirty_submits * 12ULL) {
+            should_demote = true;
+         }
+      }
+      if (should_demote) {
          __atomic_store_n(&mem->promo_demote_queued, true, __ATOMIC_RELEASE);
          __atomic_fetch_add(&g_vb_demote_pending, 1U, __ATOMIC_RELEASE);
       }
@@ -1284,7 +2052,10 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
       const uint32_t nwords = mem->shadow_dirty_words;
 
       if (result == VK_SUCCESS) {
-         const bool use_hot_diff = (s_vram_shadow_cooldown > 0 &&
+         const uint32_t eff_cooldown = mem->use_active_cooldown
+                                          ? MAX2(s_vram_shadow_cooldown, 8u)
+                                          : s_vram_shadow_cooldown;
+         const bool use_hot_diff = (eff_cooldown > 0 &&
                                     mem->shadow_ref_ptr != NULL &&
                                     mem->shadow_hot_bits != NULL &&
                                     mem->shadow_hot_idle != NULL &&
@@ -1318,7 +2089,12 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                            c++;
                         uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
                         uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+                        int64_t tm0 = prof_submit_on() ? os_time_get_nano() : 0;
                         mprotect(cmap + off, (size_t)(end - off), PROT_READ);
+                        if (prof_submit_on()) {
+                           __atomic_fetch_add(&g_prof_mprotect_ns, (uint64_t)(os_time_get_nano() - tm0), __ATOMIC_RELAXED);
+                           __atomic_fetch_add(&g_prof_mprotect_calls, 1ULL, __ATOMIC_RELAXED);
+                        }
                      }
                   }
                   const uint32_t cleared = mem->shadow_dirty_count;
@@ -1358,7 +2134,7 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                   }
                   if (total_uploaded > before) {
                      synced_bufs++;
-                     vb_promo_maybe_queue_demote(mem);
+                     vb_promo_maybe_queue_demote(mem, total_uploaded - before);
                   }
                }
 
@@ -1366,8 +2142,9 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                   free(copy);
             }
          } else {
-            /* Adaptive hot-chunk cooldown + 4 KiB snapshot diff path (zero Mach write traps
-             * while streaming chunks stay hot). */
+            /* Adaptive hot-chunk cooldown + 1 KiB SIMD snapshot diff path:
+             * Pre-diff cooling re-arms PROT_READ BEFORE scanning so cooled chunks
+             * are diffed exactly ONCE (zero pass-2 re-diff, 100% race-free). */
             uint64_t stack_buf[5 * 8];
             const size_t words_bytes = (size_t)nwords * sizeof(uint64_t);
             uint64_t *scratch = (nwords <= 8)
@@ -1383,6 +2160,9 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                uint64_t *cool_bits = scratch + 4 * nwords;
                bool hot_any = false;
                bool scan_any = false;
+               uint32_t cool_count = 0;
+
+               memset(cool_bits, 0, words_bytes);
 
                pthread_mutex_lock(&mem->shadow_lock);
                if (mem->shadow_dirty_count > 0) {
@@ -1395,17 +2175,79 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                   memset(dirty_copy, 0, words_bytes);
                }
                if (mem->shadow_hot_count > 0) {
-                  memcpy(hot_copy, mem->shadow_hot_bits, words_bytes);
-                  hot_any = true;
+                  /* Retire any hot chunks that reached eff_cooldown on the prior submit
+                   * BEFORE diffing so one single scan catches all pre-mprotect writes. */
+                  for (uint32_t w = 0; w < nwords; w++) {
+                     uint64_t bits = mem->shadow_hot_bits[w];
+                     while (bits) {
+                        uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                        bits &= bits - 1ULL;
+                        uint32_t c = (w << 6) + b;
+                        if (c >= nchunks)
+                           break;
+                        if (mem->shadow_hot_idle[c] >= eff_cooldown ||
+                            mem->shadow_client_map == NULL) {
+                           cool_bits[w] |= (1ULL << b);
+                           cool_count++;
+                        }
+                     }
+                  }
+                  if (cool_count > 0) {
+                     if (mem->shadow_client_map != NULL) {
+                        uint8_t *cmap = (uint8_t *)mem->shadow_client_map;
+                        uint32_t c = 0;
+                        while (c < nchunks) {
+                           if (!(cool_bits[c >> 6] & (1ULL << (c & 63u)))) {
+                              c++;
+                              continue;
+                           }
+                           uint32_t start = c;
+                           while (c < nchunks && (cool_bits[c >> 6] & (1ULL << (c & 63u))))
+                              c++;
+                           uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
+                           uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
+                           int64_t tm0 = prof_submit_on() ? os_time_get_nano() : 0;
+                           mprotect(cmap + off, (size_t)(end - off), PROT_READ);
+                           if (prof_submit_on()) {
+                              __atomic_fetch_add(&g_prof_mprotect_ns, (uint64_t)(os_time_get_nano() - tm0), __ATOMIC_RELAXED);
+                              __atomic_fetch_add(&g_prof_mprotect_calls, 1ULL, __ATOMIC_RELAXED);
+                           }
+                        }
+                     }
+                     for (uint32_t w = 0; w < nwords; w++) {
+                        uint64_t cb = cool_bits[w];
+                        if (!cb)
+                           continue;
+                        mem->shadow_hot_bits[w] &= ~cb;
+                        while (cb) {
+                           uint32_t b = (uint32_t)__builtin_ctzll(cb);
+                           cb &= cb - 1ULL;
+                           uint32_t c = (w << 6) + b;
+                           if (c < nchunks)
+                              mem->shadow_hot_idle[c] = 0;
+                        }
+                     }
+                     if (mem->shadow_hot_count >= cool_count)
+                        mem->shadow_hot_count -= cool_count;
+                     else
+                        mem->shadow_hot_count = 0;
+                     __atomic_fetch_sub(&g_shadow_hot_total, cool_count, __ATOMIC_SEQ_CST);
+                     __atomic_fetch_add(&g_shadow_cool_rearms, cool_count, __ATOMIC_RELAXED);
+                  }
+                  if (mem->shadow_hot_count > 0) {
+                     memcpy(hot_copy, mem->shadow_hot_bits, words_bytes);
+                     hot_any = true;
+                  } else {
+                     memset(hot_copy, 0, words_bytes);
+                  }
                } else {
                   memset(hot_copy, 0, words_bytes);
                }
                pthread_mutex_unlock(&mem->shadow_lock);
 
                memset(changed_bits, 0, words_bytes);
-               memset(cool_bits, 0, words_bytes);
                for (uint32_t w = 0; w < nwords; w++) {
-                  scan_bits[w] = dirty_copy[w] | hot_copy[w];
+                  scan_bits[w] = dirty_copy[w] | hot_copy[w] | cool_bits[w];
                   if (scan_bits[w] != 0ULL)
                      scan_any = true;
                }
@@ -1417,68 +2259,44 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                                                          upload_fn, sync_fn, ctx,
                                                          &batch_bytes, &total_uploaded);
 
-                  uint32_t cool_count = 0;
                   if (result == VK_SUCCESS && hot_any) {
+                     const uint32_t win = mem->use_active_cooldown
+                                             ? MAX2(s_vram_shadow_fault_window, 8u)
+                                             : s_vram_shadow_fault_window;
                      pthread_mutex_lock(&mem->shadow_lock);
-                     for (uint32_t c = 0; c < nchunks; c++) {
-                        const uint32_t w = c >> 6;
-                        const uint64_t bit = 1ULL << (c & 63u);
-                        if (!(hot_copy[w] & bit) || !(mem->shadow_hot_bits[w] & bit))
-                           continue;
-                        if (changed_bits[w] & bit) {
-                           mem->shadow_hot_idle[c] = 0;
-                        } else if (++mem->shadow_hot_idle[c] >= s_vram_shadow_cooldown ||
-                                   mem->shadow_client_map == NULL) {
-                           cool_bits[w] |= bit;
-                           cool_count++;
-                        }
-                     }
-                     if (cool_count > 0) {
-                        /* Re-arm PROT_READ WHILE holding mem->shadow_lock so no fault
-                         * handler transition can race with clearing shadow_hot_bits. */
-                        if (mem->shadow_client_map != NULL) {
-                           uint8_t *cmap = (uint8_t *)mem->shadow_client_map;
-                           uint32_t c = 0;
-                           while (c < nchunks) {
-                              if (!(cool_bits[c >> 6] & (1ULL << (c & 63u)))) {
-                                 c++;
-                                 continue;
-                              }
-                              uint32_t start = c;
-                              while (c < nchunks && (cool_bits[c >> 6] & (1ULL << (c & 63u))))
-                                 c++;
-                              uint64_t off = (uint64_t)start << NVK_VRAM_SHADOW_CHUNK_SHIFT;
-                              uint64_t end = MIN2(mem->base.size_B, (uint64_t)c << NVK_VRAM_SHADOW_CHUNK_SHIFT);
-                              mprotect(cmap + off, (size_t)(end - off), PROT_READ);
-                           }
-                        }
-                        for (uint32_t c = 0; c < nchunks; c++) {
-                           const uint32_t w = c >> 6;
-                           const uint64_t bit = 1ULL << (c & 63u);
-                           if (cool_bits[w] & bit) {
-                              mem->shadow_hot_bits[w] &= ~bit;
+                     for (uint32_t w = 0; w < nwords; w++) {
+                        uint64_t hb = hot_copy[w] & mem->shadow_hot_bits[w];
+                        uint64_t ch = changed_bits[w];
+                        while (hb) {
+                           uint32_t b = (uint32_t)__builtin_ctzll(hb);
+                           hb &= hb - 1ULL;
+                           uint32_t c = (w << 6) + b;
+                           if (c >= nchunks)
+                              break;
+                           if (ch & (1ULL << b)) {
                               mem->shadow_hot_idle[c] = 0;
+                           } else {
+                              uint32_t nxt = (uint32_t)mem->shadow_hot_idle[c] + 1u;
+                              /* Fast-cool behind a forward-moving ring cursor in the same window. */
+                              const uint32_t w_end = MIN2(nchunks, (c & ~(win - 1u)) + win);
+                              if (c + 1u < w_end) {
+                                 uint32_t hi_w = c >> 6;
+                                 uint32_t lo_b = (c + 1u) & 63u;
+                                 uint32_t cnt = w_end - (c + 1u);
+                                 uint64_t mask = (cnt >= 64u) ? ~0ULL : ((1ULL << cnt) - 1ULL);
+                                 if (hi_w == ((w_end - 1u) >> 6) &&
+                                     (changed_bits[hi_w] & (mask << lo_b)) != 0ULL)
+                                    nxt = eff_cooldown;
+                              }
+                              mem->shadow_hot_idle[c] = (uint8_t)MIN2(nxt, 255u);
                            }
                         }
-                        if (mem->shadow_hot_count >= cool_count)
-                           mem->shadow_hot_count -= cool_count;
-                        else
-                           mem->shadow_hot_count = 0;
-                        __atomic_fetch_sub(&g_shadow_hot_total, cool_count, __ATOMIC_SEQ_CST);
-                        __atomic_fetch_add(&g_shadow_cool_rearms, cool_count, __ATOMIC_RELAXED);
                      }
                      pthread_mutex_unlock(&mem->shadow_lock);
-
-                     /* Final diff flush catches any CPU write between pass 1 and PROT_READ. */
-                     if (cool_count > 0) {
-                        result = shadow_diff_and_upload_chunks(mem, cool_bits, NULL, NULL,
-                                                               upload_fn, sync_fn, ctx,
-                                                               &batch_bytes, &total_uploaded);
-                     }
                   }
                   if (total_uploaded > before) {
                      synced_bufs++;
-                     vb_promo_maybe_queue_demote(mem);
+                     vb_promo_maybe_queue_demote(mem, total_uploaded - before);
                   }
                }
 
@@ -1993,17 +2811,26 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
                  mem->base.va->addr, tot / (1024.0 * 1024.0),
                  nvgpu_vk_get_gart_used_active() / (1024.0 * 1024.0));
       }
-   } else if (s_auto_vram_promote != 0 && s_shadow_export_shm == 0 &&
+   } else if (s_auto_vram_promote != 0 &&
               allow_vram_shadow && mem->is_gart && !mem->is_bar1 &&
               size_B >= (512ULL << 10) && size_B <= (128ULL << 20)) {
       pthread_mutex_lock(&g_vb_promo_lock);
       for (uint32_t i = 0; i < NVK_VB_PROMO_MAX_CANDS; i++) {
          if (g_vb_promo_cands[i].state == 0U) {
             g_vb_promo_cands[i].mem = mem;
+            g_vb_promo_cands[i].probe_map = NULL;
             g_vb_promo_cands[i].va_start = mem->base.va->addr;
             g_vb_promo_cands[i].va_end = mem->base.va->addr + size_B;
             g_vb_promo_cands[i].size_B = size_B;
+            g_vb_promo_cands[i].promo_sample_hash = 0ULL;
+            g_vb_promo_cands[i].alloc_seq = __atomic_load_n(&g_vb_submit_seq, __ATOMIC_RELAXED);
+            g_vb_promo_cands[i].probe_seq = 0U;
+            g_vb_promo_cands[i].probe_fails = 0U;
+            g_vb_promo_cands[i].is_quiet_promo = 0U;
+            g_vb_promo_cands[i].bda_probe_ready = 0U;
+            g_vb_promo_cands[i].is_active_ring_promo = 0U;
             __atomic_store_n(&g_vb_promo_cands[i].hits, 0U, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_vb_promo_cands[i].bda_hits, 0U, __ATOMIC_RELAXED);
             __atomic_store_n(&g_vb_promo_cands[i].state, 1U, __ATOMIC_RELEASE);
             vb_promo_refresh_active_locked();
             break;
@@ -2033,6 +2860,17 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
          g_cnt_vram++; g_bytes_vram += size_B;
       }
       pthread_mutex_unlock(&g_diag_lock);
+   }
+
+   if (prof_submit_on() && mem->is_gart) {
+      if (flags & NVKMD_MEM_SHARED)
+         __atomic_fetch_add(&g_prof_gart_shared_B, (int64_t)size_B, __ATOMIC_RELAXED);
+      else if (flags & NVKMD_MEM_LOCAL)
+         __atomic_fetch_add(&g_prof_gart_local_map_B, (int64_t)size_B, __ATOMIC_RELAXED);
+      else if (size_B < (512ULL << 10))
+         __atomic_fetch_add(&g_prof_gart_small_B, (int64_t)size_B, __ATOMIC_RELAXED);
+      else
+         __atomic_fetch_add(&g_prof_gart_large_B, (int64_t)size_B, __ATOMIC_RELAXED);
    }
 
    *mem_out = &mem->base;
@@ -2151,6 +2989,17 @@ nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *_dev,
       pthread_mutex_unlock(&g_diag_lock);
    }
 
+   if (prof_submit_on() && mem->is_gart) {
+      if (flags & NVKMD_MEM_SHARED)
+         __atomic_fetch_add(&g_prof_gart_shared_B, (int64_t)size_B, __ATOMIC_RELAXED);
+      else if (flags & NVKMD_MEM_LOCAL)
+         __atomic_fetch_add(&g_prof_gart_local_map_B, (int64_t)size_B, __ATOMIC_RELAXED);
+      else if (size_B < (512ULL << 10))
+         __atomic_fetch_add(&g_prof_gart_small_B, (int64_t)size_B, __ATOMIC_RELAXED);
+      else
+         __atomic_fetch_add(&g_prof_gart_large_B, (int64_t)size_B, __ATOMIC_RELAXED);
+   }
+
    *mem_out = &mem->base;
    return VK_SUCCESS;
 }
@@ -2165,11 +3014,23 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
    pthread_mutex_lock(&g_vb_promo_lock);
    for (uint32_t i = 0; i < NVK_VB_PROMO_MAX_CANDS; i++) {
       if (g_vb_promo_cands[i].mem == mem) {
+         if (g_vb_promo_cands[i].probe_map != NULL) {
+            (void)mprotect(g_vb_promo_cands[i].probe_map, (size_t)g_vb_promo_cands[i].size_B,
+                           PROT_READ | PROT_WRITE);
+            g_vb_promo_cands[i].probe_map = NULL;
+         }
+         if (__atomic_exchange_n(&g_vb_promo_cands[i].bda_probe_ready, 0U, __ATOMIC_ACQ_REL) != 0U &&
+             __atomic_load_n(&g_bda_probe_candidates, __ATOMIC_RELAXED) > 0U)
+            __atomic_fetch_sub(&g_bda_probe_candidates, 1U, __ATOMIC_RELEASE);
          uint32_t prev_st = __atomic_exchange_n(&g_vb_promo_cands[i].state, 0U, __ATOMIC_ACQ_REL);
          g_vb_promo_cands[i].mem = NULL;
          g_vb_promo_cands[i].va_start = 0ULL;
          g_vb_promo_cands[i].va_end = 0ULL;
          g_vb_promo_cands[i].size_B = 0ULL;
+         g_vb_promo_cands[i].promo_sample_hash = 0ULL;
+         g_vb_promo_cands[i].is_quiet_promo = 0U;
+         g_vb_promo_cands[i].is_active_ring_promo = 0U;
+         __atomic_store_n(&g_vb_promo_cands[i].bda_hits, 0U, __ATOMIC_RELAXED);
          if (prev_st == 2U && __atomic_load_n(&g_vb_promo_pending, __ATOMIC_RELAXED) > 0U)
             __atomic_fetch_sub(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
       }
@@ -2179,9 +3040,22 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
    }
    if (mem->promoted_gart_iova != 0ULL) {
       g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, mem->base.size_B);
+      if (mem->is_quiet_promoted)
+         g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, mem->base.size_B);
    }
    vb_promo_refresh_active_locked();
    pthread_mutex_unlock(&g_vb_promo_lock);
+
+   if (dev->ext_promo_detach_fn != NULL) {
+      uint32_t slot = mem->shadow_ext_from_promo_tbl ? mem->promo_tbl_slot : UINT32_MAX;
+      dev->ext_promo_detach_fn(&dev->base, mem, slot, true);
+      if (mem->shadow_ext_from_promo_tbl) {
+         mem->shadow_ext_from_promo_tbl = false;
+         mem->shadow_ext_meta_ptr = NULL;
+         mem->promo_tbl_slot = UINT32_MAX;
+         __atomic_fetch_sub(&g_shadow_ext_count, 1U, __ATOMIC_RELEASE);
+      }
+   }
 
    if (mem->is_vram_shadow) {
       pthread_rwlock_wrlock(&g_shadow_rwlock);
@@ -2238,6 +3112,8 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
    nvkmd_va_free(mem->base.va);
 #ifdef __APPLE__
    if (mem->promoted_gart_iova != 0ULL) {
+      if (prof_submit_on())
+         __atomic_fetch_sub(&g_prof_gart_promoted_B, (int64_t)mem->base.size_B, __ATOMIC_RELAXED);
       nvgpu_vk_free_gart(dev->nvgpu, mem->promoted_gart_iova, mem->base.size_B);
       mem->promoted_gart_iova = 0ULL;
    }
@@ -2248,6 +3124,16 @@ nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
    } else if (mem->is_bar1) {
       nvgpu_vk_free_bar1(dev->nvgpu, mem->phys_or_iova, mem->base.size_B);
    } else if (mem->is_gart) {
+      if (prof_submit_on()) {
+         if (mem->base.flags & NVKMD_MEM_SHARED)
+            __atomic_fetch_sub(&g_prof_gart_shared_B, (int64_t)mem->base.size_B, __ATOMIC_RELAXED);
+         else if (mem->base.flags & NVKMD_MEM_LOCAL)
+            __atomic_fetch_sub(&g_prof_gart_local_map_B, (int64_t)mem->base.size_B, __ATOMIC_RELAXED);
+         else if (mem->base.size_B < (512ULL << 10))
+            __atomic_fetch_sub(&g_prof_gart_small_B, (int64_t)mem->base.size_B, __ATOMIC_RELAXED);
+         else
+            __atomic_fetch_sub(&g_prof_gart_large_B, (int64_t)mem->base.size_B, __ATOMIC_RELAXED);
+      }
       nvgpu_vk_free_gart(dev->nvgpu, mem->phys_or_iova, mem->base.size_B);
    } else {
       nvgpu_vk_free_vram(dev->nvgpu, mem->phys_or_iova, mem->base.size_B);
@@ -2358,14 +3244,28 @@ nvkmd_nvgpu_mem_unmap(struct nvkmd_mem *_mem,
    struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
 
 #ifdef __APPLE__
-   if (map) {
-      nvk_demoted_unregister_range((uintptr_t)map, (size_t)mem->base.size_B);
-   }
    if (mem->is_bar1 && !mem->is_vram_shadow && map) {
       nvk_bar1_unregister_range((uintptr_t)map, (size_t)mem->base.size_B);
    }
    if (map && mem->gart_client_map_count > 0U) {
       pthread_mutex_lock(&g_vb_promo_lock);
+      for (uint32_t i = 0; i < g_vb_promo_high_water; i++) {
+         if (g_vb_promo_cands[i].mem == mem && g_vb_promo_cands[i].probe_map == map) {
+            (void)mprotect(map, (size_t)mem->base.size_B, PROT_READ | PROT_WRITE);
+            g_vb_promo_cands[i].probe_map = NULL;
+            if (__atomic_load_n(&g_vb_promo_cands[i].state, __ATOMIC_RELAXED) == 3U) {
+               __atomic_store_n(&g_vb_promo_cands[i].state, 1U, __ATOMIC_RELEASE);
+            } else if (__atomic_load_n(&g_vb_promo_cands[i].state, __ATOMIC_RELAXED) == 2U &&
+                       g_vb_promo_cands[i].is_quiet_promo) {
+               g_vb_promo_cands[i].is_quiet_promo = 0U;
+               __atomic_store_n(&g_vb_promo_cands[i].state, 1U, __ATOMIC_RELEASE);
+               if (__atomic_load_n(&g_vb_promo_pending, __ATOMIC_RELAXED) > 0U)
+                  __atomic_fetch_sub(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+            }
+            vb_promo_refresh_active_locked();
+            break;
+         }
+      }
       if (map == mem->gart_client_map)
          mem->gart_client_map = NULL;
       if (mem->gart_client_map_count > 0U)
@@ -2398,6 +3298,9 @@ nvkmd_nvgpu_mem_unmap(struct nvkmd_mem *_mem,
       }
       pthread_mutex_unlock(&mem->shadow_lock);
    }
+   if (map) {
+      nvk_demoted_unregister_range((uintptr_t)map, (size_t)mem->base.size_B);
+   }
 #else
    (void)flags;
 #endif
@@ -2421,14 +3324,28 @@ nvkmd_nvgpu_mem_overmap(struct nvkmd_mem *_mem,
       return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
 
 #ifdef __APPLE__
-   if (map) {
-      nvk_demoted_unregister_range((uintptr_t)map, (size_t)mem->base.size_B);
-   }
    if (mem->is_bar1 && !mem->is_vram_shadow && map) {
       nvk_bar1_unregister_range((uintptr_t)map, (size_t)mem->base.size_B);
    }
    if (map && mem->gart_client_map_count > 0U) {
       pthread_mutex_lock(&g_vb_promo_lock);
+      for (uint32_t i = 0; i < g_vb_promo_high_water; i++) {
+         if (g_vb_promo_cands[i].mem == mem && g_vb_promo_cands[i].probe_map == map) {
+            (void)mprotect(map, (size_t)mem->base.size_B, PROT_READ | PROT_WRITE);
+            g_vb_promo_cands[i].probe_map = NULL;
+            if (__atomic_load_n(&g_vb_promo_cands[i].state, __ATOMIC_RELAXED) == 3U) {
+               __atomic_store_n(&g_vb_promo_cands[i].state, 1U, __ATOMIC_RELEASE);
+            } else if (__atomic_load_n(&g_vb_promo_cands[i].state, __ATOMIC_RELAXED) == 2U &&
+                       g_vb_promo_cands[i].is_quiet_promo) {
+               g_vb_promo_cands[i].is_quiet_promo = 0U;
+               __atomic_store_n(&g_vb_promo_cands[i].state, 1U, __ATOMIC_RELEASE);
+               if (__atomic_load_n(&g_vb_promo_pending, __ATOMIC_RELAXED) > 0U)
+                  __atomic_fetch_sub(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
+            }
+            vb_promo_refresh_active_locked();
+            break;
+         }
+      }
       if (map == mem->gart_client_map)
          mem->gart_client_map = NULL;
       if (mem->gart_client_map_count > 0U)
@@ -2460,6 +3377,9 @@ nvkmd_nvgpu_mem_overmap(struct nvkmd_mem *_mem,
          }
       }
       pthread_mutex_unlock(&mem->shadow_lock);
+   }
+   if (map) {
+      nvk_demoted_unregister_range((uintptr_t)map, (size_t)mem->base.size_B);
    }
 #endif
 
@@ -2533,6 +3453,28 @@ const struct nvkmd_mem_ops nvkmd_nvgpu_mem_ops = {
 };
 
 #ifdef __APPLE__
+static void
+vb_promo_release_slot(int slot)
+{
+   if (slot < 0 || slot >= (int)NVK_VB_PROMO_MAX_CANDS)
+      return;
+   pthread_mutex_lock(&g_vb_promo_lock);
+   struct vb_promo_cand *c = &g_vb_promo_cands[slot];
+   if (__atomic_load_n(&c->state, __ATOMIC_RELAXED) == 4U) {
+      c->mem = NULL;
+      c->probe_map = NULL;
+      c->va_start = 0ULL;
+      c->va_end = 0ULL;
+      c->size_B = 0ULL;
+      c->promo_sample_hash = 0ULL;
+      c->is_quiet_promo = 0U;
+      c->is_active_ring_promo = 0U;
+      __atomic_store_n(&c->state, 0U, __ATOMIC_RELEASE);
+      vb_promo_refresh_active_locked();
+   }
+   pthread_mutex_unlock(&g_vb_promo_lock);
+}
+
 VkResult
 nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
                                         VkResult (*sync_queue_fn)(void *ctx),
@@ -2604,10 +3546,19 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       }
       const uint32_t subs = mem->promo_dirty_submits;
       const uint32_t flts = mem->promo_fault_count;
+      const double up_mb = mem->promo_uploaded_bytes / (1024.0 * 1024.0);
       __atomic_store_n(&mem->promo_demote_queued, false, __ATOMIC_RELEASE);
       if (__atomic_load_n(&g_vb_demote_pending, __ATOMIC_RELAXED) > 0U)
          __atomic_fetch_sub(&g_vb_demote_pending, 1U, __ATOMIC_RELEASE);
       pthread_mutex_unlock(&mem->shadow_lock);
+
+      if (mem->shadow_ext_from_promo_tbl && nvdev->ext_promo_detach_fn != NULL) {
+         nvdev->ext_promo_detach_fn(dev, mem, mem->promo_tbl_slot, false);
+         mem->shadow_ext_from_promo_tbl = false;
+         mem->shadow_ext_meta_ptr = NULL;
+         mem->promo_tbl_slot = UINT32_MAX;
+         __atomic_fetch_sub(&g_shadow_ext_count, 1U, __ATOMIC_RELEASE);
+      }
 
       const uint64_t gart_iova = mem->promoted_gart_iova;
       const uint64_t old_vram_pa = mem->phys_or_iova;
@@ -2662,13 +3613,19 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
 
       pthread_mutex_lock(&g_vb_promo_lock);
       g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, size_B);
+      if (mem->is_quiet_promoted) {
+         g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, size_B);
+         mem->is_quiet_promoted = false;
+      }
+      mem->use_active_cooldown = false;
+      g_vb_demote_count++;
       vb_promo_refresh_active_locked();
       pthread_mutex_unlock(&g_vb_promo_lock);
 
       fprintf(stderr,
               "[nvk-promote] Demoted high-churn ring slab va=0x%" PRIx64
-              " (%.1f MiB, %u dirty_submits, %u faults) -> GART_RO\n",
-              mem->base.va->addr, size_B / (1024.0 * 1024.0), subs, flts);
+              " (%.1f MiB, %u dirty_submits, %u faults, %.1f MiB uploaded) -> GART_RO\n",
+              mem->base.va->addr, size_B / (1024.0 * 1024.0), subs, flts, up_mb);
 
       nvkmd_mem_unref(&mem->base);
    }
@@ -2679,7 +3636,11 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       uint64_t size_B = 0;
       uint32_t bind_hits = 0;
       void *client_map = NULL;
+      void *probe_map = NULL;
+      bool is_quiet = false;
+      bool is_active_ring = false;
       bool reserved = false;
+      int promo_slot = -1;
 
       pthread_mutex_lock(&g_vb_promo_lock);
       for (uint32_t i = 0; i < NVK_VB_PROMO_MAX_CANDS; i++) {
@@ -2689,29 +3650,59 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
          struct nvkmd_nvgpu_mem *cand = c->mem;
          if (!cand || cand->base.dev != dev)
             continue;
-         __atomic_store_n(&c->state, 0U, __ATOMIC_RELEASE);
-         c->mem = NULL;
-         c->va_start = 0ULL;
-         c->va_end = 0ULL;
+         probe_map = c->probe_map;
+         if (__atomic_exchange_n(&c->bda_probe_ready, 0U, __ATOMIC_ACQ_REL) != 0U &&
+             __atomic_load_n(&g_bda_probe_candidates, __ATOMIC_RELAXED) > 0U)
+            __atomic_fetch_sub(&g_bda_probe_candidates, 1U, __ATOMIC_RELEASE);
+         is_quiet = (c->is_quiet_promo != 0U);
+         is_active_ring = (c->is_active_ring_promo != 0U);
          size_B = c->size_B;
-         c->size_B = 0ULL;
-         bind_hits = c->hits;
+         bind_hits = is_quiet ? c->bda_hits : c->hits;
          if (__atomic_load_n(&g_vb_promo_pending, __ATOMIC_RELAXED) > 0U)
             __atomic_fetch_sub(&g_vb_promo_pending, 1U, __ATOMIC_RELEASE);
          if (nvkmd_mem_try_ref(&cand->base)) {
+            const bool quiet_ok = !is_quiet ||
+                                  (g_vb_quiet_promo_bytes + size_B <= s_vb_promo_quiet_budget_B);
+            const bool shm_mode = (s_shadow_export_shm != 0);
+            const bool map_ok = shm_mode
+                                   ? (nvdev->ext_promo_attach_fn != NULL && size_B <= (256ULL << 20))
+                                   : (cand->gart_client_map != NULL && cand->gart_client_map_count == 1U);
             if (cand->is_gart && !cand->is_bar1 && !cand->is_vram_shadow &&
-                cand->gart_client_map != NULL && cand->gart_client_map_count == 1U &&
-                cand->base.va != NULL && cand->gart_cpu_ptr != NULL &&
-                g_vb_promo_bytes + size_B <= s_vb_promo_budget_B) {
+                map_ok && cand->base.va != NULL && cand->gart_cpu_ptr != NULL &&
+                g_vb_promo_bytes + size_B <= s_vb_promo_budget_B && quiet_ok) {
                g_vb_promo_bytes += size_B;
-               client_map = cand->gart_client_map;
+               if (is_quiet)
+                  g_vb_quiet_promo_bytes += size_B;
+               if (probe_map)
+                  (void)mprotect(probe_map, (size_t)size_B, PROT_READ | PROT_WRITE);
+               c->mem = cand;
+               c->probe_map = probe_map;
+               c->size_B = size_B;
+               __atomic_store_n(&c->state, 4U, __ATOMIC_RELEASE);
+               promo_slot = (int)i;
+               client_map = shm_mode ? NULL : cand->gart_client_map;
                mem = cand;
                reserved = true;
                vb_promo_refresh_active_locked();
                break;
             }
+            if (probe_map)
+               (void)mprotect(probe_map, (size_t)size_B, PROT_READ | PROT_WRITE);
+            probe_map = NULL;
             nvkmd_mem_unref(&cand->base);
+         } else if (probe_map) {
+            (void)mprotect(probe_map, (size_t)size_B, PROT_READ | PROT_WRITE);
+            probe_map = NULL;
          }
+         c->mem = NULL;
+         c->probe_map = NULL;
+         c->va_start = 0ULL;
+         c->va_end = 0ULL;
+         c->size_B = 0ULL;
+         c->promo_sample_hash = 0ULL;
+         c->is_quiet_promo = 0U;
+         c->is_active_ring_promo = 0U;
+         __atomic_store_n(&c->state, 0U, __ATOMIC_RELEASE);
          vb_promo_refresh_active_locked();
       }
       pthread_mutex_unlock(&g_vb_promo_lock);
@@ -2719,10 +3710,13 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       if (!mem)
          break;
 
-      if (!shadow_exc_ensure_started()) {
+      if (s_shadow_export_shm == 0 && !shadow_exc_ensure_started()) {
+         vb_promo_release_slot(promo_slot);
          if (reserved) {
             pthread_mutex_lock(&g_vb_promo_lock);
             g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, size_B);
+            if (is_quiet)
+               g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, size_B);
             vb_promo_refresh_active_locked();
             pthread_mutex_unlock(&g_vb_promo_lock);
          }
@@ -2737,8 +3731,11 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       if (vram_total > 0ULL && eff_reserve > 0ULL) {
          const uint64_t vram_used = nvgpu_vk_get_vram_used(nvdev->nvgpu);
          if (vram_used + size_B + eff_reserve > vram_total) {
+            vb_promo_release_slot(promo_slot);
             pthread_mutex_lock(&g_vb_promo_lock);
             g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, size_B);
+            if (is_quiet)
+               g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, size_B);
             vb_promo_refresh_active_locked();
             pthread_mutex_unlock(&g_vb_promo_lock);
             nvkmd_mem_unref(&mem->base);
@@ -2749,8 +3746,11 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       uint64_t vram_pa = 0;
       const uint64_t align_B = MAX2(mem->base.bind_align_B, 2ULL << 20);
       if (nvgpu_vk_alloc_vram(nvdev->nvgpu, size_B, align_B, &vram_pa) != 0) {
+         vb_promo_release_slot(promo_slot);
          pthread_mutex_lock(&g_vb_promo_lock);
          g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, size_B);
+         if (is_quiet)
+            g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, size_B);
          vb_promo_refresh_active_locked();
          pthread_mutex_unlock(&g_vb_promo_lock);
          nvkmd_mem_unref(&mem->base);
@@ -2760,7 +3760,7 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       const uint32_t nchunks =
          (uint32_t)((size_B + NVK_VRAM_SHADOW_CHUNK_B - 1) >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
       const uint32_t nwords = (nchunks + 63u) >> 6;
-      const bool want_hot = (s_vram_shadow_cooldown > 0u);
+      const bool want_hot = (s_vram_shadow_cooldown > 0u || is_active_ring);
       const bool want_diff = (want_hot || s_vram_shadow_trap_diff != 0);
       uint64_t *bits = calloc(nwords, sizeof(uint64_t));
       uint64_t *synced_bits = want_diff ? calloc(nwords, sizeof(uint64_t)) : NULL;
@@ -2780,8 +3780,11 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
          free(synced_bits);
          free(bits);
          nvgpu_vk_free_vram(nvdev->nvgpu, vram_pa, size_B);
+         vb_promo_release_slot(promo_slot);
          pthread_mutex_lock(&g_vb_promo_lock);
          g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, size_B);
+         if (is_quiet)
+            g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, size_B);
          vb_promo_refresh_active_locked();
          pthread_mutex_unlock(&g_vb_promo_lock);
          nvkmd_mem_unref(&mem->base);
@@ -2798,14 +3801,45 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
             free(synced_bits);
             free(bits);
             nvgpu_vk_free_vram(nvdev->nvgpu, vram_pa, size_B);
+            vb_promo_release_slot(promo_slot);
             pthread_mutex_lock(&g_vb_promo_lock);
             g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, size_B);
+            if (is_quiet)
+               g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, size_B);
             vb_promo_refresh_active_locked();
             pthread_mutex_unlock(&g_vb_promo_lock);
             nvkmd_mem_unref(&mem->base);
             break;
          }
          queue_synced = true;
+      }
+
+      struct nvk_shadow_ext_meta *ext_meta = NULL;
+      uint32_t tbl_slot = UINT32_MAX;
+      if (s_shadow_export_shm != 0) {
+         if (nvdev->ext_promo_attach_fn != NULL) {
+            mem->is_quiet_promoted = is_quiet;
+            ext_meta = nvdev->ext_promo_attach_fn(dev, mem, nchunks, nwords, &tbl_slot);
+         }
+         if (!ext_meta) {
+            mem->is_quiet_promoted = false;
+            if (ref_ptr)
+               munmap(ref_ptr, (size_t)size_B);
+            free(hot_idle);
+            free(hot_bits);
+            free(synced_bits);
+            free(bits);
+            nvgpu_vk_free_vram(nvdev->nvgpu, vram_pa, size_B);
+            vb_promo_release_slot(promo_slot);
+            pthread_mutex_lock(&g_vb_promo_lock);
+            g_vb_promo_bytes -= MIN2(g_vb_promo_bytes, size_B);
+            if (is_quiet)
+               g_vb_quiet_promo_bytes -= MIN2(g_vb_quiet_promo_bytes, size_B);
+            vb_promo_refresh_active_locked();
+            pthread_mutex_unlock(&g_vb_promo_lock);
+            nvkmd_mem_unref(&mem->base);
+            continue;
+         }
       }
 
       if (synced_bits)
@@ -2825,8 +3859,17 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       mem->promoted_gart_iova = mem->phys_or_iova;
       mem->promo_fault_count = 0U;
       mem->promo_dirty_submits = 0U;
+      mem->promo_uploaded_bytes = 0ULL;
       mem->promo_demote_queued = false;
+      mem->is_quiet_promoted = is_quiet;
+      mem->use_active_cooldown = is_active_ring;
       mem->shadow_client_map = client_map;
+      if (ext_meta) {
+         mem->shadow_ext_meta_ptr = ext_meta;
+         mem->promo_tbl_slot = tbl_slot;
+         mem->shadow_ext_from_promo_tbl = true;
+         __atomic_fetch_add(&g_shadow_ext_count, 1U, __ATOMIC_RELEASE);
+      }
 
       pthread_rwlock_wrlock(&g_shadow_rwlock);
       pthread_mutex_lock(&mem->shadow_lock);
@@ -2834,13 +3877,17 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       g_shadow_alloc_count++;
       g_shadow_alloc_bytes += size_B;
       mem->is_vram_shadow = true;
-      mprotect(client_map, (size_t)size_B, PROT_READ);
+      if (client_map)
+         mprotect(client_map, (size_t)size_B, PROT_READ);
+      if (ref_ptr)
+         memcpy(ref_ptr, mem->gart_cpu_ptr, (size_t)size_B);
       pthread_mutex_unlock(&mem->shadow_lock);
       pthread_rwlock_unlock(&g_shadow_rwlock);
 
+      vb_promo_release_slot(promo_slot);
+      promo_slot = -1;
+
       const uint8_t *src_ptr = ref_ptr ? (const uint8_t *)ref_ptr : (const uint8_t *)mem->gart_cpu_ptr;
-      if (ref_ptr)
-         memcpy(ref_ptr, mem->gart_cpu_ptr, (size_t)size_B);
 
       if (nvgpu_vk_va_bind_mode(nvdev->nvgpu, mem->base.va->addr, vram_pa, size_B,
                                 false, NVGPU_VK_GART_UNCACHED, mem->pte_kind, true) != 0) {
@@ -2853,6 +3900,10 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
       nvgpu_vk_flush_binds(nvdev->nvgpu);
       mem->phys_or_iova = vram_pa;
       mem->is_gart = false;
+      if (prof_submit_on()) {
+         __atomic_fetch_sub(&g_prof_gart_large_B, (int64_t)size_B, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&g_prof_gart_promoted_B, (int64_t)size_B, __ATOMIC_RELAXED);
+      }
 
       if (diag_depth_mem_on()) {
          pthread_mutex_lock(&g_diag_lock);
@@ -2876,10 +3927,27 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
             result = sync_fn(ctx);
       }
 
+      pthread_mutex_lock(&g_vb_promo_lock);
+      if (is_quiet) {
+         g_vb_promo_bda_count++;
+         if (g_vb_quiet_promo_bytes > g_vb_promo_bda_peak_B)
+            g_vb_promo_bda_peak_B = g_vb_quiet_promo_bytes;
+      } else {
+         g_vb_promo_geom_count++;
+         uint64_t geom_now = (g_vb_promo_bytes > g_vb_quiet_promo_bytes)
+                                ? (g_vb_promo_bytes - g_vb_quiet_promo_bytes) : 0ULL;
+         if (geom_now > g_vb_promo_geom_peak_B)
+            g_vb_promo_geom_peak_B = geom_now;
+      }
+      pthread_mutex_unlock(&g_vb_promo_lock);
+
       fprintf(stderr,
-              "[nvk-promote] Promoted hot GART geom buffer va=0x%" PRIx64
-              " (%.1f MiB, %u binds) -> GDDR7 VRAM\n",
-              mem->base.va->addr, size_B / (1024.0 * 1024.0), bind_hits);
+              "[nvk-promote] Promoted %s GART buffer va=0x%" PRIx64
+              " (%.1f MiB, %u %s%s) -> GDDR7 VRAM\n",
+              is_active_ring ? "active ring" : (is_quiet ? "bda/quiet" : "hot geom"),
+              mem->base.va->addr, size_B / (1024.0 * 1024.0), bind_hits,
+              is_quiet ? "bda_hits" : "binds",
+              ext_meta ? ", shm" : "");
 
       nvkmd_mem_unref(&mem->base);
       if (result != VK_SUCCESS)
@@ -2889,9 +3957,147 @@ nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
    pthread_mutex_unlock(&g_shadow_sync_lock);
    return result;
 }
+
+void
+nvkmd_nvgpu_set_ext_promo_callbacks(struct nvkmd_dev *dev,
+                                    nvkmd_nvgpu_ext_promo_attach_fn attach_fn,
+                                    nvkmd_nvgpu_ext_promo_detach_fn detach_fn)
+{
+   if (!dev)
+      return;
+   struct nvkmd_nvgpu_dev *nvdev = nvkmd_nvgpu_dev(dev);
+   nvdev->ext_promo_attach_fn = attach_fn;
+   nvdev->ext_promo_detach_fn = detach_fn;
+}
+
+void
+nvkmd_nvgpu_prof_shadow_take(struct nvkmd_shadow_prof_stats *out)
+{
+   out->diff_ns = __atomic_exchange_n(&g_prof_diff_ns, 0, __ATOMIC_RELAXED);
+   out->memcpy1_ns = __atomic_exchange_n(&g_prof_memcpy1_ns, 0, __ATOMIC_RELAXED);
+   out->upload_fn_ns = __atomic_exchange_n(&g_prof_upload_fn_ns, 0, __ATOMIC_RELAXED);
+   out->sync_fn_ns = __atomic_exchange_n(&g_prof_sync_fn_ns, 0, __ATOMIC_RELAXED);
+   out->mprotect_ns = __atomic_exchange_n(&g_prof_mprotect_ns, 0, __ATOMIC_RELAXED);
+   out->spans = __atomic_exchange_n(&g_prof_spans, 0, __ATOMIC_RELAXED);
+   out->bytes = __atomic_exchange_n(&g_prof_bytes, 0, __ATOMIC_RELAXED);
+   out->mprotect_calls = __atomic_exchange_n(&g_prof_mprotect_calls, 0, __ATOMIC_RELAXED);
+   const uint64_t flt = __atomic_load_n(&g_shadow_fault_count, __ATOMIC_RELAXED);
+   out->faults = flt - g_prof_last_faults;
+   g_prof_last_faults = flt;
+   out->gart_local_map_B = (uint64_t)MAX2(__atomic_load_n(&g_prof_gart_local_map_B, __ATOMIC_RELAXED), 0);
+   out->gart_small_B = (uint64_t)MAX2(__atomic_load_n(&g_prof_gart_small_B, __ATOMIC_RELAXED), 0);
+   out->gart_large_B = (uint64_t)MAX2(__atomic_load_n(&g_prof_gart_large_B, __ATOMIC_RELAXED), 0);
+   out->gart_promoted_B = (uint64_t)MAX2(__atomic_load_n(&g_prof_gart_promoted_B, __ATOMIC_RELAXED), 0);
+   out->gart_shared_B = (uint64_t)MAX2(__atomic_load_n(&g_prof_gart_shared_B, __ATOMIC_RELAXED), 0);
+}
+
+void
+nvkmd_nvgpu_diag_dump_shadow_summary(void)
+{
+   if (s_vram_shadow_log <= 0 && !getenv("NVGPU_DIAG_METRO"))
+      return;
+   const uint64_t bytes = __atomic_load_n(&g_shadow_bytes_uploaded, __ATOMIC_RELAXED);
+   const uint64_t syncs = __atomic_load_n(&g_shadow_sync_calls, __ATOMIC_RELAXED);
+   const uint64_t faults = __atomic_load_n(&g_shadow_fault_count, __ATOMIC_RELAXED);
+   const uint64_t allocs = __atomic_load_n(&g_shadow_alloc_count, __ATOMIC_RELAXED);
+   fprintf(stderr,
+           "[nvk-shadow-summary] allocs=%" PRIu64 " syncs=%" PRIu64
+           " uploaded=%.2f MiB faults=%" PRIu64
+           " promo_geom=%u(peak %.1f MiB) promo_bda=%u(peak %.1f MiB) demotes=%u\n",
+           allocs, syncs, bytes / (1024.0 * 1024.0), faults,
+           g_vb_promo_geom_count, g_vb_promo_geom_peak_B / (1024.0 * 1024.0),
+           g_vb_promo_bda_count, g_vb_promo_bda_peak_B / (1024.0 * 1024.0),
+           g_vb_demote_count);
+   struct {
+      uint64_t va;
+      uint64_t up;
+      uint32_t sub;
+      uint32_t flt;
+   } stop[4] = {0};
+   pthread_rwlock_rdlock(&g_shadow_rwlock);
+   list_for_each_entry(struct nvkmd_nvgpu_mem, m, &g_shadow_list, shadow_link) {
+      if (m->promoted_gart_iova == 0ULL || m->promo_uploaded_bytes == 0ULL || !m->base.va)
+         continue;
+      const uint64_t up = m->promo_uploaded_bytes;
+      for (int k = 0; k < 4; k++) {
+         if (up > stop[k].up) {
+            for (int j = 3; j > k; j--)
+               stop[j] = stop[j - 1];
+            stop[k].va = m->base.va->addr;
+            stop[k].up = up;
+            stop[k].sub = m->promo_dirty_submits;
+            stop[k].flt = m->promo_fault_count;
+            break;
+         }
+      }
+   }
+   pthread_rwlock_unlock(&g_shadow_rwlock);
+   if (stop[0].up > 0ULL) {
+      fprintf(stderr, "[nvk-shadow-top]");
+      for (int k = 0; k < 4 && stop[k].up > 0ULL; k++) {
+         fprintf(stderr, "%s va=0x%" PRIx64 " up=%.1fM sub=%u flt=%u",
+                 k == 0 ? "" : " |", stop[k].va,
+                 stop[k].up / (1024.0 * 1024.0), stop[k].sub, stop[k].flt);
+      }
+      fprintf(stderr, "\n");
+   }
+   struct {
+      uint64_t va;
+      uint64_t sz;
+      uint32_t hits;
+      uint32_t bda;
+      uint8_t fails;
+   } top[8] = {0};
+   uint32_t unpromo_cnt = 0;
+   uint64_t unpromo_bytes = 0;
+   pthread_mutex_lock(&g_vb_promo_lock);
+   const uint32_t hw = g_vb_promo_high_water;
+   for (uint32_t i = 0; i < hw; i++) {
+      const struct vb_promo_cand *c = &g_vb_promo_cands[i];
+      if (!c->mem || c->state == 0U)
+         continue;
+      unpromo_cnt++;
+      unpromo_bytes += c->size_B;
+      uint64_t score = (uint64_t)c->bda_hits + (uint64_t)c->hits * 64ULL;
+      for (int k = 0; k < 8; k++) {
+         uint64_t cur = (uint64_t)top[k].bda + (uint64_t)top[k].hits * 64ULL;
+         if (top[k].sz == 0 || score > cur || (score == cur && c->size_B > top[k].sz)) {
+            for (int m = 7; m > k; m--)
+               top[m] = top[m - 1];
+            top[k].va = c->va_start;
+            top[k].sz = c->size_B;
+            top[k].hits = c->hits;
+            top[k].bda = c->bda_hits;
+            top[k].fails = c->probe_fails;
+            break;
+         }
+      }
+   }
+   pthread_mutex_unlock(&g_vb_promo_lock);
+   if (unpromo_cnt > 0) {
+      fprintf(stderr, "[nvk-unpromoted] count=%u total=%.1f MiB",
+              unpromo_cnt, unpromo_bytes / (1024.0 * 1024.0));
+      for (int k = 0; k < 8 && top[k].sz > 0; k++) {
+         fprintf(stderr, " | va=0x%" PRIx64 " sz=%.1fM h=%u b=%u f=%u",
+                 top[k].va, top[k].sz / (1024.0 * 1024.0),
+                 top[k].hits, top[k].bda, (unsigned)top[k].fails);
+      }
+      fprintf(stderr, "\n");
+   }
+}
 #else
 void nvkmd_nvgpu_record_vb_va(uint64_t va) { (void)va; }
+void nvkmd_nvgpu_record_geom_va(uint64_t va, uint32_t weight) { (void)va; (void)weight; }
+void nvkmd_nvgpu_record_bda_va(uint64_t va, uint32_t weight) { (void)va; (void)weight; }
+void nvkmd_nvgpu_note_queue_submit(struct nvkmd_dev *dev) { (void)dev; }
 bool nvkmd_nvgpu_has_pending_vram_promotions(void) { return false; }
+void nvkmd_nvgpu_diag_dump_shadow_summary(void) {}
+void nvkmd_nvgpu_set_ext_promo_callbacks(struct nvkmd_dev *dev,
+                                    nvkmd_nvgpu_ext_promo_attach_fn attach_fn,
+                                    nvkmd_nvgpu_ext_promo_detach_fn detach_fn)
+{
+   (void)dev; (void)attach_fn; (void)detach_fn;
+}
 VkResult nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
                                                  VkResult (*sync_queue_fn)(void *ctx),
                                                  nvkmd_nvgpu_shadow_upload_fn upload_fn,

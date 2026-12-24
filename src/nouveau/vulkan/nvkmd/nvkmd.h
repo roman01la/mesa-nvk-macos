@@ -436,8 +436,30 @@ VkResult nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                                          nvkmd_nvgpu_shadow_sync_fn sync_fn,
                                          void *ctx);
 
+struct nvkmd_shadow_prof_stats {
+   uint64_t diff_ns;
+   uint64_t memcpy1_ns;
+   uint64_t upload_fn_ns;
+   uint64_t sync_fn_ns;
+   uint64_t mprotect_ns;
+   uint64_t spans;
+   uint64_t bytes;
+   uint64_t mprotect_calls;
+   uint64_t faults;
+   uint64_t gart_local_map_B;
+   uint64_t gart_small_B;
+   uint64_t gart_large_B;
+   uint64_t gart_promoted_B;
+   uint64_t gart_shared_B;
+};
+void nvkmd_nvgpu_prof_shadow_take(struct nvkmd_shadow_prof_stats *out);
+
 void nvkmd_nvgpu_record_vb_va(uint64_t va);
+void nvkmd_nvgpu_record_geom_va(uint64_t va, uint32_t weight);
+void nvkmd_nvgpu_record_bda_va(uint64_t va, uint32_t weight);
+void nvkmd_nvgpu_note_queue_submit(struct nvkmd_dev *dev);
 bool nvkmd_nvgpu_has_pending_vram_promotions(void);
+void nvkmd_nvgpu_diag_dump_shadow_summary(void);
 VkResult nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
                                                  VkResult (*sync_queue_fn)(void *ctx),
                                                  nvkmd_nvgpu_shadow_upload_fn upload_fn,

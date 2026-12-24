@@ -14,12 +14,16 @@ struct nvk_ttu_hit {
 static inline struct nvk_ttu_hit
 nvk_ttu_trace(nir_builder *b, nir_def *tlas_root, nir_def *origin,
               nir_def *dir, nir_def *tmin, nir_def *tmax,
-              nir_def *cull_mask, nir_def *terminate_first)
+              nir_def *cull_mask, nir_def *terminate_first,
+              nir_def *face_cull)
 {
    nir_def *term = nir_bcsel(b, terminate_first, nir_imm_int(b, 0x20), nir_imm_int(b, 0));
-   nir_def *cfg0 = nir_vec2(b, nir_imm_int(b, 0xff030207u),
+   /* GB205 HW face-cull bits in cfg0.x / cfg8.x match SPIR-V directly:
+    * 0x10 = CullBackFacingTriangles, 0x20 = CullFrontFacingTriangles (never 0x30). */
+   nir_def *fc = face_cull ? nir_iand_imm(b, face_cull, 0x30u) : nir_imm_int(b, 0);
+   nir_def *cfg0 = nir_vec2(b, nir_ior_imm(b, fc, 0xff030207u),
                             nir_ior_imm(b, term, 0x50455400u));
-   nir_def *cfg8 = nir_vec2(b, nir_imm_int(b, 0xff030407u),
+   nir_def *cfg8 = nir_vec2(b, nir_ior_imm(b, fc, 0xff030407u),
                             nir_ior_imm(b, term, 0x50450400u));
    /* args->cull_mask is already stored in bits 24..31 (0xFF000000). */
    nir_def *mask = nir_vec2(b, nir_ushr_imm(b, nir_iand_imm(b, cull_mask, 0xff000000u), 8),

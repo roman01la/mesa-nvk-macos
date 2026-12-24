@@ -74,6 +74,11 @@ struct nvk_device {
    uint32_t vram_desc_dirty_total;
    uint32_t vram_desc_flush_in_flight;
 
+   simple_mtx_t cmd_slab_mtx;
+   struct nvkmd_mem *cmd_vram_slab;
+   struct nvkmd_mem *cmd_gart_slab;
+   uint32_t cmd_slab_used_B;
+
    struct nvkmd_mem *diag_as_mem;
    uint32_t diag_as_slots;
    uint32_t diag_as_printed;

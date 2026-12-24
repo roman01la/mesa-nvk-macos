@@ -236,6 +236,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
    list_inithead(&dev->vram_desc_pools);
    dev->vram_desc_dirty_total = 0;
    dev->vram_desc_flush_in_flight = 0;
+   simple_mtx_init(&dev->cmd_slab_mtx, mtx_plain);
+   dev->cmd_vram_slab = NULL;
+   dev->cmd_gart_slab = NULL;
+   dev->cmd_slab_used_B = 0;
 #endif
    dev->wsi_blit_queue = NULL;
 
@@ -545,6 +549,15 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       /* Idle the upload queue before we tear down heaps */
       nvk_upload_queue_sync(dev, &dev->upload);
 #ifdef __APPLE__
+      if (dev->cmd_vram_slab) {
+         nvkmd_mem_unref(dev->cmd_vram_slab);
+         dev->cmd_vram_slab = NULL;
+      }
+      if (dev->cmd_gart_slab) {
+         nvkmd_mem_unref(dev->cmd_gart_slab);
+         dev->cmd_gart_slab = NULL;
+      }
+      simple_mtx_destroy(&dev->cmd_slab_mtx);
       if (dev->diag_as_mem) {
          nvk_as_diag_flush(dev, true);
          nvkmd_mem_unref(dev->diag_as_mem);
@@ -555,6 +568,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          nvkmd_mem_unref(dev->diag_ttu_mem);
          dev->diag_ttu_mem = NULL;
       }
+      nvkmd_nvgpu_diag_dump_shadow_summary();
 #endif
 
       nvk_slm_area_finish(&dev->slm);
