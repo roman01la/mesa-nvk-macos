@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MIT
+// Direct in-place GB205 12-wide BLAS refit (skips binary refit/encode/classify/rebuild).
+#version 460
+#include "nvk_bvh_defines.h"
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform CONSTS { nvk_ttu_refit_args args; };
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)
+buffer Words { uint w[]; };
+
+struct ttu_refit_node {
+   vk_aabb bounds;
+   uint arrivals;
+   uint child_cnt;
+};
+layout(buffer_reference, buffer_reference_align = 4, scalar) coherent buffer ttu_refit_node_ref {
+   ttu_refit_node value;
+};
+
+bool finite3(vec3 v)
+{
+   return !any(isnan(v)) && !any(isinf(v));
+}
+
+void write_aabb_record(uint64_t addr, vk_aabb b)
+{
+   Words rec = Words(addr);
+   for (uint k = 0u; k < 3u; k++) {
+      rec.w[2u + 2u * k] = floatBitsToUint(8.0 / max(b.max[k] - b.min[k], 1e-6));
+      rec.w[3u + 2u * k] = floatBitsToUint(b.min[k]);
+   }
+}
+
+void update_root_headers(REF(nvk_bvh_header) h, uint64_t base, vk_aabb b, uint root_w0)
+{
+   DEREF(h).bounds = b;
+   write_aabb_record(base + 0x180u, b);
+
+   uint bytes = DEREF(h).compacted_size - DEREF(h).ttu_offset;
+   if (bytes >= NVK_TTU_WRAPPER_SIZE) {
+      uint64_t wrapper = base + bytes - NVK_TTU_WRAPPER_SIZE;
+      write_aabb_record(wrapper + NVK_TTU_WRAPPER_ROOT - 128u, b);
+      Words w = Words(wrapper + NVK_TTU_WRAPPER_ROOT);
+      w.w[0] = (root_w0 & 0xffffff00u) | 0xa0u;
+      DEREF(REF(vec3)(wrapper + NVK_TTU_WRAPPER_ROOT + 4u)) = b.min;
+   }
+}
+
+void quantize_node(uint64_t node_addr, vk_aabb b, vk_aabb cboxes[12], uint ctypes[12], uint used, out uint out_w0)
+{
+   vec3 span = b.max - b.min;
+   if (!finite3(span)) {
+      b = vk_aabb(vec3(0.0), vec3(0.0));
+      span = vec3(0.0);
+   }
+   vec3 scale = max(span, vec3(1e-7)) / 255.0;
+   uvec3 e = ((floatBitsToUint(scale) + 0x7fffffu) >> 23) + 8u;
+   e = mix(e, uvec3(127u), lessThanEqual(span, vec3(1e-7)));
+   e = min(e, uvec3(254u));
+
+   vec3 inv = uintBitsToFloat((262u - e) << 23);
+   vec3 step_size = uintBitsToFloat((e - 8u) << 23);
+   Words node = Words(node_addr);
+   out_w0 = 0x60u | (e.x << 8) | (e.y << 16) | (e.z << 24);
+   node.w[0] = out_w0;
+   DEREF(REF(vec3)(node_addr + 4u)) = b.min;
+   for (uint j = 0u; j < used; j++) {
+      vk_aabb c = cboxes[j];
+      vec3 lo = floor((c.min - b.min) * inv);
+      vec3 hi = ceil((c.max - b.min) * inv);
+      lo -= vec3(greaterThan(b.min + lo * step_size, c.min));
+      hi += vec3(lessThan(b.min + hi * step_size, c.max));
+      lo = clamp(lo, vec3(0.0), vec3(255.0));
+      hi = clamp(hi, lo, vec3(255.0));
+      uvec3 p = uvec3(lo) | (uvec3(hi) << 8);
+      node.w[8u + 2u * j] = p.x | (p.y << 16);
+      node.w[9u + 2u * j] = p.z | (0xffu << 16) | (ctypes[j] << 24);
+   }
+}
+
+void main()
+{
+   uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+   REF(nvk_bvh_header) h = REF(nvk_bvh_header)(args.bvh);
+   uint off = DEREF(h).ttu_offset;
+   uint ttu_root = DEREF(h).ttu_root;
+   uint inv_flags = DEREF(h).ttu_invalid;
+   if (off == 0u || ttu_root == 0u || (inv_flags & ~NVK_TTU_FLAG_FORCE_OPAQUE_ONLY) != 0u)
+      return;
+
+   uint64_t base = args.bvh + off;
+   uint root = 0x380u;
+   uint num_nodes = Words(base).w[0x58 / 4];
+   if (gid >= num_nodes)
+      return;
+
+   uint offset = root + 128u * gid;
+   Words node = Words(base + offset);
+   uint leaf_rel = node.w[4];
+
+   if (args.pass == 0u) {
+      REF(ttu_refit_node) snode = INDEX(ttu_refit_node, args.scratch, gid);
+      DEREF(snode).arrivals = 0u;
+
+      if (leaf_rel == 0u) {
+         uint cc = 0u;
+         for (uint j = 0u; j < 12u; j++) {
+            if ((node.w[9u + 2u * j] & 0x00ff0000u) != 0u)
+               cc++;
+         }
+         DEREF(snode).child_cnt = cc;
+         return;
+      }
+
+      uint leaves = Words(base).w[0x10 / 4];
+      uint first_block = (leaf_rel + offset - leaves) >> 7;
+      uint64_t blocks = base + leaves;
+      vk_aabb slot_boxes[12];
+      uint slot_ctypes[12];
+      uint used = 0u;
+      vk_aabb nb = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+      uint bcur = first_block;
+
+      for (uint j = 0u; j < 12u; j++) {
+         uint ct = (node.w[9u + 2u * j] >> 24) & 0xffu;
+         if (ct == 0u)
+            break;
+         slot_ctypes[j] = ct;
+         vk_aabb sb = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+         for (uint k = 0u; k < ct; k++) {
+            uint64_t baddr = blocks + 128u * bcur;
+            uint orig_idx = Words(baddr).w[30] & 0x1fffffffu;
+            if (orig_idx < args.leaf_count) {
+               vk_ir_triangle_node t = DEREF(INDEX(vk_ir_triangle_node, args.ir, orig_idx));
+               vec3 p0 = vec3(t.coords[0][0], t.coords[0][1], t.coords[0][2]);
+               vec3 p1 = vec3(t.coords[1][0], t.coords[1][1], t.coords[1][2]);
+               vec3 p2 = vec3(t.coords[2][0], t.coords[2][1], t.coords[2][2]);
+               if (finite3(p0) && finite3(p1) && finite3(p2)) {
+                  DEREF(INDEX(vec3, baddr, 0u)) = p0;
+                  DEREF(INDEX(vec3, baddr, 1u)) = p1;
+                  DEREF(INDEX(vec3, baddr, 2u)) = p2;
+                  sb.min = min(sb.min, min(p0, min(p1, p2)));
+                  sb.max = max(sb.max, max(p0, max(p1, p2)));
+               }
+            }
+            bcur++;
+         }
+         if (!finite3(sb.min) || !finite3(sb.max))
+            sb = vk_aabb(vec3(0.0), vec3(0.0));
+         slot_boxes[j] = sb;
+         nb.min = min(nb.min, sb.min);
+         nb.max = max(nb.max, sb.max);
+         used++;
+      }
+
+      if (used == 0u || !finite3(nb.min) || !finite3(nb.max))
+         nb = vk_aabb(vec3(0.0), vec3(0.0));
+
+      uint root_w0;
+      quantize_node(base + offset, nb, slot_boxes, slot_ctypes, used, root_w0);
+      DEREF(snode).bounds = nb;
+      DEREF(snode).child_cnt = 0u;
+
+      if (gid == 0u)
+         update_root_headers(h, base, nb, root_w0);
+      return;
+   }
+
+   /* Pass 1: bottom-up AABB propagation from bottom nodes to root via parent_rel. */
+   if (num_nodes <= 1u || leaf_rel == 0u)
+      return;
+
+   uint cur = gid;
+   for (uint depth = 0u; depth < NVK_TTU_LEVELS + 2u; depth++) {
+      Words cnode = Words(base + root + 128u * cur);
+      int prel = int(cnode.w[6]);
+      if (prel == 0)
+         break;
+      uint parent = uint(int(cur) + prel);
+      if (parent >= num_nodes)
+         break;
+
+      REF(ttu_refit_node) sp = INDEX(ttu_refit_node, args.scratch, parent);
+      memoryBarrier(gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                    gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+      uint prev = atomicAdd(DEREF(sp).arrivals, 1u, gl_ScopeQueueFamily,
+                            gl_StorageSemanticsBuffer,
+                            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                            gl_SemanticsMakeVisible);
+      uint cc = DEREF(sp).child_cnt;
+      if (prev + 1u != cc)
+         break;
+      memoryBarrier(gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+      uint poff = root + 128u * parent;
+      Words pnode = Words(base + poff);
+      uint first_ch = uint(int(parent) + int(pnode.w[7]));
+      vk_aabb cboxes[12];
+      uint ctypes[12];
+      vk_aabb pb = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+      uint nch = min(cc, 12u);
+      for (uint j = 0u; j < nch; j++) {
+         vk_aabb cb = DEREF(INDEX(ttu_refit_node, args.scratch, first_ch + j)).bounds;
+         cboxes[j] = cb;
+         ctypes[j] = 0u;
+         pb.min = min(pb.min, cb.min);
+         pb.max = max(pb.max, cb.max);
+      }
+      if (nch == 0u || !finite3(pb.min) || !finite3(pb.max))
+         pb = vk_aabb(vec3(0.0), vec3(0.0));
+
+      uint pw0;
+      quantize_node(base + poff, pb, cboxes, ctypes, nch, pw0);
+      DEREF(sp).bounds = pb;
+      if (parent == 0u) {
+         update_root_headers(h, base, pb, pw0);
+         break;
+      }
+      cur = parent;
+   }
+}

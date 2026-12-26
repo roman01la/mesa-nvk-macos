@@ -77,6 +77,10 @@ static const uint32_t nvk_bvh_ttu_spv[] = {
 #include "bvh/ttu.spv.h"
 };
 
+static const uint32_t nvk_bvh_ttu_refit_spv[] = {
+#include "bvh/ttu_refit.spv.h"
+};
+
 static const uint32_t nvk_bvh_encode_spv[] = {
 #include "bvh/encode.spv.h"
 };
@@ -115,7 +119,8 @@ static_assert(offsetof(struct nvk_bvh_header, ttu_root) == 44, "TTU publication"
 static_assert(offsetof(struct nvk_bvh_header, ttu_invalid) == 48, "copy.comp ttu_invalid");
 static_assert(NVK_TTU_WRAPPER_SIZE == 0x780u, "copy.comp wrapper size");
 static_assert(NVK_TTU_FLAG_FORCE_OPAQUE_ONLY == (1u << 31), "copy.comp flag");
-static_assert(sizeof(struct nvk_ttu_args) == 32, "TTU push layout");
+static_assert(sizeof(struct nvk_ttu_args) == 40, "TTU push layout");
+static_assert(sizeof(struct nvk_ttu_refit_args) == 32, "TTU refit push layout");
 static_assert(sizeof(struct nvk_omm_args) == 96, "omm.comp push layout");
 static_assert(sizeof(struct nvk_bvh_triangle_node) == 48, "OMM triangle layout");
 static_assert(offsetof(struct nvk_bvh_triangle_node, primitive_id) == 40, "OMM primitive ID");
@@ -245,6 +250,78 @@ struct nvk_refit_args {
 };
 static_assert(sizeof(struct nvk_refit_args) == 40, "refit.comp push layout");
 
+/* Direct in-place GB205 12-wide BLAS refit (2 passes, 1 barrier — skips
+ * binary refit/encode/classify/rebuild). */
+static bool
+nvk_as_ttu_refit(VkCommandBuffer commandBuffer, struct vk_device *device,
+                 struct vk_meta_device *meta,
+                 const struct vk_acceleration_structure_build_args *args,
+                 const struct vk_acceleration_structure_build_state *states,
+                 uint32_t build_count,
+                 bool *any_normal_out)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   const struct nvk_physical_device *pdev = nvk_device_physical(nvk_cmd_buffer_device(cmd));
+   uint32_t first = build_count;
+   bool any_normal = false;
+   for (uint32_t i = 0; i < build_count; i++) {
+      if (nvk_as_can_fast_ttu_refit(pdev, &states[i])) {
+         if (first == build_count)
+            first = i;
+      } else {
+         any_normal = true;
+      }
+   }
+   *any_normal_out = any_normal;
+   if (first == build_count)
+      return true;
+
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkResult res = vk_get_bvh_build_pipeline_layout(device, meta,
+                                                   sizeof(struct nvk_ttu_refit_args), &layout);
+   if (res == VK_SUCCESS)
+      res = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_DRIVER_OFFSET + 5,
+                                          nvk_bvh_ttu_refit_spv, sizeof(nvk_bvh_ttu_refit_spv),
+                                          sizeof(struct nvk_ttu_refit_args), args, 0, &pipeline, false);
+   if (res != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, res);
+      return false;
+   }
+
+   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   /* The common leaf stage already emitted a compute barrier. */
+   for (uint32_t pass = 0; pass < 2; pass++) {
+      if (pass)
+         vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      for (uint32_t i = first; i < build_count; i++) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         if (!nvk_as_can_fast_ttu_refit(pdev, state))
+            continue;
+         const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
+         VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
+         const uint32_t ir_stride = vk_ir_node_size(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                                                    state->config.build_flags);
+         const uint64_t ir_va = info->scratchData.deviceAddress + state->scratch.ir_offset;
+         const uint64_t scratch_va = ir_va + (uint64_t)state->leaf_node_count * ir_stride;
+         const struct nvk_ttu_refit_args pc = {
+            .bvh = vk_acceleration_structure_get_va(dst),
+            .ir = ir_va,
+            .scratch = scratch_va,
+            .leaf_count = state->leaf_node_count,
+            .pass = pass,
+         };
+         disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                0, sizeof(pc), &pc);
+         const uint32_t nodes_cap = NVK_TTU_NODE_CAPACITY(state->leaf_node_count);
+         const uint32_t groups = DIV_ROUND_UP(nodes_cap, 64u);
+         disp->CmdDispatch(commandBuffer, MIN2(groups, 65535u), DIV_ROUND_UP(groups, 65535u), 1);
+      }
+   }
+   return true;
+}
+
 /* Restore the source topology in IR before any destination writes, so
  * in-place and out-of-place updates use the same encoder and TTU pass. */
 static bool
@@ -254,9 +331,12 @@ nvk_as_refit(VkCommandBuffer commandBuffer, struct vk_device *device,
              const struct vk_acceleration_structure_build_state *states,
              uint32_t build_count)
 {
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   const struct nvk_physical_device *pdev = nvk_device_physical(nvk_cmd_buffer_device(cmd));
    uint32_t first = 0;
    while (first < build_count &&
-          states[first].config.internal_type != VK_INTERNAL_BUILD_TYPE_REFIT)
+          (states[first].config.internal_type != VK_INTERNAL_BUILD_TYPE_REFIT ||
+           nvk_as_can_fast_ttu_refit(pdev, &states[first])))
       ++first;
    if (first == build_count)
       return true;
@@ -270,7 +350,6 @@ nvk_as_refit(VkCommandBuffer commandBuffer, struct vk_device *device,
                                           nvk_bvh_refit_spv, sizeof(nvk_bvh_refit_spv),
                                           sizeof(struct nvk_refit_args), args, 0, &pipeline, false);
    if (res != VK_SUCCESS) {
-      VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
       vk_command_buffer_set_error(&cmd->vk, res);
       return false;
    }
@@ -283,7 +362,8 @@ nvk_as_refit(VkCommandBuffer commandBuffer, struct vk_device *device,
          vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
       for (uint32_t i = first; i < build_count; i++) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
-         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_REFIT)
+         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_REFIT ||
+             nvk_as_can_fast_ttu_refit(pdev, state))
             continue;
          const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
          VK_FROM_HANDLE(vk_acceleration_structure, src, info->srcAccelerationStructure);
@@ -315,6 +395,12 @@ nvk_as_encode(VkCommandBuffer commandBuffer,
               uint32_t build_count,
               UNUSED bool flushed_compute_after_init_scratch)
 {
+   bool any_normal = true;
+   if (!nvk_as_ttu_refit(commandBuffer, device, meta, args, states, build_count, &any_normal))
+      return;
+   if (!any_normal)
+      return;
+
    if (!nvk_as_refit(commandBuffer, device, meta, args, states, build_count))
       return;
 
@@ -346,13 +432,15 @@ nvk_as_encode(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
+      VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+      const struct nvk_physical_device *pdev = nvk_device_physical(nvk_cmd_buffer_device(cmd));
+      if (nvk_as_can_fast_ttu_refit(pdev, state))
+         continue;
       VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
       VkGeometryTypeKHR geom_type = vk_get_as_geometry_type(state->build_info);
       uint32_t internal_count = MAX2(state->leaf_node_count, 2) - 1;
       uint32_t work_items = MAX2(MAX2(internal_count, state->leaf_node_count), 1u);
 
-      VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
-      const struct nvk_physical_device *pdev = nvk_device_physical(nvk_cmd_buffer_device(cmd));
       struct nvk_ttu_layout ttu = nvk_ttu_destination(pdev->gb205_ttu, state, dst);
 #ifdef __APPLE__
       if (diag_as_on()) {

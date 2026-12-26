@@ -38,7 +38,16 @@ struct nv_fatbin_object_header_t {
    uint32_t flags;
    uint32_t unknown7;
    uint32_t unknown8;
+   uint32_t unknown9;
    uint64_t uncompressed_size;
 } __attribute__((packed));
+
+#ifdef __cplusplus
+static_assert(sizeof(struct nv_fatbin_object_header_t) == 64,
+              "nv_fatbin_object_header_t must be 64 bytes");
+#else
+_Static_assert(sizeof(struct nv_fatbin_object_header_t) == 64,
+               "nv_fatbin_object_header_t must be 64 bytes");
+#endif
 
 #endif

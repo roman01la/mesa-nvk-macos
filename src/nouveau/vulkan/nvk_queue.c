@@ -534,67 +534,71 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
 #ifdef __APPLE__
       nvkmd_nvgpu_note_queue_submit(dev->nvkmd);
 
-      if (nvkmd_nvgpu_has_pending_vram_promotions()) {
+      const bool is_wsi_blit = (queue == dev->wsi_blit_queue);
+      if (!is_wsi_blit) {
+         if (nvkmd_nvgpu_has_pending_vram_promotions()) {
+            if (prof) t_a = os_time_get_nano();
+            struct nvk_promote_cb_ctx pctx = { .dev = dev, .queue = queue };
+            result = nvkmd_nvgpu_promote_pending_vram_shadow(dev->nvkmd,
+                                                             nvk_promote_queue_sync_cb,
+                                                             nvk_promote_upload_cb,
+                                                             nvk_promote_sync_cb,
+                                                             &pctx);
+            if (prof) d_promo = (uint64_t)(os_time_get_nano() - t_a);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+
          if (prof) t_a = os_time_get_nano();
-         struct nvk_promote_cb_ctx pctx = { .dev = dev, .queue = queue };
-         result = nvkmd_nvgpu_promote_pending_vram_shadow(dev->nvkmd,
-                                                          nvk_promote_queue_sync_cb,
-                                                          nvk_promote_upload_cb,
-                                                          nvk_promote_sync_cb,
-                                                          &pctx);
-         if (prof) d_promo = (uint64_t)(os_time_get_nano() - t_a);
+         result = nvkmd_nvgpu_sync_shadow_buffers(dev->nvkmd,
+                                                  nvk_shadow_upload_cb,
+                                                  nvk_shadow_sync_cb,
+                                                  dev);
+         if (prof) d_shadow = (uint64_t)(os_time_get_nano() - t_a);
          if (result != VK_SUCCESS)
             return result;
-      }
 
-      if (prof) t_a = os_time_get_nano();
-      result = nvkmd_nvgpu_sync_shadow_buffers(dev->nvkmd,
-                                               nvk_shadow_upload_cb,
-                                               nvk_shadow_sync_cb,
-                                               dev);
-      if (prof) d_shadow = (uint64_t)(os_time_get_nano() - t_a);
-      if (result != VK_SUCCESS)
-         return result;
-
-      if (prof) t_a = os_time_get_nano();
-      result = nvk_device_flush_vram_desc_pools(dev);
-      if (prof) d_desc = (uint64_t)(os_time_get_nano() - t_a);
-      if (result != VK_SUCCESS)
-         return result;
-
-      if (nvk_cmd_upload_vram_enabled()) {
          if (prof) t_a = os_time_get_nano();
-         for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-            struct nvk_cmd_buffer *cmd =
-               container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
-            util_dynarray_foreach(&cmd->upload_mems, struct nvk_cmd_mem *, pcm) {
-               struct nvk_cmd_mem *cm = *pcm;
-               if (cm && cm->staging_mem != NULL && cm->used_B > cm->synced_B) {
-                  const uint32_t off = cm->synced_B & ~15U;
-                  const uint32_t end = MIN2((uint32_t)NVK_CMD_MEM_SIZE, align(cm->used_B, 16));
-                  if (end > off) {
-                     result = nvk_upload_queue_copy_va(dev, &dev->upload,
-                                                       cm->mem->va->addr + cm->mem_offset_B + off,
-                                                       cm->staging_mem->va->addr + cm->mem_offset_B + off,
-                                                       end - off, true);
-                     if (result != VK_SUCCESS)
-                        return result;
-                     cm->synced_B = cm->used_B;
+         result = nvk_device_flush_vram_desc_pools(dev);
+         if (prof) d_desc = (uint64_t)(os_time_get_nano() - t_a);
+         if (result != VK_SUCCESS)
+            return result;
+
+         if (nvk_cmd_upload_vram_enabled()) {
+            if (prof) t_a = os_time_get_nano();
+            for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+               struct nvk_cmd_buffer *cmd =
+                  container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+               util_dynarray_foreach(&cmd->upload_mems, struct nvk_cmd_mem *, pcm) {
+                  struct nvk_cmd_mem *cm = *pcm;
+                  if (cm && cm->staging_mem != NULL && cm->used_B > cm->synced_B) {
+                     const uint32_t off = cm->synced_B & ~15U;
+                     const uint32_t end = MIN2((uint32_t)NVK_CMD_MEM_SIZE, align(cm->used_B, 16));
+                     if (end > off) {
+                        result = nvk_upload_queue_copy_va(dev, &dev->upload,
+                                                          cm->mem->va->addr + cm->mem_offset_B + off,
+                                                          cm->staging_mem->va->addr + cm->mem_offset_B + off,
+                                                          end - off, true);
+                        if (result != VK_SUCCESS)
+                           return result;
+                        cm->synced_B = cm->used_B;
+                     }
                   }
                }
             }
+            if (prof) d_cmdup = (uint64_t)(os_time_get_nano() - t_a);
          }
-         if (prof) d_cmdup = (uint64_t)(os_time_get_nano() - t_a);
       }
 #endif
 
 #ifdef __APPLE__
-      if (prof) t_a = os_time_get_nano();
+      if (!is_wsi_blit) {
+         if (prof) t_a = os_time_get_nano();
 #endif
       uint64_t upload_time_point;
       result = nvk_upload_queue_flush(dev, &dev->upload, &upload_time_point);
 #ifdef __APPLE__
-      if (prof) d_upflush = (uint64_t)(os_time_get_nano() - t_a);
+         if (prof) d_upflush = (uint64_t)(os_time_get_nano() - t_a);
 #endif
       if (result != VK_SUCCESS)
          return result;
@@ -615,6 +619,9 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
          if (result != VK_SUCCESS)
             return result;
       }
+#ifdef __APPLE__
+      }
+#endif
    }
 
 #ifdef __APPLE__

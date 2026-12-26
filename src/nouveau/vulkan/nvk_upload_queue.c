@@ -154,6 +154,7 @@ nvk_upload_queue_flush_locked(struct nvk_device *dev,
                 nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
    queue->last_launch_dma_dw = NULL;
    queue->last_launch_dma_val = 0;
+   queue->disjoint_unflushed_B = 0;
    queue->shadow_disjoint_batch = false;
    nvk_upload_queue_reset_hazards(queue);
 
@@ -224,6 +225,24 @@ nvk_upload_queue_sync(struct nvk_device *dev,
    simple_mtx_unlock(&queue->mutex);
 
    return result;
+}
+
+static uint32_t
+nvk_shadow_kick_bytes(void)
+{
+   static int32_t s_kick_B = -1;
+   if (unlikely(s_kick_B < 0)) {
+      const char *v = getenv("NVK_SHADOW_KICK_KB");
+      if (v && v[0] != '\0') {
+         char *end = NULL;
+         unsigned long kb = strtoul(v, &end, 10);
+         s_kick_B = (end != v) ? (int32_t)MIN2(kb << 10, (unsigned long)(16U << 20))
+                               : 0;
+      } else {
+         s_kick_B = 0;
+      }
+   }
+   return (uint32_t)s_kick_B;
 }
 
 static VkResult
@@ -313,6 +332,19 @@ nvk_upload_queue_upload_locked(struct nvk_device *dev,
       dst_addr += data_size;
       src += data_size;
       size -= data_size;
+
+      if (disjoint) {
+         queue->disjoint_unflushed_B += data_size;
+         const uint32_t kick_B = nvk_shadow_kick_bytes();
+         if (kick_B > 0 && queue->disjoint_unflushed_B >= kick_B) {
+            result = nvk_upload_queue_flush_locked(dev, queue, NULL);
+            if (result != VK_SUCCESS)
+               return result;
+            queue->dirty_all = true;
+            queue->shadow_disjoint_batch = true;
+            first_need_sync = queue->disable_pipeline;
+         }
+      }
    }
 
    return VK_SUCCESS;

@@ -863,9 +863,11 @@ nvk_image_can_compress(const struct nvk_physical_device *pdev,
       return false;
 
    /* In similar vein, we currently don't do multiplanar dedicated allocations
-    * so we can't do compression for multi-plane YCbCr images.
+    * so we can't do compression for multi-plane YCbCr images. Blackwell
+    * separate depth/stencil uses a single dedicated allocation with identical
+    * compressible PTE kind across both planes, so allow compression there.
     */
-   if (image->plane_count > 1)
+   if (image->plane_count > 1 && !(image->separate_zs && !image->disjoint))
       return false;
 
    /* The API for VK_EXT_image_drm_format_modifier requires that we report the

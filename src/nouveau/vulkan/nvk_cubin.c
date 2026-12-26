@@ -14,6 +14,189 @@
 
 #include "util/u_process.h"
 
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#include <errno.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static bool
+nvk_mkdir_p(const char *path)
+{
+   char tmp[2048];
+   size_t len = strlen(path);
+   if (len == 0 || len >= sizeof(tmp))
+      return false;
+   memcpy(tmp, path, len + 1);
+   if (len > 1 && tmp[len - 1] == '/')
+      tmp[len - 1] = '\0';
+   for (char *p = tmp + 1; *p; p++) {
+      if (*p == '/') {
+         *p = '\0';
+         if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+            return false;
+         *p = '/';
+      }
+   }
+   return mkdir(tmp, 0755) == 0 || errno == EEXIST;
+}
+
+static bool
+nvk_read_file_alloc(const char *path, size_t max_bytes,
+                    uint8_t **out_buf, size_t *out_size)
+{
+   struct stat st;
+   if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+       st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)max_bytes)
+      return false;
+   size_t sz = (size_t)st.st_size;
+   FILE *fp = fopen(path, "rb");
+   if (!fp)
+      return false;
+   uint8_t *buf = malloc(sz);
+   if (!buf) {
+      fclose(fp);
+      return false;
+   }
+   size_t nread = fread(buf, 1, sz, fp);
+   fclose(fp);
+   if (nread != sz) {
+      free(buf);
+      return false;
+   }
+   *out_buf = buf;
+   *out_size = sz;
+   return true;
+}
+
+static bool
+nvk_cubin_jit_ptx(uint32_t target_sm, const void *ptx_data, size_t ptx_size,
+                  uint8_t **out_buf, size_t *out_size)
+{
+   static uint32_t s_jit_seq = 0;
+
+   if (!ptx_data || ptx_size == 0)
+      return false;
+
+   uint8_t sm_le[4] = {
+      (uint8_t)(target_sm & 0xFFU),
+      (uint8_t)((target_sm >> 8) & 0xFFU),
+      (uint8_t)((target_sm >> 16) & 0xFFU),
+      (uint8_t)((target_sm >> 24) & 0xFFU),
+   };
+   uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+   CC_SHA256_CTX ctx;
+   CC_SHA256_Init(&ctx);
+   CC_SHA256_Update(&ctx, sm_le, sizeof(sm_le));
+   CC_SHA256_Update(&ctx, ptx_data, (CC_LONG)ptx_size);
+   CC_SHA256_Final(digest, &ctx);
+
+   char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+   static const char lut[] = "0123456789abcdef";
+   for (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+      hex[i * 2] = lut[(digest[i] >> 4) & 0x0FU];
+      hex[i * 2 + 1] = lut[digest[i] & 0x0FU];
+   }
+   hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+
+   const char *base_dir = getenv("NVK_CUBIN_CACHE_DIR");
+   char default_base[1024];
+   if (!base_dir || !base_dir[0]) {
+      const char *home = getenv("HOME");
+      if (!home || !home[0])
+         return false;
+      snprintf(default_base, sizeof(default_base), "%s/.cache/mesa_shader_cache", home);
+      base_dir = default_base;
+   }
+
+   char cache_dir[1536];
+   int dn = snprintf(cache_dir, sizeof(cache_dir), "%s/nvk_cubin_sm%u",
+                     base_dir, target_sm);
+   if (dn <= 0 || (size_t)dn >= sizeof(cache_dir))
+      return false;
+
+   char final_path[2048];
+   int fn = snprintf(final_path, sizeof(final_path), "%s/%s.cubin",
+                     cache_dir, hex);
+   if (fn <= 0 || (size_t)fn >= sizeof(final_path))
+      return false;
+
+   const size_t max_cubin = 64ULL << 20;
+   if (nvk_read_file_alloc(final_path, max_cubin, out_buf, out_size))
+      return true;
+
+   const char *jit_cmd = getenv("NVK_PTXJIT_CMD");
+   if (!jit_cmd || !jit_cmd[0]) {
+      fprintf(stderr,
+              "[nvk-cubin] No cached sm_%u cubin (%s) and NVK_PTXJIT_CMD is unset\n",
+              target_sm, final_path);
+      return false;
+   }
+
+   if (!nvk_mkdir_p(cache_dir)) {
+      fprintf(stderr, "[nvk-cubin] Failed to create cache dir: %s\n", cache_dir);
+      return false;
+   }
+
+   uint32_t seq = __atomic_fetch_add(&s_jit_seq, 1U, __ATOMIC_RELAXED);
+   pid_t me = getpid();
+   char tmp_ptx[2048], tmp_cubin[2048], sm_arg[32];
+   snprintf(tmp_ptx, sizeof(tmp_ptx), "%s/.tmp.%ld.%u.ptx", cache_dir, (long)me, seq);
+   snprintf(tmp_cubin, sizeof(tmp_cubin), "%s/.tmp.%ld.%u.cubin", cache_dir, (long)me, seq);
+   snprintf(sm_arg, sizeof(sm_arg), "sm_%u", target_sm);
+
+   FILE *pf = fopen(tmp_ptx, "wb");
+   if (!pf)
+      return false;
+   bool wrote = (fwrite(ptx_data, 1, ptx_size, pf) == ptx_size);
+   if (fclose(pf) != 0)
+      wrote = false;
+   if (!wrote) {
+      unlink(tmp_ptx);
+      return false;
+   }
+
+   char *argv[5] = {
+      (char *)jit_cmd,
+      sm_arg,
+      tmp_ptx,
+      tmp_cubin,
+      NULL,
+   };
+   pid_t child = -1;
+   int src = posix_spawn(&child, jit_cmd, NULL, NULL, argv, environ);
+   int status = -1;
+   if (src == 0) {
+      while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+   }
+   unlink(tmp_ptx);
+
+   if (src != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      fprintf(stderr, "[nvk-cubin] PTX JIT failed (cmd=%s sm=%s spawn=%d status=0x%x)\n",
+              jit_cmd, sm_arg, src, status);
+      unlink(tmp_cubin);
+      return false;
+   }
+
+   if (!nvk_read_file_alloc(tmp_cubin, max_cubin, out_buf, out_size)) {
+      unlink(tmp_cubin);
+      return false;
+   }
+
+   if (rename(tmp_cubin, final_path) != 0)
+      unlink(tmp_cubin);
+
+   fprintf(stderr, "[nvk-cubin] JIT compiled sm_%u cubin (%zu B) -> %s\n",
+           target_sm, *out_size, final_path);
+   return true;
+}
+#endif
+
 static void
 nvk_cubin_dump(const char *extension, const void *data, size_t size)
 {
@@ -56,8 +239,21 @@ nvk_cubin_module_init(struct nvk_device *dev, struct nvk_cubin_module *module,
 
       if (!nv_fatbin_get_bytecode(&module->fatbin, pdev->info.sm,
                                   backwards_compat, &data, &size)) {
-         return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                         "Fatbin does not have compatible bytecode");
+#ifdef __APPLE__
+         const void *ptx_data = NULL;
+         size_t ptx_size = 0;
+         uint32_t ptx_sm = 0;
+         if (nv_fatbin_get_ptx(&module->fatbin, pdev->info.sm,
+                               &ptx_data, &ptx_size, &ptx_sm) &&
+             nvk_cubin_jit_ptx(pdev->info.sm, ptx_data, ptx_size,
+                               &module->jit_cubin_buf, &size)) {
+            data = module->jit_cubin_buf;
+         } else
+#endif
+         {
+            return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                             "Fatbin does not have compatible bytecode");
+         }
       }
    } else {
       /* Must be a cubin. */
@@ -96,6 +292,10 @@ nvk_cubin_module_destroy(struct nvk_device *dev,
       nv_cubin_module_fini(module->info);
       vk_free2(&dev->vk.alloc, pAllocator, module->info);
    }
+   if (module->jit_cubin_buf) {
+      free(module->jit_cubin_buf);
+      module->jit_cubin_buf = NULL;
+   }
    if (module->has_fatbin) {
       nv_fatbin_finish(&module->fatbin);
       module->has_fatbin = false;
@@ -112,6 +312,9 @@ nvk_CreateCuModuleNVX(VkDevice _device,
    VK_FROM_HANDLE(nvk_device, dev, _device);
    struct nvk_cubin_module *module;
    VkResult result;
+
+   if (!pCreateInfo || !pCreateInfo->pData || pCreateInfo->dataSize == 0)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
 
    module = vk_object_zalloc(&dev->vk, pAllocator, sizeof(*module),
                              VK_OBJECT_TYPE_CU_MODULE_NVX);
@@ -275,7 +478,7 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
    struct nvk_cubin_root_descriptor *root = NULL;
    const void *param_buffer = NULL;
    const uint32_t *param_buffer_size = NULL;
-   if (pLaunchInfo->extraCount) {
+   if (pLaunchInfo->extraCount && pLaunchInfo->pExtras) {
       /* pLaunchInfo->extraCount is erroneous, pExtras is not extraCount sized.
        * It's a stream of options. Just use extraCount to key off presence. */
       const void *const *extra = pLaunchInfo->pExtras;
@@ -284,8 +487,7 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
          if (*extra == CU_LAUNCH_PARAM_BUFFER_POINTER) {
             extra++;
             param_buffer = *extra;
-         }
-         if (*extra == CU_LAUNCH_PARAM_BUFFER_SIZE) {
+         } else if (*extra == CU_LAUNCH_PARAM_BUFFER_SIZE) {
             extra++;
             param_buffer_size = *extra;
          }
@@ -295,17 +497,22 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
 
    size_t needed_root = MAX2(sizeof(struct nvk_cubin_root_descriptor),
                              function_info->params_offset + function_info->params_size);
+   size_t param_buf_off0 = function_info->params_offset;
    if (param_buffer && param_buffer_size) {
       const struct nv_cubin_function_param_info *p0 =
          nv_cubin_function_get_param_info(function_info, 0);
-      size_t off0 = function_info->params_offset + (p0 ? p0->offset : 0);
-      needed_root = MAX2(needed_root, off0 + (size_t)(*param_buffer_size));
+      param_buf_off0 = function_info->params_offset + (p0 ? p0->offset : 0);
+      needed_root = MAX2(needed_root, param_buf_off0 + (size_t)(*param_buffer_size));
    }
    const size_t root_size = align(needed_root, 0x100);
    if (root_size <= 4096) {
       root = &stack_root;
    } else {
       root = malloc(root_size);
+      if (!root) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
    }
    memset(root, 0, root_size);
    root->block_dim[0] = pLaunchInfo->blockDimX;
@@ -318,16 +525,11 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
    if (param_buffer && param_buffer_size) {
       /* CU_LAUNCH_PARAM_BUFFER_POINTER contains ALL parameters. */
       assert(pLaunchInfo->paramCount == 0);
-
-      const struct nv_cubin_function_param_info *param_info =
-         nv_cubin_function_get_param_info(function_info, 0);
-      assert(param_info != NULL);
-
-      const size_t param_offset =
-         function_info->params_offset + param_info->offset;
-
-      void *param_root_dst = ((uint8_t *)root) + param_offset;
-      memcpy(param_root_dst, param_buffer, *param_buffer_size);
+      if (*param_buffer_size > 0 &&
+          param_buf_off0 + (size_t)(*param_buffer_size) <= root_size) {
+         void *param_root_dst = ((uint8_t *)root) + param_buf_off0;
+         memcpy(param_root_dst, param_buffer, *param_buffer_size);
+      }
    } else {
       for (uint32_t i = 0; i < pLaunchInfo->paramCount; i++) {
          const void *param_data = pLaunchInfo->pParams[i];
@@ -335,9 +537,13 @@ nvk_CmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer,
          const struct nv_cubin_function_param_info *param_info =
             nv_cubin_function_get_param_info(function_info, i);
          assert(param_info != NULL);
+         if (!param_info || !param_data)
+            continue;
 
          const size_t param_offset =
             function_info->params_offset + param_info->offset;
+         if (param_offset + param_info->size > root_size)
+            continue;
 
          void *param_root_dst = ((uint8_t *)root) + param_offset;
          memcpy(param_root_dst, param_data, param_info->size);

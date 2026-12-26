@@ -14,9 +14,11 @@ alloc_heap_addr(struct nvkmd_nvgpu_dev *dev,
                 struct vk_object_base *log_obj,
                 enum nvkmd_va_flags flags,
                 uint64_t size_B, uint64_t align_B,
-                uint64_t fixed_addr, uint64_t *addr_out)
+                uint64_t fixed_addr, uint64_t *addr_out,
+                bool *from_small_out)
 {
    VkResult result = VK_SUCCESS;
+   *from_small_out = false;
    simple_mtx_lock(&dev->domain->heap_mutex);
 
    if (flags & NVKMD_VA_ALLOC_FIXED) {
@@ -43,10 +45,17 @@ alloc_heap_addr(struct nvkmd_nvgpu_dev *dev,
          result = vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
    } else {
-      *addr_out = util_vma_heap_alloc(&dev->domain->heap, size_B, align_B);
+      if (size_B < 65536ULL) {
+         *addr_out = util_vma_heap_alloc(&dev->domain->small_heap, size_B, align_B);
+         if (*addr_out != 0)
+            *from_small_out = true;
+      }
       if (*addr_out == 0) {
-         fprintf(stderr, "[nvk-va] main heap OOM (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
-         result = vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         *addr_out = util_vma_heap_alloc(&dev->domain->heap, size_B, align_B);
+         if (*addr_out == 0) {
+            fprintf(stderr, "[nvk-va] main heap OOM (size=%" PRIu64 " align=%" PRIu64 ")\n", size_B, align_B);
+            result = vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
       }
    }
 
@@ -57,11 +66,14 @@ alloc_heap_addr(struct nvkmd_nvgpu_dev *dev,
 static void
 free_heap_addr(struct nvkmd_nvgpu_dev *dev,
                enum nvkmd_va_flags flags,
+               bool from_small_heap,
                uint64_t addr, uint64_t size_B)
 {
    simple_mtx_lock(&dev->domain->heap_mutex);
    if (flags & NVKMD_VA_REPLAY)
       util_vma_heap_free(&dev->domain->replay_heap, addr, size_B);
+   else if (from_small_heap)
+      util_vma_heap_free(&dev->domain->small_heap, addr, size_B);
    else
       util_vma_heap_free(&dev->domain->heap, addr, size_B);
    simple_mtx_unlock(&dev->domain->heap_mutex);
@@ -86,10 +98,18 @@ nvkmd_nvgpu_alloc_va(struct nvkmd_dev *_dev,
    align_B = MAX2(align_B, min_align_B);
    size_B = align64(size_B, align_B);
 
+   if (!(flags & (NVKMD_VA_ALLOC_FIXED | NVKMD_VA_REPLAY))) {
+      if (size_B >= (2ULL << 20))
+         align_B = MAX2(align_B, 2ULL << 20);
+      else if (size_B >= 65536ULL)
+         align_B = MAX2(align_B, 65536ULL);
+   }
+
    assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));
 
+   bool from_small = false;
    result = alloc_heap_addr(dev, log_obj, flags, size_B, align_B,
-                            fixed_addr, &va->base.addr);
+                            fixed_addr, &va->base.addr, &from_small);
    if (result != VK_SUCCESS) {
       FREE(va);
       return result;
@@ -98,7 +118,7 @@ nvkmd_nvgpu_alloc_va(struct nvkmd_dev *_dev,
    if (flags & NVKMD_VA_SPARSE) {
       if (nvgpu_vk_va_unbind(dev->nvgpu, va->base.addr, size_B,
                              true /* sparse */, true /* tlb */) != 0) {
-         free_heap_addr(dev, flags, va->base.addr, size_B);
+         free_heap_addr(dev, flags, from_small, va->base.addr, size_B);
          FREE(va);
          return vk_error(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
@@ -109,6 +129,7 @@ nvkmd_nvgpu_alloc_va(struct nvkmd_dev *_dev,
    va->base.flags = flags;
    va->base.pte_kind = pte_kind;
    va->base.size_B = size_B;
+   va->from_small_heap = from_small;
 
    *va_out = &va->base;
    return VK_SUCCESS;
@@ -122,7 +143,8 @@ nvkmd_nvgpu_va_free(struct nvkmd_va *_va)
 
    nvgpu_vk_va_unbind(dev->nvgpu, va->base.addr, va->base.size_B,
                       false /* invalid */, true /* tlb */);
-   free_heap_addr(dev, va->base.flags, va->base.addr, va->base.size_B);
+   free_heap_addr(dev, va->base.flags, va->from_small_heap,
+                  va->base.addr, va->base.size_B);
    FREE(va);
 }
 

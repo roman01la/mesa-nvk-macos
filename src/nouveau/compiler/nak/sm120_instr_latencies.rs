@@ -481,6 +481,36 @@ impl SM120Latency {
         }
     }
 
+    // Hardware RAW latencies verified on live GB205 (RTX 5070, sm_120) silicon
+    // via single-warp (1x32) + 4-phase + 768-warp (48x512) chained SASS probes:
+    //
+    //   GPR:
+    //     Fma -> Fma = 4, Alu -> Alu = 4, Fma <-> Alu = 5, Fp16 -> Fp16 = 4,
+    //     Fp16Alu -> Fp16Alu = 4, Alu/Fma <-> Fp16 = 5, Disp64 -> Alu/Fma = 6,
+    //     ImadWide (Dl/Dh/Ab/Cl/Ch) <= SM100, Coupled -> Decoupled = 4,
+    //     Coupled -> DecoupledAgu = 5, Decoupled+bar -> any = 1.
+    //     EXCEPTION (+1 required): Dualalu (MOV/SEL/FMNMX/IMNMX/FSET/FSETP/
+    //     ISETP/VOTE/CS2R.32) dynamically steers across FMA/ALU pipes under
+    //     multi-warp occupancy, so Dualalu <-> Dualalu and Dualalu <-> Alu
+    //     fail at delay=4 and require delay=5 (same as Fma <-> Dualalu = 5).
+    //     Hmma (+9) and Imma (+7) adjustments are preserved via latency_adjust.
+    //
+    //   UGPR:
+    //     All measured pairs <= SM100 (Udp->Udp = 4, Udp->Coupled = 6,
+    //     Udp->Umov = 6, Udp->Dec = 8, Udp->ToUr = 8, Umov->Dec = 2,
+    //     R2Ur->* = 8..12, Voteu->* = 1, ToUr+bar->* = 1). No +1 needed.
+    //
+    //   Pred:
+    //     Coupled -> Coupled (PLOP3/IADD3 -> PLOP3/IADD3X) = 4,
+    //     Fp16 -> Coupled/Dualalu/Fp16 <= 5, all -> Guard/DispDualAlu/Dec = 13,
+    //     Decoupled+bar -> any = 1.
+    //     EXCEPTION (+1 required): Dualalu/DispDualAlu (ISETP/FSETP/SEL/FMNMX/
+    //     IMNMX/VOTE) <-> Dualalu/Coupled fail at delay=4 and require delay=5.
+    //
+    //   UPred:
+    //     All measured pairs <= SM100 (Udp->Udp = 4, Udp->Coupled = 4,
+    //     Udp->BraJmp = 8, Udp->UGuard/UldcMma = 10, Voteu->Udp = 1,
+    //     Voteu->BraJmp = 1, Voteu->UGuard = 5). No +1 needed.
     pub fn raw(
         write: &Op,
         dst_idx: usize,
@@ -499,13 +529,20 @@ impl SM120Latency {
                     None => RegLatencySM100::RedirectedFp64,
                 };
 
+                let dualalu_adjust = match (write_latency, read_latency) {
+                    (RegLatencySM100::Dualalu, RegLatencySM100::Dualalu)
+                    | (RegLatencySM100::Dualalu, RegLatencySM100::Alu)
+                    | (RegLatencySM100::Alu, RegLatencySM100::Dualalu) => 1,
+                    _ => 0,
+                };
+
                 RegLatencySM100::raw(write_latency, read_latency, false)
                     + max(
                         max(
                             Self::latency_adjust(write_latency),
                             Self::latency_adjust(read_latency),
                         ),
-                        1,
+                        dualalu_adjust,
                     )
             }
             RegFile::UGPR => {
@@ -514,7 +551,7 @@ impl SM120Latency {
                     Some(op) => op_ureg_latency(op, true, src_idx),
                     None => UregLatencySM100::Uldc,
                 };
-                UregLatencySM100::raw(write_latency, read_latency, false) + 1
+                UregLatencySM100::raw(write_latency, read_latency, false)
             }
             RegFile::Pred => {
                 let write_latency = op_pred_latency(write);
@@ -522,7 +559,25 @@ impl SM120Latency {
                     Some(op) => op_pred_latency(op),
                     None => PredLatencySM100::RedirectedFp64,
                 };
-                PredLatencySM100::raw(write_latency, read_latency, false) + 1
+
+                let dualalu_adjust = match (write_latency, read_latency) {
+                    (
+                        PredLatencySM100::Dualalu
+                        | PredLatencySM100::DispDualAlu
+                        | PredLatencySM100::DispAlu,
+                        PredLatencySM100::Coupled
+                        | PredLatencySM100::Dualalu
+                        | PredLatencySM100::R2P,
+                    )
+                    | (
+                        PredLatencySM100::Coupled | PredLatencySM100::R2P,
+                        PredLatencySM100::Dualalu,
+                    ) => 1,
+                    _ => 0,
+                };
+
+                PredLatencySM100::raw(write_latency, read_latency, false)
+                    + dualalu_adjust
             }
             RegFile::UPred => {
                 let write_latency = op_upred_latency(write);
@@ -530,7 +585,7 @@ impl SM120Latency {
                     Some(op) => op_upred_latency(op),
                     None => UpredLatencySM100::UGuard,
                 };
-                UpredLatencySM100::raw(write_latency, read_latency, false) + 1
+                UpredLatencySM100::raw(write_latency, read_latency, false)
             }
             RegFile::Bar => 0, // Barriers have a HW scoreboard
             _ => panic!("Not a register"),

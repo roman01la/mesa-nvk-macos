@@ -98,6 +98,13 @@ lower_all_ldcx_to_global_intrin(nir_builder *b, nir_intrinsic_instr *load,
    return true;
 }
 
+struct ldcx_hoist_budget {
+   unsigned used_ugprs;
+   unsigned hoisted_ugprs;
+   unsigned used_limit;
+   unsigned hoist_limit;
+};
+
 struct non_uniform_section {
    nir_block *pred;
    nir_block *succ;
@@ -220,13 +227,21 @@ hoist_def(nir_def *def, nir_block *target)
 }
 
 static bool
-try_hoist_ldcx_handles_block(nir_block *block, struct non_uniform_section *nus)
+try_hoist_ldcx_handles_block(nir_block *block, struct non_uniform_section *nus,
+                             struct ldcx_hoist_budget *budget,
+                             const struct nak_compiler *nak)
 {
    bool progress = false;
 
    nir_foreach_instr_safe(instr, block) {
       switch (instr->type) {
       case nir_instr_type_alu: {
+         /* Blackwell+ cannot fold cbufs directly into ALU sources, so we do
+          * not rematerialize ldcx_nv into divergent blocks for ALU uses.
+          */
+         if (nak->sm >= 100)
+            break;
+
          /* ALU instructions may directly consume cbuf values so mark
           * any ldcx_nv sources as also used.
           */
@@ -258,10 +273,38 @@ try_hoist_ldcx_handles_block(nir_block *block, struct non_uniform_section *nus)
 
       case nir_instr_type_intrinsic: {
          nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-         if (load->intrinsic != nir_intrinsic_ldcx_nv)
+         if (load->intrinsic != nir_intrinsic_ldcx_nv &&
+             load->intrinsic != nir_intrinsic_ldc_nv)
             break;
 
          if (nir_intrinsic_access(load) & ACCESS_NON_UNIFORM)
+            break;
+
+         /* On Blackwell+ (sm >= 100), ALU instructions cannot consume cbufs
+          * directly, so leaving convergent cbuf loads inside a divergent
+          * section demotes them to warp LDC.32/64 (eating GPRs and splitting
+          * 128-bit LDCU loads). Hoist convergent, hardware-bounds-checked
+          * cbuf loads into the dominating uniform block within a conservative
+          * UGPR budget so they emit LDCU.128 into Blackwell's 80 UGPRs.
+          */
+         if (nak->sm >= 100 && !load->def.divergent) {
+            unsigned dwords =
+               DIV_ROUND_UP(load->def.num_components * load->def.bit_size, 32);
+            bool src0_ok = load->intrinsic == nir_intrinsic_ldc_nv
+               ? nir_src_is_const(load->src[0])
+               : !load->src[0].ssa->divergent;
+            if (src0_ok &&
+                budget->used_ugprs + dwords <= budget->used_limit &&
+                budget->hoisted_ugprs + dwords <= budget->hoist_limit &&
+                can_hoist_def(&load->def, nus->pred)) {
+               progress |= hoist_def(&load->def, nus->pred);
+               budget->used_ugprs += dwords;
+               budget->hoisted_ugprs += dwords;
+               break;
+            }
+         }
+
+         if (load->intrinsic != nir_intrinsic_ldcx_nv)
             break;
 
          nir_def *handle = load->src[0].ssa;
@@ -403,10 +446,11 @@ lower_ldcx_block(nir_builder *b, nir_block *block,
       switch (instr->type) {
       case nir_instr_type_alu: {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (nus != NULL) {
+         if (nus != NULL && nak->sm < 100) {
             /* In non-uniform control-flow, NAK can't copy-prop cbuf values
              * across blocks.  Re-materialize cbufs that are used by ALU
-             * instructions in the same block.
+             * instructions in the same block (pre-Blackwell only, where ALU
+             * instructions can consume cbufs directly).
              */
             for (uint8_t i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
                progress |= try_remat_ldcx_alu_use(b, alu, i, nus);
@@ -456,6 +500,7 @@ lower_ldcx_block(nir_builder *b, nir_block *block,
 static bool
 lower_non_uniform_cf_node(nir_builder *b, nir_cf_node *node,
                           nir_block *pred, nir_block *succ,
+                          struct ldcx_hoist_budget *budget,
                           const struct nak_compiler *nak)
 {
    bool progress = false;
@@ -465,7 +510,7 @@ lower_non_uniform_cf_node(nir_builder *b, nir_cf_node *node,
 
    /* This also marks any uniform handles it finds as live */
    nir_foreach_block_in_cf_node(block, node)
-      progress |= try_hoist_ldcx_handles_block(block, &nus);
+      progress |= try_hoist_ldcx_handles_block(block, &nus, budget, nak);
 
    progress |= sort_and_mark_live_handles(b, &nus, nak);
 
@@ -479,6 +524,7 @@ lower_non_uniform_cf_node(nir_builder *b, nir_cf_node *node,
 
 static bool
 lower_cf_list(nir_builder *b, struct exec_list *cf_list,
+              struct ldcx_hoist_budget *budget,
               const struct nak_compiler *nak)
 {
    bool progress = false;
@@ -495,10 +541,11 @@ lower_cf_list(nir_builder *b, struct exec_list *cf_list,
          nir_if *nif = nir_cf_node_as_if(node);
          if (nir_src_is_divergent(&nif->condition)) {
             nir_block *succ = nir_cf_node_as_block(nir_cf_node_next(node));
-            progress |= lower_non_uniform_cf_node(b, node, block, succ, nak);
+            progress |= lower_non_uniform_cf_node(b, node, block, succ,
+                                                  budget, nak);
          } else {
-            progress |= lower_cf_list(b, &nif->then_list, nak);
-            progress |= lower_cf_list(b, &nif->else_list, nak);
+            progress |= lower_cf_list(b, &nif->then_list, budget, nak);
+            progress |= lower_cf_list(b, &nif->else_list, budget, nak);
          }
          break;
       }
@@ -507,10 +554,11 @@ lower_cf_list(nir_builder *b, struct exec_list *cf_list,
          nir_loop *loop = nir_cf_node_as_loop(node);
          if (nir_loop_is_divergent(loop)) {
             nir_block *succ = nir_cf_node_as_block(nir_cf_node_next(node));
-            progress |= lower_non_uniform_cf_node(b, node, block, succ, nak);
+            progress |= lower_non_uniform_cf_node(b, node, block, succ,
+                                                  budget, nak);
          } else {
-            progress |= lower_cf_list(b, &loop->body, nak);
-            progress |= lower_cf_list(b, &loop->continue_list, nak);
+            progress |= lower_cf_list(b, &loop->body, budget, nak);
+            progress |= lower_cf_list(b, &loop->continue_list, budget, nak);
          }
          break;
       }
@@ -521,6 +569,51 @@ lower_cf_list(nir_builder *b, struct exec_list *cf_list,
    }
 
    return progress;
+}
+
+static unsigned
+calc_initial_used_ugprs(nir_function_impl *impl, bool *has_ttu_out)
+{
+   unsigned used = 0;
+   bool has_ttu = false;
+   struct hash_table *seen_handles = _mesa_pointer_hash_table_create(NULL);
+
+   nir_foreach_block(block, impl) {
+      bool uniform_block = !nak_block_is_divergent(block);
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (intrin->intrinsic == nir_intrinsic_ttuopen_nv ||
+             intrin->intrinsic == nir_intrinsic_ttugo_nv) {
+            has_ttu = true;
+            continue;
+         }
+         if (!uniform_block)
+            continue;
+         if (intrin->intrinsic != nir_intrinsic_ldc_nv &&
+             intrin->intrinsic != nir_intrinsic_ldcx_nv)
+            continue;
+         if (!intrin->def.divergent) {
+            used += DIV_ROUND_UP(
+               intrin->def.num_components * intrin->def.bit_size, 32);
+         }
+         if (intrin->intrinsic == nir_intrinsic_ldcx_nv &&
+             !(nir_intrinsic_access(intrin) & ACCESS_NON_UNIFORM)) {
+            nir_def *handle = intrin->src[0].ssa;
+            if (!handle->divergent &&
+                _mesa_hash_table_search(seen_handles, handle) == NULL) {
+               _mesa_hash_table_insert(seen_handles, handle, handle);
+               used += 2;
+            }
+         }
+      }
+   }
+
+   _mesa_hash_table_destroy(seen_handles, NULL);
+   if (has_ttu_out)
+      *has_ttu_out = has_ttu;
+   return used;
 }
 
 bool
@@ -540,6 +633,15 @@ nak_nir_lower_non_uniform_ldcx(nir_shader *nir,
    /* We use block indices to determine when something is a predecessor */
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_divergence);
 
-   bool progress = lower_cf_list(&b, &impl->body, nak);
+   bool has_ttu = false;
+   unsigned initial_used =
+      (nak->sm >= 100) ? calc_initial_used_ugprs(impl, &has_ttu) : 0u;
+   struct ldcx_hoist_budget budget = {
+      .used_ugprs = initial_used,
+      .hoisted_ugprs = 0u,
+      .used_limit = has_ttu ? 48u : 96u,
+      .hoist_limit = has_ttu ? 24u : 48u,
+   };
+   bool progress = lower_cf_list(&b, &impl->body, &budget, nak);
    return nir_progress(progress, impl, nir_metadata_none);
 }

@@ -39,6 +39,9 @@ struct nvkmd_nvgpu_domain {
    NVGPUContext *ctx;
    uint32_t refs;
    simple_mtx_t heap_mutex;
+   struct util_vma_heap small_heap;
+   uint64_t small_start;
+   uint64_t small_end;
    struct util_vma_heap heap;
    struct util_vma_heap replay_heap;
    uint64_t replay_start;
@@ -121,6 +124,7 @@ NVKMD_DECL_SUBCLASS(mem, nvgpu);
 
 struct nvkmd_nvgpu_va {
    struct nvkmd_va base;
+   bool from_small_heap;
 };
 
 NVKMD_DECL_SUBCLASS(va, nvgpu);

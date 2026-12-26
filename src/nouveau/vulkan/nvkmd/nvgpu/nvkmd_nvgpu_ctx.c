@@ -178,38 +178,56 @@ nvkmd_nvgpu_bind_exec_batch(struct nvkmd_nvgpu_dev *dev,
       }
    }
 
-   /* 2. Apply all MMU v3 page table bind/unbind ops + single TLB invalidate */
+   /* 2. Coalesce contiguous MMU v3 page table bind/unbind ops + single TLB invalidate */
    VkResult result = VK_SUCCESS;
-   for (uint32_t i = 0; i < bind_count; i++) {
+   const bool defer_tlb = (signal_count == 0);
+   for (uint32_t i = 0; i < bind_count; ) {
       const struct nvkmd_ctx_bind *b = &binds[i];
       struct nvkmd_nvgpu_va *va = nvkmd_nvgpu_va(b->va);
+      const uint64_t va_off = b->va_offset_B;
+      const uint64_t mem_off = b->mem_offset_B;
+      uint64_t range = b->range_B;
+      uint32_t j = i + 1;
+      while (j < bind_count &&
+             binds[j].op == b->op &&
+             binds[j].va == b->va &&
+             binds[j].va_offset_B == va_off + range &&
+             (b->op != NVKMD_BIND_OP_BIND ||
+              (binds[j].mem == b->mem &&
+               binds[j].mem_offset_B == mem_off + range))) {
+         range += binds[j].range_B;
+         j++;
+      }
+      const bool inv_this = defer_tlb && (j == bind_count);
       if (b->op == NVKMD_BIND_OP_BIND) {
          struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(b->mem);
          if (nvgpu_vk_va_bind_mode(dev->nvgpu,
-                                   va->base.addr + b->va_offset_B,
-                                   mem->phys_or_iova + b->mem_offset_B,
-                                   b->range_B,
+                                   va->base.addr + va_off,
+                                   mem->phys_or_iova + mem_off,
+                                   range,
                                    mem->is_gart,
                                    mem->gart_cache_mode,
                                    va->base.pte_kind,
-                                   false) != 0) {
+                                   inv_this) != 0) {
             result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
             break;
          }
       } else {
          const bool sparse = (va->base.flags & NVKMD_VA_SPARSE) != 0;
          if (nvgpu_vk_va_unbind(dev->nvgpu,
-                                va->base.addr + b->va_offset_B,
-                                b->range_B,
+                                va->base.addr + va_off,
+                                range,
                                 sparse,
-                                false) != 0) {
+                                inv_this) != 0) {
             result = VK_ERROR_UNKNOWN;
             break;
          }
       }
+      i = j;
    }
    if (bind_count > 0) {
-      nvgpu_vk_tlb_invalidate(dev->nvgpu);
+      if (!defer_tlb)
+         nvgpu_vk_tlb_invalidate(dev->nvgpu);
       if (nvgpu_vk_flush_binds(dev->nvgpu) != 0 && result == VK_SUCCESS)
          result = VK_ERROR_DEVICE_LOST;
    }

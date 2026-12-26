@@ -18,16 +18,24 @@ enum CopySrcKey {
     Zero,
     Imm32(u32),
     CBufBinding(u8, u16),
+    CBufBindless([SSAValue; 2], u16),
     SSA(SSAValue),
 }
 
 impl CopySrcKey {
-    fn sort_key(&self) -> (u8, u32, u32) {
+    fn sort_key(&self) -> (u8, u32, u32, u32) {
         match *self {
-            CopySrcKey::Zero => (0, 0, 0),
-            CopySrcKey::Imm32(v) => (1, v, 0),
-            CopySrcKey::CBufBinding(idx, off) => (2, idx.into(), off.into()),
-            CopySrcKey::SSA(ssa) => (3, u8::from(ssa.file()).into(), ssa.idx()),
+            CopySrcKey::Zero => (0, 0, 0, 0),
+            CopySrcKey::Imm32(v) => (1, v, 0, 0),
+            CopySrcKey::CBufBinding(idx, off) => {
+                (2, idx.into(), off.into(), 0)
+            }
+            CopySrcKey::CBufBindless(handle, off) => {
+                (3, handle[0].idx(), handle[1].idx(), off.into())
+            }
+            CopySrcKey::SSA(ssa) => {
+                (4, u8::from(ssa.file()).into(), ssa.idx(), 0)
+            }
         }
     }
 
@@ -40,9 +48,21 @@ impl CopySrcKey {
                 offset,
             })
             .into(),
+            CopySrcKey::CBufBindless(handle, offset) => SrcRef::CBuf(CBufRef {
+                buf: CBuf::BindlessSSA(handle),
+                offset,
+            })
+            .into(),
             CopySrcKey::SSA(ssa) => ssa.into(),
         }
     }
+}
+
+struct CopyAnalysis {
+    def_block: FxHashMap<SSAValue, usize>,
+    ineligible: FxHashSet<SSAValue>,
+    pin_block: FxHashMap<[SSAValue; 2], usize>,
+    unpin_blocks: FxHashMap<SSAValue, Vec<usize>>,
 }
 
 fn op_forbids_copy_rewrite(op: &Op) -> bool {
@@ -58,11 +78,11 @@ fn op_forbids_copy_rewrite(op: &Op) -> bool {
     )
 }
 
-fn collect_def_blocks_and_ineligible(
-    f: &Function,
-) -> (FxHashMap<SSAValue, usize>, FxHashSet<SSAValue>) {
+fn collect_copy_analysis(f: &Function) -> CopyAnalysis {
     let mut def_block: FxHashMap<SSAValue, usize> = Default::default();
     let mut ineligible: FxHashSet<SSAValue> = Default::default();
+    let mut pin_block: FxHashMap<[SSAValue; 2], usize> = Default::default();
+    let mut unpin_blocks: FxHashMap<SSAValue, Vec<usize>> = Default::default();
 
     for (bi, b) in f.blocks.iter().enumerate() {
         for instr in &b.instrs {
@@ -70,6 +90,24 @@ fn collect_def_blocks_and_ineligible(
                 for &ssa in dst.iter_ssa() {
                     def_block.insert(ssa, bi);
                 }
+            }
+
+            match &instr.op {
+                Op::Pin(pin) => {
+                    if let Dst::SSA(vec) = &pin.dst {
+                        if vec.comps() == 2 {
+                            pin_block.insert([vec[0], vec[1]], bi);
+                        }
+                    }
+                }
+                Op::Unpin(unpin) => {
+                    if let SrcRef::SSA(vec) = &unpin.src.src_ref {
+                        for &ssa in &vec[..] {
+                            unpin_blocks.entry(ssa).or_default().push(bi);
+                        }
+                    }
+                }
+                _ => (),
             }
 
             let forbid_all = op_forbids_copy_rewrite(&instr.op);
@@ -96,7 +134,12 @@ fn collect_def_blocks_and_ineligible(
         }
     }
 
-    (def_block, ineligible)
+    CopyAnalysis {
+        def_block,
+        ineligible,
+        pin_block,
+        unpin_blocks,
+    }
 }
 
 fn extract_eligible_copy(
@@ -132,6 +175,10 @@ fn extract_eligible_copy(
             buf: CBuf::Binding(idx),
             offset,
         }) => CopySrcKey::CBufBinding(*idx, *offset),
+        SrcRef::CBuf(CBufRef {
+            buf: CBuf::BindlessSSA(handle),
+            offset,
+        }) => CopySrcKey::CBufBindless(*handle, *offset),
         SrcRef::SSA(vec)
             if vec.comps() == 1
                 && matches!(vec[0].file(), RegFile::GPR | RegFile::UGPR) =>
@@ -144,9 +191,42 @@ fn extract_eligible_copy(
     Some((dst, src_key))
 }
 
+fn unpin_can_precede_block(
+    cfg: &compiler::cfg::CFG<BasicBlock>,
+    unpin_bi: usize,
+    pre_bi: usize,
+    stop_bi_0: usize,
+    stop_bi_1: usize,
+) -> bool {
+    if unpin_bi == pre_bi || cfg.dominates(unpin_bi, pre_bi) {
+        return true;
+    }
+
+    let mut stack = Vec::new();
+    let mut visited: FxHashSet<usize> = Default::default();
+    visited.insert(pre_bi);
+    if pre_bi != stop_bi_0 && pre_bi != stop_bi_1 {
+        stack.extend_from_slice(cfg.pred_indices(pre_bi));
+    }
+
+    while let Some(cur) = stack.pop() {
+        if cur == unpin_bi {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if cur != stop_bi_0 && cur != stop_bi_1 {
+            stack.extend_from_slice(cfg.pred_indices(cur));
+        }
+    }
+
+    false
+}
+
 fn find_hoist_preheader(
     cfg: &compiler::cfg::CFG<BasicBlock>,
-    def_block: &FxHashMap<SSAValue, usize>,
+    analysis: &CopyAnalysis,
     bi: usize,
     dst_file: RegFile,
     src_key: CopySrcKey,
@@ -176,11 +256,39 @@ fn find_hoist_preheader(
         let file_ok = dst_file != RegFile::UGPR || cfg[pre_bi].uniform;
         let src_ok = match src_key {
             CopySrcKey::Zero | CopySrcKey::Imm32(_) => true,
-            CopySrcKey::SSA(ssa) => def_block
+            CopySrcKey::SSA(ssa) => analysis
+                .def_block
                 .get(&ssa)
                 .is_some_and(|&d_bi| cfg.dominates(d_bi, pre_bi)),
             CopySrcKey::CBufBinding(idx, _) => {
                 cfg.succ_indices(pre_bi) == [h] && (bi == h || idx == 0)
+            }
+            CopySrcKey::CBufBindless(handle, _) => {
+                if cfg.succ_indices(pre_bi) != [h] || bi != h {
+                    false
+                } else if let (Some(&d0), Some(&d1)) = (
+                    analysis.def_block.get(&handle[0]),
+                    analysis.def_block.get(&handle[1]),
+                ) {
+                    let defs_dom =
+                        cfg.dominates(d0, pre_bi) && cfg.dominates(d1, pre_bi);
+                    let pin_ok = match analysis.pin_block.get(&handle) {
+                        Some(&p_bi) => cfg.dominates(p_bi, pre_bi),
+                        None => cfg[pre_bi].uniform,
+                    };
+                    let not_unpinned = handle.iter().all(|ssa| {
+                        analysis.unpin_blocks.get(ssa).is_none_or(|blocks| {
+                            blocks.iter().all(|&u_bi| {
+                                !unpin_can_precede_block(
+                                    cfg, u_bi, pre_bi, d0, d1,
+                                )
+                            })
+                        })
+                    });
+                    defs_dom && pin_ok && not_unpinned
+                } else {
+                    false
+                }
             }
         };
 
@@ -291,7 +399,7 @@ impl Function {
             return;
         }
 
-        let (def_block, ineligible) = collect_def_blocks_and_ineligible(self);
+        let analysis = collect_copy_analysis(self);
 
         // Phase 1: Loop-invariant OpCopy hoisting (LICM)
         let mut hoist_groups: FxHashMap<
@@ -306,14 +414,14 @@ impl Function {
             let block_weight = estimate_block_weight(&self.blocks, bi);
             for instr in &b.instrs {
                 let Some((dst, src_key)) =
-                    extract_eligible_copy(instr, &ineligible)
+                    extract_eligible_copy(instr, &analysis.ineligible)
                 else {
                     continue;
                 };
                 let dst_file = dst.file();
                 let Some(pre_bi) = find_hoist_preheader(
                     &self.blocks,
-                    &def_block,
+                    &analysis,
                     bi,
                     dst_file,
                     src_key,
@@ -369,7 +477,7 @@ impl Function {
 
             for (ip, instr) in self.blocks[bi].instrs.iter().enumerate() {
                 let Some((dst, src_key)) =
-                    extract_eligible_copy(instr, &ineligible)
+                    extract_eligible_copy(instr, &analysis.ineligible)
                 else {
                     continue;
                 };
@@ -446,13 +554,14 @@ impl Shader<'_> {
 mod tests {
     use super::*;
     use compiler::cfg::CFGBuilder;
+    use rustc_hash::FxBuildHasher;
 
     fn make_single_block_func(
         ssa_alloc: SSAValueAllocator,
         instrs: Vec<Instr>,
     ) -> Function {
         let mut labels = LabelAllocator::new();
-        let mut cfg = CFGBuilder::new();
+        let mut cfg = CFGBuilder::<usize, BasicBlock, FxBuildHasher>::new();
         cfg.add_node(
             0usize,
             BasicBlock {
@@ -566,5 +675,386 @@ mod tests {
         let vec = st.addr.as_ssa().unwrap();
         assert_eq!(vec[0], c1);
         assert_eq!(vec[1], c2);
+    }
+
+    #[test]
+    fn dedups_intrablock_bindless_cbuf_copies() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let mut alloc = SSAValueAllocator::new();
+        let h0 = alloc.alloc(RegFile::UGPR);
+        let h1 = alloc.alloc(RegFile::UGPR);
+        let handle = [h0, h1];
+        let a = alloc.alloc(RegFile::GPR);
+        let c1 = alloc.alloc(RegFile::GPR);
+        let c2 = alloc.alloc(RegFile::GPR);
+        let d1 = alloc.alloc(RegFile::GPR);
+        let d2 = alloc.alloc(RegFile::GPR);
+
+        let cb_src: Src = SrcRef::CBuf(CBufRef {
+            buf: CBuf::BindlessSSA(handle),
+            offset: 0x20,
+        })
+        .into();
+
+        let instrs = vec![
+            Instr::new(OpCopy {
+                dst: h0.into(),
+                src: SrcRef::CBuf(CBufRef {
+                    buf: CBuf::Binding(0),
+                    offset: 0x10,
+                })
+                .into(),
+            }),
+            Instr::new(OpCopy {
+                dst: h1.into(),
+                src: SrcRef::CBuf(CBufRef {
+                    buf: CBuf::Binding(0),
+                    offset: 0x14,
+                })
+                .into(),
+            }),
+            Instr::new(OpCopy {
+                dst: c1.into(),
+                src: cb_src.clone(),
+            }),
+            Instr::new(OpFFma {
+                dst: d1.into(),
+                srcs: [a.into(), 0x40000000u32.into(), c1.into()],
+                saturate: false,
+                rnd_mode: FRndMode::NearestEven,
+                ftz: true,
+                dnz: false,
+            }),
+            Instr::new(OpCopy {
+                dst: c2.into(),
+                src: cb_src,
+            }),
+            Instr::new(OpFFma {
+                dst: d2.into(),
+                srcs: [d1.into(), 0x40000000u32.into(), c2.into()],
+                saturate: false,
+                rnd_mode: FRndMode::NearestEven,
+                ftz: true,
+                dnz: false,
+            }),
+        ];
+
+        let mut f = make_single_block_func(alloc, instrs);
+        f.opt_copy_cse(&sm, max_regs_sm120(&sm), 0, 256);
+
+        let Op::FFma(ffma1) = &f.blocks[0].instrs[3].op else {
+            panic!("Expected FFma");
+        };
+        let Op::FFma(ffma2) = &f.blocks[0].instrs[5].op else {
+            panic!("Expected FFma");
+        };
+        assert_eq!(ffma1.srcs[2].as_ssa().unwrap()[0], c1);
+        assert_eq!(ffma2.srcs[2].as_ssa().unwrap()[0], c1);
+    }
+
+    #[test]
+    fn hoists_bindless_cbuf_copy_after_pin_in_preheader() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let mut alloc = SSAValueAllocator::new();
+        let h_orig = alloc.alloc_vec(RegFile::UGPR, 2);
+        let h_pin = alloc.alloc_vec(RegFile::UGPR, 2);
+        let h_unpin = alloc.alloc_vec(RegFile::UGPR, 2);
+        let a = alloc.alloc(RegFile::GPR);
+        let c1 = alloc.alloc(RegFile::GPR);
+        let d1 = alloc.alloc(RegFile::GPR);
+        let cond = alloc.alloc(RegFile::Pred);
+
+        let mut labels = LabelAllocator::new();
+        let lbl_pre = labels.alloc();
+        let lbl_loop = labels.alloc();
+        let lbl_exit = labels.alloc();
+
+        let cb_src: Src = SrcRef::CBuf(CBufRef {
+            buf: CBuf::BindlessSSA([h_pin[0], h_pin[1]]),
+            offset: 0x40,
+        })
+        .into();
+
+        let mut cfg = CFGBuilder::<usize, BasicBlock, rustc_hash::FxBuildHasher>::new();
+        cfg.add_node(
+            0,
+            BasicBlock {
+                label: lbl_pre,
+                uniform: true,
+                instrs: vec![
+                    Instr::new(OpCopy {
+                        dst: h_orig[0].into(),
+                        src: 0x100u32.into(),
+                    }),
+                    Instr::new(OpCopy {
+                        dst: h_orig[1].into(),
+                        src: 0x200u32.into(),
+                    }),
+                    Instr::new(OpPin {
+                        dst: h_pin.clone().into(),
+                        src: h_orig.into(),
+                    }),
+                ],
+            },
+        );
+        cfg.add_node(
+            1,
+            BasicBlock {
+                label: lbl_loop,
+                uniform: false,
+                instrs: vec![
+                    Instr::new(OpCopy {
+                        dst: c1.into(),
+                        src: cb_src,
+                    }),
+                    Instr::new(OpFFma {
+                        dst: d1.into(),
+                        srcs: [a.into(), 0x40000000u32.into(), c1.into()],
+                        saturate: false,
+                        rnd_mode: FRndMode::NearestEven,
+                        ftz: true,
+                        dnz: false,
+                    }),
+                    Instr::new(OpBra {
+                        target: lbl_loop,
+                        cond: cond.into(),
+                    }),
+                ],
+            },
+        );
+        cfg.add_node(
+            2,
+            BasicBlock {
+                label: lbl_exit,
+                uniform: true,
+                instrs: vec![Instr::new(OpUnpin {
+                    dst: h_unpin.into(),
+                    src: h_pin.into(),
+                })],
+            },
+        );
+        cfg.add_edge(0, 1);
+        cfg.add_edge(1, 1);
+        cfg.add_edge(1, 2);
+
+        let mut f = Function {
+            ssa_alloc: alloc,
+            phi_alloc: PhiAllocator::new(),
+            blocks: cfg.as_cfg(true),
+        };
+        f.opt_copy_cse(&sm, max_regs_sm120(&sm), 0, 256);
+
+        // Hoisted OpCopy must be inserted in preheader AFTER OpPin.
+        assert_eq!(f.blocks[0].instrs.len(), 4);
+        assert!(matches!(f.blocks[0].instrs[2].op, Op::Pin(_)));
+        let Op::Copy(hoisted_copy) = &f.blocks[0].instrs[3].op else {
+            panic!("Expected hoisted OpCopy after OpPin in preheader");
+        };
+        let hoisted_ssa = hoisted_copy.dst.as_ssa().unwrap()[0];
+
+        let Op::FFma(ffma) = &f.blocks[1].instrs[1].op else {
+            panic!("Expected FFma in loop header");
+        };
+        assert_eq!(ffma.srcs[2].as_ssa().unwrap()[0], hoisted_ssa);
+    }
+
+    #[test]
+    fn does_not_hoist_bindless_cbuf_copy_above_pin_or_after_unpin() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+
+        // Case 1: OpPin is inside the loop header, so the copy must NOT hoist
+        // above OpPin into the preheader.
+        {
+            let mut alloc = SSAValueAllocator::new();
+            let h_orig = alloc.alloc_vec(RegFile::UGPR, 2);
+            let h_pin = alloc.alloc_vec(RegFile::UGPR, 2);
+            let a = alloc.alloc(RegFile::GPR);
+            let c1 = alloc.alloc(RegFile::GPR);
+            let d1 = alloc.alloc(RegFile::GPR);
+            let cond = alloc.alloc(RegFile::Pred);
+
+            let mut labels = LabelAllocator::new();
+            let lbl_pre = labels.alloc();
+            let lbl_loop = labels.alloc();
+            let lbl_exit = labels.alloc();
+
+            let cb_src: Src = SrcRef::CBuf(CBufRef {
+                buf: CBuf::BindlessSSA([h_pin[0], h_pin[1]]),
+                offset: 0x40,
+            })
+            .into();
+
+            let mut cfg = CFGBuilder::<usize, BasicBlock, rustc_hash::FxBuildHasher>::new();
+            cfg.add_node(
+                0,
+                BasicBlock {
+                    label: lbl_pre,
+                    uniform: true,
+                    instrs: vec![
+                        Instr::new(OpCopy {
+                            dst: h_orig[0].into(),
+                            src: 0x100u32.into(),
+                        }),
+                        Instr::new(OpCopy {
+                            dst: h_orig[1].into(),
+                            src: 0x200u32.into(),
+                        }),
+                    ],
+                },
+            );
+            cfg.add_node(
+                1,
+                BasicBlock {
+                    label: lbl_loop,
+                    uniform: true,
+                    instrs: vec![
+                        Instr::new(OpPin {
+                            dst: h_pin.into(),
+                            src: h_orig.into(),
+                        }),
+                        Instr::new(OpCopy {
+                            dst: c1.into(),
+                            src: cb_src,
+                        }),
+                        Instr::new(OpFFma {
+                            dst: d1.into(),
+                            srcs: [a.into(), 0x40000000u32.into(), c1.into()],
+                            saturate: false,
+                            rnd_mode: FRndMode::NearestEven,
+                            ftz: true,
+                            dnz: false,
+                        }),
+                        Instr::new(OpBra {
+                            target: lbl_loop,
+                            cond: cond.into(),
+                        }),
+                    ],
+                },
+            );
+            cfg.add_node(
+                2,
+                BasicBlock {
+                    label: lbl_exit,
+                    uniform: true,
+                    instrs: vec![],
+                },
+            );
+            cfg.add_edge(0, 1);
+            cfg.add_edge(1, 1);
+            cfg.add_edge(1, 2);
+
+            let mut f = Function {
+                ssa_alloc: alloc,
+                phi_alloc: PhiAllocator::new(),
+                blocks: cfg.as_cfg(true),
+            };
+            f.opt_copy_cse(&sm, max_regs_sm120(&sm), 0, 256);
+
+            assert_eq!(f.blocks[0].instrs.len(), 2);
+            let Op::FFma(ffma) = &f.blocks[1].instrs[2].op else {
+                panic!("Expected FFma in loop header");
+            };
+            assert_eq!(ffma.srcs[2].as_ssa().unwrap()[0], c1);
+        }
+
+        // Case 2: OpUnpin executes in the preheader, so hoisting to the end of
+        // the preheader would place the copy below OpUnpin and must be skipped.
+        {
+            let mut alloc = SSAValueAllocator::new();
+            let h_orig = alloc.alloc_vec(RegFile::UGPR, 2);
+            let h_pin = alloc.alloc_vec(RegFile::UGPR, 2);
+            let h_unpin = alloc.alloc_vec(RegFile::UGPR, 2);
+            let a = alloc.alloc(RegFile::GPR);
+            let c1 = alloc.alloc(RegFile::GPR);
+            let d1 = alloc.alloc(RegFile::GPR);
+            let cond = alloc.alloc(RegFile::Pred);
+
+            let mut labels = LabelAllocator::new();
+            let lbl_pre = labels.alloc();
+            let lbl_loop = labels.alloc();
+            let lbl_exit = labels.alloc();
+
+            let cb_src: Src = SrcRef::CBuf(CBufRef {
+                buf: CBuf::BindlessSSA([h_pin[0], h_pin[1]]),
+                offset: 0x40,
+            })
+            .into();
+
+            let mut cfg = CFGBuilder::<usize, BasicBlock, rustc_hash::FxBuildHasher>::new();
+            cfg.add_node(
+                0,
+                BasicBlock {
+                    label: lbl_pre,
+                    uniform: true,
+                    instrs: vec![
+                        Instr::new(OpCopy {
+                            dst: h_orig[0].into(),
+                            src: 0x100u32.into(),
+                        }),
+                        Instr::new(OpCopy {
+                            dst: h_orig[1].into(),
+                            src: 0x200u32.into(),
+                        }),
+                        Instr::new(OpPin {
+                            dst: h_pin.clone().into(),
+                            src: h_orig.into(),
+                        }),
+                        Instr::new(OpUnpin {
+                            dst: h_unpin.into(),
+                            src: h_pin.into(),
+                        }),
+                    ],
+                },
+            );
+            cfg.add_node(
+                1,
+                BasicBlock {
+                    label: lbl_loop,
+                    uniform: false,
+                    instrs: vec![
+                        Instr::new(OpCopy {
+                            dst: c1.into(),
+                            src: cb_src,
+                        }),
+                        Instr::new(OpFFma {
+                            dst: d1.into(),
+                            srcs: [a.into(), 0x40000000u32.into(), c1.into()],
+                            saturate: false,
+                            rnd_mode: FRndMode::NearestEven,
+                            ftz: true,
+                            dnz: false,
+                        }),
+                        Instr::new(OpBra {
+                            target: lbl_loop,
+                            cond: cond.into(),
+                        }),
+                    ],
+                },
+            );
+            cfg.add_node(
+                2,
+                BasicBlock {
+                    label: lbl_exit,
+                    uniform: true,
+                    instrs: vec![],
+                },
+            );
+            cfg.add_edge(0, 1);
+            cfg.add_edge(1, 1);
+            cfg.add_edge(1, 2);
+
+            let mut f = Function {
+                ssa_alloc: alloc,
+                phi_alloc: PhiAllocator::new(),
+                blocks: cfg.as_cfg(true),
+            };
+            f.opt_copy_cse(&sm, max_regs_sm120(&sm), 0, 256);
+
+            assert_eq!(f.blocks[0].instrs.len(), 4);
+            let Op::FFma(ffma) = &f.blocks[1].instrs[1].op else {
+                panic!("Expected FFma in loop header");
+            };
+            assert_eq!(ffma.srcs[2].as_ssa().unwrap()[0], c1);
+        }
     }
 }

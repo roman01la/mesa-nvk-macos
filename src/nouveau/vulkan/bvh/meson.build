@@ -69,3 +69,18 @@ nvk_bvh_ttu_spv = custom_target(
   ] + (with_mesa_debug ? ['-g'] : []) + glslang_quiet + vk_glsl_shader_preamble,
   depend_files : [files('nvk_bvh_defines.h')] + vk_bvh_includes,
 )
+
+nvk_bvh_ttu_refit_spv = custom_target(
+  'nvk_bvh_ttu_refit.spv.h',
+  input : 'ttu_refit.comp',
+  output : 'ttu_refit.spv.h',
+  command : [
+    prog_glslang, '-V',
+    '-I' + vk_bvh_include_dir,
+    '-I' + nvk_bvh_include_dir,
+    '-I' + spirv_include_dir,
+    '--target-env', 'spirv1.5',
+    '-x', '-o', '@OUTPUT@', '@INPUT@',
+  ] + (with_mesa_debug ? ['-g'] : []) + glslang_quiet + vk_glsl_shader_preamble,
+  depend_files : [files('nvk_bvh_defines.h')] + vk_bvh_includes,
+)

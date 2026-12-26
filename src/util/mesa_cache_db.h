@@ -16,6 +16,9 @@
 
 #include "detect_os.h"
 #include "simple_mtx.h"
+#if DETECT_OS_WINDOWS == 0
+#include <pthread.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +37,10 @@ struct mesa_cache_db {
    struct mesa_cache_db_file index;
    uint64_t max_cache_size;
    simple_mtx_t flock_mtx;
+#if DETECT_OS_WINDOWS == 0
+   pthread_rwlock_t index_rwlock;
+   int64_t last_sync_ns;
+#endif
    void *mem_ctx;
    uint64_t uuid;
    bool alive;

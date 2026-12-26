@@ -94,24 +94,34 @@ nv_cubin_function_parse_base_nvinfo(struct nv_cubin_module *module,
    const uint8_t *ptr = data->d_buf;
    const uint8_t *end = ptr + data->d_size;
 
-   while (ptr < end) {
+   while ((size_t)(end - ptr) >= sizeof(struct nvinfo_attribute_header_t)) {
       const struct nvinfo_attribute_header_t *attr_header =
          (const struct nvinfo_attribute_header_t *)ptr;
       ptr += sizeof(struct nvinfo_attribute_header_t);
 
-      const void *data = ptr;
+      const void *attr_data = ptr;
+      size_t sval_size = 0;
+      if (attr_header->format == NVINFO_EIFMT_SVAL) {
+         sval_size = attr_header->sval.size;
+         if (sval_size > (size_t)(end - ptr))
+            return nv_cubin_error("Truncated .nv.info attribute");
+      }
 
       switch (attr_header->attribute) {
       case NVINFO_EIATTR_MIN_STACK_SIZE: {
-         assert(attr_header->format == NVINFO_EIFMT_SVAL);
-         const struct nvinfo_attr_min_stack_size_t *attr = data;
+         if (attr_header->format != NVINFO_EIFMT_SVAL ||
+             sval_size < sizeof(struct nvinfo_attr_min_stack_size_t))
+            return nv_cubin_error("Unexpected MIN_STACK_SIZE format");
+         const struct nvinfo_attr_min_stack_size_t *attr = attr_data;
          if (attr->symbol_index == function->symbol_index)
             function->slm_size = attr->size;
          break;
       }
       case NVINFO_EIATTR_REGCOUNT: {
-         assert(attr_header->format == NVINFO_EIFMT_SVAL);
-         const struct nvinfo_attr_regcount_t *attr = data;
+         if (attr_header->format != NVINFO_EIFMT_SVAL ||
+             sval_size < sizeof(struct nvinfo_attr_regcount_t))
+            return nv_cubin_error("Unexpected REGCOUNT format");
+         const struct nvinfo_attr_regcount_t *attr = attr_data;
          if (attr->symbol_index == function->symbol_index)
             function->gpr_count = attr->count;
          break;
@@ -121,7 +131,7 @@ nv_cubin_function_parse_base_nvinfo(struct nv_cubin_module *module,
       }
 
       if (attr_header->format == NVINFO_EIFMT_SVAL)
-         ptr += attr_header->sval.size;
+         ptr += sval_size;
    }
 
    return true;
@@ -132,7 +142,9 @@ nv_cubin_function_parse_extended_nvinfo(struct nv_cubin_module *module,
                                         struct nv_cubin_function *function)
 {
    char nvinfo_name[2048];
-   sprintf(nvinfo_name, ".nv.info.%s", function->name);
+   int n = snprintf(nvinfo_name, sizeof(nvinfo_name), ".nv.info.%s", function->name);
+   if (n < 0 || (size_t)n >= sizeof(nvinfo_name))
+      return nv_cubin_error("Function name too long for .nv.info section");
 
    Elf_Scn *section = nv_cubin_module_get_section(module, nvinfo_name);
    if (!section)
@@ -145,31 +157,42 @@ nv_cubin_function_parse_extended_nvinfo(struct nv_cubin_module *module,
    const uint8_t *ptr = data->d_buf;
    const uint8_t *end = ptr + data->d_size;
 
-   while (ptr < end) {
+   while ((size_t)(end - ptr) >= sizeof(struct nvinfo_attribute_header_t)) {
       const struct nvinfo_attribute_header_t *attr_header =
          (const struct nvinfo_attribute_header_t *)ptr;
       ptr += sizeof(struct nvinfo_attribute_header_t);
 
-      const void *data = ptr;
+      const void *attr_data = ptr;
+      size_t sval_size = 0;
+      if (attr_header->format == NVINFO_EIFMT_SVAL) {
+         sval_size = attr_header->sval.size;
+         if (sval_size > (size_t)(end - ptr))
+            return nv_cubin_error("Truncated extended .nv.info attribute");
+      }
 
       switch (attr_header->attribute) {
       case NVINFO_EIATTR_PARAM_CBANK: {
-         if (attr_header->format != NVINFO_EIFMT_SVAL)
+         if (attr_header->format != NVINFO_EIFMT_SVAL ||
+             sval_size < sizeof(struct nvinfo_param_cbank_t))
             return nv_cubin_error("Unexpected header format");
-         const struct nvinfo_param_cbank_t *attr = data;
+         const struct nvinfo_param_cbank_t *attr = attr_data;
          function->params_offset = attr->params_offset;
          function->params_size = attr->params_size;
          break;
       }
       case NVINFO_EIATTR_KPARAM_INFO: {
-         if (attr_header->format != NVINFO_EIFMT_SVAL)
+         if (attr_header->format != NVINFO_EIFMT_SVAL ||
+             sval_size < sizeof(struct nvinfo_kparam_info_t))
             return nv_cubin_error("Unexpected header format");
-         const struct nvinfo_kparam_info_t *attr = data;
+         const struct nvinfo_kparam_info_t *attr = attr_data;
 
-         uint32_t param_idx = function->param_info_count++;
-         function->param_infos = realloc(
+         struct nv_cubin_function_param_info *new_infos = realloc(
             function->param_infos, sizeof(struct nv_cubin_function_param_info) *
-                                      function->param_info_count);
+                                      (function->param_info_count + 1));
+         if (!new_infos)
+            return nv_cubin_error("Out of memory growing param_infos");
+         function->param_infos = new_infos;
+         uint32_t param_idx = function->param_info_count++;
          struct nv_cubin_function_param_info *func_param =
             &function->param_infos[param_idx];
 
@@ -180,9 +203,10 @@ nv_cubin_function_parse_extended_nvinfo(struct nv_cubin_module *module,
          break;
       }
       case NVINFO_EIATTR_CRS_STACK_SIZE: {
-         if (attr_header->format != NVINFO_EIFMT_SVAL)
+         if (attr_header->format != NVINFO_EIFMT_SVAL ||
+             sval_size < sizeof(struct nvinfo_crs_stack_size_t))
             return nv_cubin_error("Unexpected header format");
-         const struct nvinfo_crs_stack_size_t *attr = data;
+         const struct nvinfo_crs_stack_size_t *attr = attr_data;
          function->crs_size = attr->size;
          break;
       }
@@ -198,7 +222,7 @@ nv_cubin_function_parse_extended_nvinfo(struct nv_cubin_module *module,
       }
 
       if (attr_header->format == NVINFO_EIFMT_SVAL)
-         ptr += attr_header->sval.size;
+         ptr += sval_size;
    }
 
    return true;
@@ -232,8 +256,11 @@ nv_cubin_function_init(struct nv_cubin_module *module,
    if (!code_section_data)
       return nv_cubin_error("Couldn't get code section data");
 
+   if (symbol->st_value < code_section_header->sh_addr)
+      return nv_cubin_error("Function symbol precedes section base");
    size_t offset_in_section = symbol->st_value - code_section_header->sh_addr;
-   if (offset_in_section + symbol->st_size > code_section_data->d_size)
+   if (offset_in_section > code_section_data->d_size ||
+       symbol->st_size > code_section_data->d_size - offset_in_section)
       return nv_cubin_error("Function extends beyond section bounds");
 
    function->symbol_index = symbol_index;

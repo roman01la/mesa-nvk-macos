@@ -69,8 +69,34 @@ static uint32_t s_vb_demote_submits = 0U;
 static uint32_t s_vb_demote_faults = 24U;
 static uint64_t s_vram_shadow_threshold_B = 0;
 static uint64_t s_vram_shadow_min_size_B = 0;
-static uint32_t s_vram_shadow_cooldown = 2u;
+static uint32_t s_vram_shadow_cooldown = 8u;
+static bool s_vram_shadow_cooldown_explicit = false;
 static uint32_t s_vram_shadow_fault_window = 8u;
+
+static inline uint32_t
+shadow_eff_cooldown(const struct nvkmd_nvgpu_mem *mem)
+{
+   if (s_vram_shadow_cooldown_explicit) {
+      return mem->use_active_cooldown
+                ? MAX2(s_vram_shadow_cooldown, 8u)
+                : s_vram_shadow_cooldown;
+   }
+   if (s_vram_shadow_cooldown == 0u)
+      return 0u;
+   const uint32_t cur_hot = __atomic_load_n(&mem->shadow_hot_count, __ATOMIC_ACQUIRE);
+   uint32_t eff;
+   if (cur_hot <= 64u)
+      eff = 120u;
+   else if (cur_hot <= 128u)
+      eff = 64u;
+   else if (cur_hot <= 256u)
+      eff = 16u;
+   else
+      eff = 2u;
+   if (mem->use_active_cooldown)
+      eff = MAX2(eff, 8u);
+   return eff;
+}
 static int s_vram_shadow_log = -1;
 static int s_prof_submit = -1;
 static inline bool prof_submit_on(void) {
@@ -263,12 +289,15 @@ vram_shadow_load_config(void)
    }
 
    const char *cd_env = getenv("NVK_VRAM_SHADOW_COOLDOWN");
-   uint32_t cd = 2u; /* Zero-pass-2 pre-diff cooldown + behind-cursor fast-cool cuts Mach traps ~37% */
+   uint32_t cd = 8u;
+   bool cd_explicit = false;
    if (cd_env && cd_env[0] != '\0') {
       char *end = NULL;
       unsigned long v = strtoul(cd_env, &end, 10);
-      if (end != cd_env)
+      if (end != cd_env) {
          cd = (uint32_t)MIN2(v, 65535UL);
+         cd_explicit = true;
+      }
    }
 
    const char *win_env = getenv("NVK_VRAM_SHADOW_FAULT_WINDOW");
@@ -309,6 +338,7 @@ vram_shadow_load_config(void)
    s_vram_shadow_threshold_B = thr_mb << 20;
    s_vram_shadow_min_size_B = MAX2(min_kb << 10, NVK_VRAM_SHADOW_CHUNK_B);
    s_vram_shadow_cooldown = cd;
+   s_vram_shadow_cooldown_explicit = cd_explicit;
    s_vram_shadow_fault_window = win;
    s_vram_shadow_enabled = enabled;
 #else
@@ -1175,9 +1205,7 @@ shadow_exc_thread(void *arg)
             pthread_mutex_lock(&mem->shadow_lock);
             if (mem->shadow_client_map == cmap) {
                const uint32_t chunk = (uint32_t)((fault_addr - base) >> NVK_VRAM_SHADOW_CHUNK_SHIFT);
-               const uint32_t eff_cooldown = mem->use_active_cooldown
-                                                ? MAX2(s_vram_shadow_cooldown, 8u)
-                                                : s_vram_shadow_cooldown;
+               const uint32_t eff_cooldown = shadow_eff_cooldown(mem);
                const uint32_t eff_win_cfg = mem->use_active_cooldown
                                                ? MAX2(s_vram_shadow_fault_window, 8u)
                                                : s_vram_shadow_fault_window;
@@ -1626,42 +1654,48 @@ struct shadow_par_diff_ctx {
 };
 
 static inline bool
-shadow_mem_equal_subblock(const uint8_t *a, const uint8_t *b, size_t len)
+shadow_diff_copy_subblock(const uint8_t *src, uint8_t *ref, size_t len)
 {
    size_t i = 0;
 #if defined(__x86_64__)
    const __m128i zero = _mm_setzero_si128();
    for (; i + 64u <= len; i += 64u) {
-      __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i)),
-                                 _mm_loadu_si128((const __m128i *)(b + i)));
-      __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 16u)),
-                                 _mm_loadu_si128((const __m128i *)(b + i + 16u)));
-      __m128i d2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 32u)),
-                                 _mm_loadu_si128((const __m128i *)(b + i + 32u)));
-      __m128i d3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 48u)),
-                                 _mm_loadu_si128((const __m128i *)(b + i + 48u)));
+      __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(src + i)),
+                                 _mm_loadu_si128((const __m128i *)(ref + i)));
+      __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(src + i + 16u)),
+                                 _mm_loadu_si128((const __m128i *)(ref + i + 16u)));
+      __m128i d2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(src + i + 32u)),
+                                 _mm_loadu_si128((const __m128i *)(ref + i + 32u)));
+      __m128i d3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(src + i + 48u)),
+                                 _mm_loadu_si128((const __m128i *)(ref + i + 48u)));
       __m128i d = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
-      if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, zero)) != 0xFFFF)
-         return false;
+      if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, zero)) != 0xFFFF) {
+         memcpy(ref + i, src + i, len - i);
+         return true;
+      }
    }
 #elif defined(__aarch64__)
    for (; i + 64u <= len; i += 64u) {
-      uint64x2_t d0 = veorq_u64(vld1q_u64((const uint64_t *)(a + i)),
-                                vld1q_u64((const uint64_t *)(b + i)));
-      uint64x2_t d1 = veorq_u64(vld1q_u64((const uint64_t *)(a + i + 16u)),
-                                vld1q_u64((const uint64_t *)(b + i + 16u)));
-      uint64x2_t d2 = veorq_u64(vld1q_u64((const uint64_t *)(a + i + 32u)),
-                                vld1q_u64((const uint64_t *)(b + i + 32u)));
-      uint64x2_t d3 = veorq_u64(vld1q_u64((const uint64_t *)(a + i + 48u)),
-                                vld1q_u64((const uint64_t *)(b + i + 48u)));
+      uint64x2_t d0 = veorq_u64(vld1q_u64((const uint64_t *)(src + i)),
+                                vld1q_u64((const uint64_t *)(ref + i)));
+      uint64x2_t d1 = veorq_u64(vld1q_u64((const uint64_t *)(src + i + 16u)),
+                                vld1q_u64((const uint64_t *)(ref + i + 16u)));
+      uint64x2_t d2 = veorq_u64(vld1q_u64((const uint64_t *)(src + i + 32u)),
+                                vld1q_u64((const uint64_t *)(ref + i + 32u)));
+      uint64x2_t d3 = veorq_u64(vld1q_u64((const uint64_t *)(src + i + 48u)),
+                                vld1q_u64((const uint64_t *)(ref + i + 48u)));
       uint64x2_t d = vorrq_u64(vorrq_u64(d0, d1), vorrq_u64(d2, d3));
-      if ((vgetq_lane_u64(d, 0) | vgetq_lane_u64(d, 1)) != 0ULL)
-         return false;
+      if ((vgetq_lane_u64(d, 0) | vgetq_lane_u64(d, 1)) != 0ULL) {
+         memcpy(ref + i, src + i, len - i);
+         return true;
+      }
    }
 #endif
-   if (i < len)
-      return memcmp(a + i, b + i, len - i) == 0;
-   return true;
+   if (i < len && memcmp(src + i, ref + i, len - i) != 0) {
+      memcpy(ref + i, src + i, len - i);
+      return true;
+   }
+   return false;
 }
 
 static void
@@ -1686,10 +1720,8 @@ shadow_par_diff_worker(void *vctx, size_t task_idx)
       for (uint32_t s = 0; s < num_subs; s++) {
          const uint64_t sub_off = chunk_off + (uint64_t)s * NVK_VRAM_SHADOW_SUBBLOCK_B;
          const uint64_t sub_len = MIN2(NVK_VRAM_SHADOW_SUBBLOCK_B, chunk_end - sub_off);
-         if (!shadow_mem_equal_subblock(c->src_base + sub_off, c->ref_base + sub_off, (size_t)sub_len)) {
-            memcpy(c->ref_base + sub_off, c->src_base + sub_off, (size_t)sub_len);
+         if (shadow_diff_copy_subblock(c->src_base + sub_off, c->ref_base + sub_off, (size_t)sub_len))
             mask |= (1ULL << s);
-         }
       }
       c->dirty_masks[i] = mask;
    }
@@ -1762,8 +1794,8 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
       }
    }
 
-   if (can_par && active_cnt >= 8u) {
-      const uint32_t tasks = MIN2(4u, active_cnt / 4u);
+   if (can_par && active_cnt >= 4u) {
+      const uint32_t tasks = MIN2(6u, MAX2(2u, active_cnt / 2u));
       struct shadow_par_diff_ctx pctx = {
          .src_base = src_base,
          .ref_base = ref_base,
@@ -1863,7 +1895,7 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
       const uint64_t bit = 1ULL << (c & 63u);
       if (!(scan_bits[w] & bit)) {
          if (have_span) {
-            result = shadow_upload_span(mem, span_start, span_end, true,
+            result = shadow_upload_span(mem, span_start, span_end, false,
                                         upload_fn, sync_fn, ctx,
                                         batch_bytes, total_uploaded);
             have_span = false;
@@ -1881,6 +1913,12 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
                                (mem->shadow_synced_bits[w] & bit) == 0ULL);
 
       if (force_full) {
+         if (ref_base != NULL) {
+            int64_t t0 = prof ? os_time_get_nano() : 0;
+            memcpy(ref_base + chunk_off, src_base + chunk_off, (size_t)(chunk_end - chunk_off));
+            if (prof)
+               __atomic_fetch_add(&g_prof_memcpy1_ns, (uint64_t)(os_time_get_nano() - t0), __ATOMIC_RELAXED);
+         }
          if (!have_span) {
             span_start = chunk_off;
             span_end = chunk_end;
@@ -1899,7 +1937,7 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
       for (uint64_t sub_off = chunk_off; sub_off < chunk_end && result == VK_SUCCESS;
            sub_off += NVK_VRAM_SHADOW_SUBBLOCK_B) {
          const uint64_t sub_len = MIN2(NVK_VRAM_SHADOW_SUBBLOCK_B, chunk_end - sub_off);
-         if (!shadow_mem_equal_subblock(src_base + sub_off, ref_base + sub_off, (size_t)sub_len)) {
+         if (shadow_diff_copy_subblock(src_base + sub_off, ref_base + sub_off, (size_t)sub_len)) {
             if (!have_span) {
                span_start = sub_off;
                span_end = sub_off + sub_len;
@@ -1909,7 +1947,7 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
             }
             chunk_changed = true;
          } else if (have_span) {
-            result = shadow_upload_span(mem, span_start, span_end, true,
+            result = shadow_upload_span(mem, span_start, span_end, false,
                                         upload_fn, sync_fn, ctx,
                                         batch_bytes, total_uploaded);
             have_span = false;
@@ -1924,7 +1962,7 @@ shadow_diff_and_upload_chunks(struct nvkmd_nvgpu_mem *mem,
    }
 
    if (have_span && result == VK_SUCCESS) {
-      result = shadow_upload_span(mem, span_start, span_end, true,
+      result = shadow_upload_span(mem, span_start, span_end, false,
                                   upload_fn, sync_fn, ctx,
                                   batch_bytes, total_uploaded);
    }
@@ -1968,9 +2006,11 @@ vb_promo_maybe_queue_demote(struct nvkmd_nvgpu_mem *mem, size_t uploaded_B)
             should_demote = true;
          }
       } else if (quiet_auto_demote) {
-         if (mem->promo_dirty_submits >= 16U &&
-             (uint64_t)mem->promo_fault_count >=
-                (uint64_t)mem->promo_dirty_submits * 12ULL) {
+         if ((mem->promo_dirty_submits >= 16U &&
+              (uint64_t)mem->promo_fault_count >=
+                 (uint64_t)mem->promo_dirty_submits * 12ULL) ||
+             (mem->promo_dirty_submits >= 32U &&
+              mem->promo_uploaded_bytes >= mem->base.size_B * 4ULL)) {
             should_demote = true;
          }
       }
@@ -2052,9 +2092,7 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
       const uint32_t nwords = mem->shadow_dirty_words;
 
       if (result == VK_SUCCESS) {
-         const uint32_t eff_cooldown = mem->use_active_cooldown
-                                          ? MAX2(s_vram_shadow_cooldown, 8u)
-                                          : s_vram_shadow_cooldown;
+         const uint32_t eff_cooldown = shadow_eff_cooldown(mem);
          const bool use_hot_diff = (eff_cooldown > 0 &&
                                     mem->shadow_ref_ptr != NULL &&
                                     mem->shadow_hot_bits != NULL &&
@@ -2176,19 +2214,57 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                }
                if (mem->shadow_hot_count > 0) {
                   /* Retire any hot chunks that reached eff_cooldown on the prior submit
-                   * BEFORE diffing so one single scan catches all pre-mprotect writes. */
-                  for (uint32_t w = 0; w < nwords; w++) {
-                     uint64_t bits = mem->shadow_hot_bits[w];
-                     while (bits) {
-                        uint32_t b = (uint32_t)__builtin_ctzll(bits);
-                        bits &= bits - 1ULL;
-                        uint32_t c = (w << 6) + b;
-                        if (c >= nchunks)
-                           break;
-                        if (mem->shadow_hot_idle[c] >= eff_cooldown ||
-                            mem->shadow_client_map == NULL) {
-                           cool_bits[w] |= (1ULL << b);
-                           cool_count++;
+                   * BEFORE diffing so one single scan catches all pre-mprotect writes.
+                   * When using aligned fault windows, retire each window only once all
+                   * hot chunks in that window are cold so every window re-arms in 1
+                   * coalesced mprotect(PROT_READ). */
+                  const uint32_t win = mem->use_active_cooldown
+                                          ? MAX2(s_vram_shadow_fault_window, 8u)
+                                          : s_vram_shadow_fault_window;
+                  if (mem->shadow_client_map != NULL && win > 1u) {
+                     const uint64_t win_mask_base =
+                        (win >= 64u) ? ~0ULL : ((1ULL << win) - 1ULL);
+                     for (uint32_t ws = 0; ws < nchunks; ws += win) {
+                        const uint32_t ww = ws >> 6;
+                        const uint32_t wb = ws & 63u;
+                        const uint64_t wmask = win_mask_base << wb;
+                        uint64_t hb = mem->shadow_hot_bits[ww] & wmask;
+                        if (hb == 0ULL)
+                           continue;
+                        uint64_t t = hb;
+                        bool all_cold = true;
+                        uint32_t cnt = 0;
+                        while (t) {
+                           uint32_t b = (uint32_t)__builtin_ctzll(t);
+                           t &= t - 1ULL;
+                           uint32_t c = (ww << 6) + b;
+                           if (c >= nchunks)
+                              break;
+                           if (mem->shadow_hot_idle[c] < eff_cooldown) {
+                              all_cold = false;
+                              break;
+                           }
+                           cnt++;
+                        }
+                        if (all_cold && cnt > 0) {
+                           cool_bits[ww] |= hb;
+                           cool_count += cnt;
+                        }
+                     }
+                  } else {
+                     for (uint32_t w = 0; w < nwords; w++) {
+                        uint64_t bits = mem->shadow_hot_bits[w];
+                        while (bits) {
+                           uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                           bits &= bits - 1ULL;
+                           uint32_t c = (w << 6) + b;
+                           if (c >= nchunks)
+                              break;
+                           if (mem->shadow_hot_idle[c] >= eff_cooldown ||
+                               mem->shadow_client_map == NULL) {
+                              cool_bits[w] |= (1ULL << b);
+                              cool_count++;
+                           }
                         }
                      }
                   }
@@ -2277,18 +2353,42 @@ nvkmd_nvgpu_sync_shadow_buffers(struct nvkmd_dev *dev,
                               mem->shadow_hot_idle[c] = 0;
                            } else {
                               uint32_t nxt = (uint32_t)mem->shadow_hot_idle[c] + 1u;
-                              /* Fast-cool behind a forward-moving ring cursor in the same window. */
-                              const uint32_t w_end = MIN2(nchunks, (c & ~(win - 1u)) + win);
-                              if (c + 1u < w_end) {
-                                 uint32_t hi_w = c >> 6;
-                                 uint32_t lo_b = (c + 1u) & 63u;
-                                 uint32_t cnt = w_end - (c + 1u);
-                                 uint64_t mask = (cnt >= 64u) ? ~0ULL : ((1ULL << cnt) - 1ULL);
-                                 if (hi_w == ((w_end - 1u) >> 6) &&
-                                     (changed_bits[hi_w] & (mask << lo_b)) != 0ULL)
-                                    nxt = eff_cooldown;
-                              }
-                              mem->shadow_hot_idle[c] = (uint8_t)MIN2(nxt, 255u);
+                              mem->shadow_hot_idle[c] = (uint16_t)MIN2(nxt, 65535u);
+                           }
+                        }
+                     }
+                     /* Window-aligned fast-cool behind a forward-moving ring cursor:
+                      * retire whole clean aligned win-chunk windows together in one
+                      * mprotect(PROT_READ) instead of shattering into 64 KiB syscalls.
+                      * Skip when hot working set is <= 4 MiB so small rings stay fault-free. */
+                     if (win > 1u && mem->shadow_hot_count > 128u) {
+                        const uint64_t win_mask_base =
+                           (win >= 64u) ? ~0ULL : ((1ULL << win) - 1ULL);
+                        for (uint32_t ws = 0; ws < nchunks; ws += win) {
+                           const uint32_t we = MIN2(nchunks, ws + win);
+                           const uint32_t ww = ws >> 6;
+                           const uint32_t wb = ws & 63u;
+                           const uint64_t wmask = win_mask_base << wb;
+                           uint64_t hcool = hot_copy[ww] & mem->shadow_hot_bits[ww] & wmask;
+                           if (hcool == 0ULL)
+                              continue;
+                           if ((changed_bits[ww] & wmask) != 0ULL)
+                              continue;
+                           if (we >= nchunks)
+                              continue;
+                           const uint32_t nw = we >> 6;
+                           const uint32_t nb = we & 63u;
+                           const uint32_t ncnt = MIN2(win, nchunks - we);
+                           const uint64_t nmask =
+                              ((ncnt >= 64u) ? ~0ULL : ((1ULL << ncnt) - 1ULL)) << nb;
+                           if ((changed_bits[nw] & nmask) == 0ULL)
+                              continue;
+                           while (hcool) {
+                              uint32_t b = (uint32_t)__builtin_ctzll(hcool);
+                              hcool &= hcool - 1ULL;
+                              uint32_t c = (ww << 6) + b;
+                              if (c < nchunks)
+                                 mem->shadow_hot_idle[c] = (uint16_t)MIN2(eff_cooldown, 65535u);
                            }
                         }
                      }
@@ -2644,11 +2744,13 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
    bool want_vram_shadow = false;
 #endif
 
-   /* Align all >= 2 MB VRAM, BAR1, and VRAM-shadow allocations to 2 MB so both
-    * phys_or_iova and GPU VA hit the 2 MB PD0 huge-page fast path in nvgpu_mmu_map_ex()
-    * (any < 2 MB remainder tail is mapped with 4 KB PTEs without inflating size_B). */
-   if ((!use_gart || want_bar1 || try_opp_bar1 || want_vram_shadow) && size_B >= (2ULL << 20)) {
+   /* Align all >= 2 MB allocations to 2 MB and all >= 64 KB allocations to 64 KB
+    * (without inflating size_B) so both phys_or_iova and GPU VA hit the 2 MB PD0
+    * and 64 KB PT_64K fast paths in nvgpu_mmu_map_ex(). */
+   if (size_B >= (2ULL << 20)) {
       align_B = MAX2(align_B, 2ULL << 20);
+   } else if (size_B >= 65536ULL) {
+      align_B = MAX2(align_B, 65536ULL);
    }
 
    struct nvkmd_nvgpu_mem *mem = CALLOC_STRUCT(nvkmd_nvgpu_mem);
@@ -2694,6 +2796,10 @@ nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *_dev,
          mem->gart_cache_mode = nvkmd_nvgpu_gart_cache_mode(flags, caller_coherent);
          if (nvgpu_vk_alloc_gart(dev->nvgpu, size_B, align_B,
                                  &mem->phys_or_iova, &mem->gart_cpu_ptr) == 0) {
+            allocated_gart = true;
+         } else if (align_B > 65536ULL &&
+                    nvgpu_vk_alloc_gart(dev->nvgpu, size_B, 65536ULL,
+                                        &mem->phys_or_iova, &mem->gart_cpu_ptr) == 0) {
             allocated_gart = true;
          } else if (allow_vram_shadow && size_B >= NVK_VRAM_SHADOW_CHUNK_B) {
             /* Seamless fallback to VRAM-shadow on DART exhaustion/fragmentation */

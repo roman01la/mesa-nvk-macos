@@ -1262,9 +1262,8 @@ nak_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 
    unsigned max_bytes = 128u / 8u;
    if (low->intrinsic == nir_intrinsic_ldc_nv ||
-       low->intrinsic == nir_intrinsic_ldcx_nv)
-      max_bytes = 64u / 8u;
-   else if (low->intrinsic == nir_intrinsic_ldc_global_nv)
+       low->intrinsic == nir_intrinsic_ldcx_nv ||
+       low->intrinsic == nir_intrinsic_ldc_global_nv)
       max_bytes = (nak && nak->sm >= 100) ? 16u : 8u;
 
    unsigned byte_load = num_components * (bit_size / 8);
@@ -1294,9 +1293,8 @@ nak_mem_access_size_align(nir_intrinsic_op intrin,
    unsigned chunk_bytes = MIN3(bytes_pow2, align, 16);
    assert(util_is_power_of_two_nonzero(chunk_bytes));
    if (intrin == nir_intrinsic_ldc_nv ||
-       intrin == nir_intrinsic_ldcx_nv)
-      chunk_bytes = MIN2(chunk_bytes, 8);
-   else if (intrin == nir_intrinsic_ldc_global_nv)
+       intrin == nir_intrinsic_ldcx_nv ||
+       intrin == nir_intrinsic_ldc_global_nv)
       chunk_bytes = MIN2(chunk_bytes, (nak && nak->sm >= 100) ? 16u : 8u);
 
    if ((intrin == nir_intrinsic_ldc_nv ||
@@ -1898,6 +1896,130 @@ nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
    }
 }
 
+static nir_loop *
+nak_get_innermost_loop(nir_cf_node *node)
+{
+   for (; node != NULL; node = node->parent) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (nir_loop_has_back_edge(loop))
+            return loop;
+      }
+   }
+   return NULL;
+}
+
+/* Sink register-pressure-neutral/reducing ALU, copies, and NAK input loads
+ * (ipa_nv, reorderable ald_nv) to the LCA of their uses without entering or
+ * leaving loops, and without demoting uniform values into divergent control
+ * flow on SMs with UGPRs.
+ */
+static bool
+nak_nir_opt_sink_late(nir_shader *nir, const struct nak_compiler *nak)
+{
+   const bool preserve_uniform = nak->sm >= 75 && !nak_debug_no_ugpr();
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata required = nir_metadata_block_index |
+                              nir_metadata_dominance |
+                              nir_metadata_dominance_lca;
+      if (preserve_uniform)
+         required |= nir_metadata_divergence;
+      nir_metadata_require(impl, required);
+
+      bool impl_progress = false;
+      nir_foreach_block_reverse(block, impl) {
+         nir_loop *def_loop = nak_get_innermost_loop(&block->cf_node);
+         bool def_block_uniform =
+            preserve_uniform && !nak_block_is_divergent(block);
+
+         nir_foreach_instr_reverse_safe(instr, block) {
+            bool can_sink = false;
+            switch (instr->type) {
+            case nir_instr_type_alu:
+               can_sink = nir_can_move_instr(
+                  instr, nir_move_copies | nir_move_alu |
+                         nir_dont_move_byte_word_vecs);
+               break;
+            case nir_instr_type_intrinsic: {
+               nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+               if (intrin->intrinsic == nir_intrinsic_ipa_nv ||
+                   (intrin->intrinsic == nir_intrinsic_ald_nv &&
+                    nir_intrinsic_can_reorder(intrin)))
+                  can_sink = true;
+               break;
+            }
+            default:
+               break;
+            }
+            if (!can_sink)
+               continue;
+
+            nir_def *def = nir_instr_def(instr);
+            nir_block *lca = NULL;
+            nir_foreach_use_including_if(use, def) {
+               lca = nir_dominance_lca(lca, nir_src_get_block(use));
+            }
+            if (!lca || lca == block)
+               continue;
+
+            bool keep_uniform = def_block_uniform && !def->divergent;
+            while (lca && lca != block &&
+                   (nak_get_innermost_loop(&lca->cf_node) != def_loop ||
+                    (keep_uniform && nak_block_is_divergent(lca)))) {
+               lca = lca->imm_dom;
+            }
+            if (!lca || lca == block)
+               continue;
+
+            assert(nir_block_dominates(block, lca));
+            nir_instr_remove(instr);
+            nir_instr_insert(nir_after_phis(lca), instr);
+            impl_progress = true;
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+static unsigned
+nak_count_uniform_cbuf_dwords(nir_shader *nir, bool *has_ttu_out)
+{
+   unsigned dwords = 0;
+   bool has_ttu = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         bool uniform_block = !nak_block_is_divergent(block);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic == nir_intrinsic_ttuopen_nv ||
+                intrin->intrinsic == nir_intrinsic_ttugo_nv) {
+               has_ttu = true;
+               continue;
+            }
+            if (!uniform_block)
+               continue;
+            if (intrin->intrinsic != nir_intrinsic_ldc_nv &&
+                intrin->intrinsic != nir_intrinsic_ldcx_nv)
+               continue;
+            if (!intrin->def.divergent) {
+               dwords += DIV_ROUND_UP(
+                  intrin->def.num_components * intrin->def.bit_size, 32);
+            }
+         }
+      }
+   }
+   if (has_ttu_out)
+      *has_ttu_out = has_ttu;
+   return dwords;
+}
+
 void
 nak_postprocess_nir(nir_shader *nir,
                     const struct nak_compiler *nak,
@@ -2128,14 +2250,45 @@ nak_postprocess_nir(nir_shader *nir,
    } while (progress);
 
    nir_move_options sink_opts =
-      nir_move_load_ubo | nir_move_load_ssbo | nir_move_load_global;
+      nir_move_const_undef | nir_move_load_ssbo | nir_move_load_global |
+      nir_move_load_image | nir_move_query_image |
+      nir_move_tex_load | nir_move_tex_query;
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
-      sink_opts |= nir_move_load_image | nir_move_query_image |
-                   nir_move_tex_load | nir_move_tex_lod | nir_move_tex_query;
+      sink_opts |= nir_move_tex_lod;
       if (nir->info.derivative_group == DERIVATIVE_GROUP_NONE)
          sink_opts |= nir_move_tex_sample;
    }
-   OPT(nir, nir_opt_sink, sink_opts);
+   OPT(nir, nak_nir_opt_sink_late, nak);
+   bool sank_mem = false;
+   if (nak->sm >= 100 && !nak_debug_no_ugpr()) {
+      /* On Blackwell (sm >= 100), uniform ldc_nv / ldcx_nv compile to
+       * LDCU.{32,64,128} into UGPRs only while they stay in uniform control
+       * flow.  Sink only divergent cbuf loads so convergent loads remain in
+       * their dominating uniform block.
+       */
+      sank_mem |= OPT(nir, nir_opt_sink, sink_opts);
+      nir_divergence_analysis(nir);
+      /* Only prevent sinking convergent cbuf loads into divergent blocks when
+       * total uniform cbuf dwords stay comfortably within Blackwell's 80 UGPRs.
+       * Large lighting/RT shaders (e.g. >40 dwords of cbuf loads) otherwise
+       * overflow UGPRs and spill to GPRs, costing occupancy.
+       */
+      bool has_ttu = false;
+      const unsigned uniform_cbuf_dwords =
+         nak_count_uniform_cbuf_dwords(nir, &has_ttu);
+      const unsigned cbuf_limit = has_ttu ? 48u : 96u;
+      if (uniform_cbuf_dwords <= cbuf_limit) {
+         sank_mem |= OPT(nir, nir_opt_sink,
+                         nir_move_load_ubo | nir_move_only_divergent);
+      } else {
+         sank_mem |= OPT(nir, nir_opt_sink, nir_move_load_ubo);
+      }
+   } else {
+      sink_opts |= nir_move_load_ubo;
+      sank_mem |= OPT(nir, nir_opt_sink, sink_opts);
+   }
+   if (sank_mem)
+      OPT(nir, nak_nir_opt_sink_late, nak);
    OPT(nir, nir_opt_move, nir_move_comparisons | nir_move_load_ubo);
 
    if (nak->sm < 70) {

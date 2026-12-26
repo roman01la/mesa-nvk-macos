@@ -172,6 +172,8 @@ can_sink_instr(nir_instr *instr, nir_move_options options, bool *can_mov_out_of_
           intrin->intrinsic == nir_intrinsic_load_global_pan ||
           intrin->intrinsic == nir_intrinsic_load_ubo ||
           intrin->intrinsic == nir_intrinsic_load_ubo_uniform_block_intel ||
+          intrin->intrinsic == nir_intrinsic_ldc_nv ||
+          intrin->intrinsic == nir_intrinsic_ldcx_nv ||
           intrin->intrinsic == nir_intrinsic_load_ssbo) {
          if (intrin->def.divergent) {
             if (options & nir_move_only_convergent)

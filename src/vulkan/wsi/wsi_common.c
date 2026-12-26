@@ -746,6 +746,9 @@ wsi_swapchain_init(const struct wsi_device *wsi,
                  chain->image_info.linear_size / (1024.0 * 1024.0));
       } else {
          /* Clean fallback to uncompressed readback */
+         fprintf(stderr, "[wsi-pack] compute setup failed (res=%d, %ux%u fmt=%d), falling back to raw readback\n",
+                 (int)pres, pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+                 (int)pCreateInfo->imageFormat);
          chain->image_info.pack_422 = false;
          wsi_configure_buffer_image(chain, pCreateInfo, 1, 1, &chain->image_info);
          if (chain->blit.pack_cmd_pools) {
@@ -4186,20 +4189,43 @@ wsi_pack_422_supported(const struct wsi_swapchain *chain,
       const char *e = getenv("NVK_WSI_PACK_422");
       s_pack_env = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
    }
-   if (!s_pack_env || chain->blit.queue == NULL)
+   if (!s_pack_env || chain->blit.queue == NULL ||
+       (pCreateInfo->imageExtent.width & 1U) != 0U ||
+       pCreateInfo->imageExtent.width < 64U) {
+      fprintf(stderr, "[wsi-pack] skipped (fmt=%d cs=%d %ux%u blit_q=%d env=%d)\n",
+              (int)pCreateInfo->imageFormat, (int)pCreateInfo->imageColorSpace,
+              pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+              chain->blit.queue != NULL ? 1 : 0, s_pack_env);
       return false;
-   if ((pCreateInfo->imageExtent.width & 1U) != 0U ||
-       pCreateInfo->imageExtent.width < 64U)
-      return false;
+   }
    switch (pCreateInfo->imageFormat) {
    case VK_FORMAT_B8G8R8A8_UNORM:
    case VK_FORMAT_B8G8R8A8_SRGB:
    case VK_FORMAT_R8G8B8A8_UNORM:
    case VK_FORMAT_R8G8B8A8_SRGB:
       return true;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      switch (pCreateInfo->imageColorSpace) {
+      case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+      case VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT:
+      case VK_COLOR_SPACE_DCI_P3_NONLINEAR_EXT:
+      case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
+      case VK_COLOR_SPACE_ADOBERGB_NONLINEAR_EXT:
+      case VK_COLOR_SPACE_PASS_THROUGH_EXT:
+         return true;
+      default:
+         break;
+      }
+      break;
    default:
-      return false;
+      break;
    }
+   fprintf(stderr, "[wsi-pack] skipped (fmt=%d cs=%d %ux%u blit_q=%d env=%d)\n",
+           (int)pCreateInfo->imageFormat, (int)pCreateInfo->imageColorSpace,
+           pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+           chain->blit.queue != NULL ? 1 : 0, s_pack_env);
+   return false;
 }
 #endif
 

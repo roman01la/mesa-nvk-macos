@@ -360,6 +360,15 @@ uint build(uint gid, uint level, uint begin_override, bool use_begin_override, R
             counts.w[0] = 1u;
             for (uint i = 1u; i <= NVK_TTU_LEVELS; ++i)
                counts.w[i] = 0u;
+            if (args.indirect != 0ul) {
+               Words ind = Words(args.indirect);
+               for (uint i = 0u; i < NVK_TTU_LEVELS; ++i) {
+                  ind.w[i * 4u + 0u] = 0u;
+                  ind.w[i * 4u + 1u] = 1u;
+                  ind.w[i * 4u + 2u] = 1u;
+                  ind.w[i * 4u + 3u] = 0u;
+               }
+            }
          }
          bool fits;
          uint ref = NVK_BVH_ROOT_NODE + gid * SIZEOF(nvk_bvh_box_node);
@@ -408,9 +417,16 @@ uint build(uint gid, uint level, uint begin_override, bool use_begin_override, R
       } else {
          if (level + 1u >= args.levels)
             return 0x20u;
-         first = begin + width + atomicAdd(counts.w[level + 1u], used);
+         uint prev_next = atomicAdd(counts.w[level + 1u], used);
+         first = begin + width + prev_next;
          if (first + used > nodes)
             return 0x08u;
+         if (args.indirect != 0ul) {
+            uint old_wgs = (prev_next + 63u) >> 6;
+            uint next_wgs = (prev_next + used + 63u) >> 6;
+            if (next_wgs > old_wgs)
+               atomicMax(Words(args.indirect).w[(level + 1u) * 4u], next_wgs);
+         }
       }
    }
    if (id == 0u) {

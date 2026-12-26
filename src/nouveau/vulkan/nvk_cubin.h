@@ -18,6 +18,7 @@ struct nvk_cubin_module {
    struct nv_cubin_module *info;
    bool has_fatbin;
    struct nv_fatbin fatbin;
+   uint8_t *jit_cubin_buf;
 };
 
 struct nvk_cubin_function {

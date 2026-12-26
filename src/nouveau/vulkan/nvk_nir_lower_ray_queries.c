@@ -1329,9 +1329,6 @@ init_ray_query_vars(nir_shader *shader, unsigned array_length, struct ray_query_
    } else if (ttu_cand_only) {
       dst->candidate = init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_candidate"));
       memset(&dst->trav, 0, sizeof(dst->trav));
-      dst->trav.ttu_resume_tmin =
-         rq_variable_create(dst, shader, array_length, glsl_uint_type(),
-                            VAR_NAME("_top_ttu_resume_tmin"));
       dst->trav.ttu_skips =
          rq_variable_create(dst, shader, array_length, glsl_uint_type(),
                             VAR_NAME("_top_ttu_skips"));
@@ -1359,6 +1356,12 @@ lower_ray_query_var(nir_shader *shader, nir_variable *ray_query,
    _mesa_hash_table_insert(ht, ray_query, vars);
 }
 
+enum rq_intersection_type {
+   intersection_type_none,
+   intersection_type_triangle,
+   intersection_type_aabb
+};
+
 static void
 copy_candidate_to_closest(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
@@ -1366,8 +1369,14 @@ copy_candidate_to_closest(nir_builder *b, nir_def *index, struct ray_query_vars 
    rq_copy_var(b, index, vars->closest.barycentrics, vars->candidate.barycentrics, 0x3);
    rq_copy_var(b, index, vars->closest.geometry_id_and_flags, vars->candidate.geometry_id_and_flags, 0x1);
    rq_copy_var(b, index, vars->closest.instance_addr, vars->candidate.instance_addr, 0x1);
-   rq_copy_var(b, index, vars->closest.intersection_type, vars->candidate.intersection_type, 0x1);
-   rq_copy_var(b, index, vars->closest.opaque, vars->candidate.opaque, 0x1);
+   if (vars->ttu_cand_only) {
+      rq_store_var(b, index, vars->closest.intersection_type,
+                   nir_imm_int(b, intersection_type_triangle), 0x1);
+      rq_store_var(b, index, vars->closest.opaque, nir_imm_false(b), 0x1);
+   } else {
+      rq_copy_var(b, index, vars->closest.intersection_type, vars->candidate.intersection_type, 0x1);
+      rq_copy_var(b, index, vars->closest.opaque, vars->candidate.opaque, 0x1);
+   }
    rq_copy_var(b, index, vars->closest.frontface, vars->candidate.frontface, 0x1);
    rq_copy_var(b, index, vars->closest.sbt_offset_and_flags, vars->candidate.sbt_offset_and_flags, 0x1);
    rq_copy_var(b, index, vars->closest.primitive_id, vars->candidate.primitive_id, 0x1);
@@ -1388,12 +1397,6 @@ insert_terminate_on_first_hit(nir_builder *b, nir_def *index, struct ray_query_v
    }
    nir_pop_if(b, NULL);
 }
-
-enum rq_intersection_type {
-   intersection_type_none,
-   intersection_type_triangle,
-   intersection_type_aabb
-};
 
 static void
 lower_rq_confirm_intersection(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
@@ -1438,7 +1441,7 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
 
    rq_store_var(b, index, vars->root_bvh_base, accel_struct, 0x1);
    if (vars->ttu_cand_only) {
-      rq_store_var(b, index, vars->trav.ttu_resume_tmin, nir_imm_int(b, 0), 0x1);
+      rq_store_var(b, index, vars->candidate.t, nir_imm_float(b, 0.0f), 0x1);
       rq_store_var(b, index, vars->trav.ttu_skips, nir_imm_int(b, 0), 0x1);
    } else if (!vars->ttu_only) {
       rq_store_var(b, index, vars->trav.origin, instr->src[4].ssa, 0x7);
@@ -1472,6 +1475,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_intersection_barycentrics:
       return rq_load_var(b, index, intersection->barycentrics);
    case nir_ray_query_value_intersection_candidate_aabb_opaque:
+      if (vars->ttu_cand_only)
+         return nir_imm_false(b);
       return nir_iand(b, rq_load_var(b, index, vars->candidate.opaque),
                       nir_ieq_imm(b, rq_load_var(b, index, vars->candidate.intersection_type),
                                   intersection_type_aabb));
@@ -1524,6 +1529,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_intersection_t:
       return rq_load_var(b, index, intersection->t);
    case nir_ray_query_value_intersection_type: {
+      if (vars->ttu_cand_only && !committed)
+         return nir_imm_int(b, intersection_type_triangle - 1);
       nir_def *intersection_type = rq_load_var(b, index, intersection->intersection_type);
       if (!committed)
          intersection_type = nir_iadd_imm(b, intersection_type, -1);
@@ -1652,12 +1659,9 @@ lower_rq_proceed_ttu_only(nir_builder *b, nir_def *index, struct ray_query_vars 
             nir_def *dir = rq_load_var(b, index, vars->direction);
             nir_def *tmin = rq_load_var(b, index, vars->tmin);
             nir_def *tmax = rq_load_var(b, index, vars->closest.t);
-            nir_def *cull_back = nir_test_mask(b, flags, SpvRayFlagsCullBackFacingTrianglesKHRMask);
-            nir_def *cull_front = nir_test_mask(b, flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask);
-            nir_def *hw_cull_ok = nir_inot(b, nir_iand(b, cull_back, cull_front));
-            nir_def *face_cull = nir_bcsel(b, hw_cull_ok,
-                                           nir_iand_imm(b, flags, 0x30u),
-                                           nir_imm_int(b, 0));
+            nir_def *cull_bits = nir_iand_imm(b, flags, 0x30u);
+            nir_def *hw_cull_ok = nir_ine_imm(b, cull_bits, 0x30u);
+            nir_def *face_cull = nir_bcsel(b, hw_cull_ok, cull_bits, nir_imm_int(b, 0));
             nir_def *needs_fo = nir_test_mask(b, inv, NVK_TTU_FLAG_FORCE_OPAQUE_ONLY);
             nir_def *auto_confirm = nir_test_mask(b, flags, NVK_RAY_FLAG_AUTO_CONFIRM_TRIANGLES);
             nir_def *all_opaque = nir_ior(b, nir_inot(b, needs_fo),
@@ -1893,12 +1897,10 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
             nir_def *origin = rq_load_var(b, index, vars->origin);
             nir_def *dir = rq_load_var(b, index, vars->direction);
             nir_def *tmin = rq_load_var(b, index, vars->tmin);
-            nir_def *cull_back = nir_test_mask(b, flags, SpvRayFlagsCullBackFacingTrianglesKHRMask);
-            nir_def *cull_front = nir_test_mask(b, flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask);
-            nir_def *hw_cull_ok = nir_inot(b, nir_iand(b, cull_back, cull_front));
-            nir_def *face_cull = nir_bcsel(b, hw_cull_ok,
-                                           nir_iand_imm(b, flags, 0x30u),
-                                           nir_imm_int(b, 0));
+            nir_def *tmax = rq_load_var(b, index, vars->closest.t);
+            nir_def *cull_bits = nir_iand_imm(b, flags, 0x30u);
+            nir_def *hw_cull_ok = nir_ine_imm(b, cull_bits, 0x30u);
+            nir_def *face_cull = nir_bcsel(b, hw_cull_ok, cull_bits, nir_imm_int(b, 0));
             nir_def *needs_fo = nir_test_mask(b, inv, NVK_TTU_FLAG_FORCE_OPAQUE_ONLY);
             nir_def *auto_confirm = nir_test_mask(b, flags, NVK_RAY_FLAG_AUTO_CONFIRM_TRIANGLES);
             nir_def *all_opaque = nir_ior(b, nir_inot(b, needs_fo),
@@ -1913,13 +1915,16 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                                          nir_iand(b, nvk_ray_flag_terminate_on_first_hit(b, flags),
                                                   hw_cull_ok));
 
-            nir_def *res_tmin = rq_load_var(b, index, vars->trav.ttu_resume_tmin);
+            /* Reuse candidate.t (> 0 once a candidate has been yielded) to derive
+             * the +1 ULP resume tmin without carrying an extra loop-live GPR. */
+            nir_def *cand_t = rq_load_var(b, index, vars->candidate.t);
             nir_def *res_skips = rq_load_var(b, index, vars->trav.ttu_skips);
-            nir_def *is_resuming = nir_ine_imm(b, res_tmin, 0);
+            nir_def *is_resuming = nir_ine_imm(b, cand_t, 0);
 
             nir_variable *ttu_tmin = nir_local_variable_create(b->impl, glsl_uint_type(), "ttu_cand_tmin");
             nir_variable *ttu_skips = nir_local_variable_create(b->impl, glsl_uint_type(), "ttu_cand_skips");
-            nir_store_var(b, ttu_tmin, nir_bcsel(b, is_resuming, res_tmin, tmin), 0x1);
+            nir_store_var(b, ttu_tmin,
+                          nir_bcsel(b, is_resuming, nir_iadd_imm(b, cand_t, 1), tmin), 0x1);
             nir_store_var(b, ttu_skips, nir_bcsel(b, is_resuming, res_skips, nir_imm_int(b, 0)), 0x1);
 
             nir_loop *inner = nir_push_loop(b);
@@ -1927,14 +1932,12 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                nir_loop_add_continue_construct(inner);
                nir_def *cur_tmin = nir_load_var(b, ttu_tmin);
                nir_def *skips = nir_load_var(b, ttu_skips);
-               nir_def *tmax = rq_load_var(b, index, vars->closest.t);
 
                /* Fast post-confirm / max-skips exit with 0 TTU traces. */
                nir_push_if(b, nir_ior(b, nir_fge(b, cur_tmin, tmax),
                                          nir_uge_imm(b, skips, NVK_TTU_ONLY_MAX_SKIPS)));
                {
                   emit_ttu_diag_inc(b, diag_addr, 10); /* ttu_culled_tmax_done */
-                  rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
                   nir_jump(b, nir_jump_break);
                }
                nir_pop_if(b, NULL);
@@ -1944,7 +1947,6 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                nir_push_if(b, nir_inot(b, hit.hit));
                {
                   emit_ttu_diag_inc(b, diag_addr, 7); /* ttu_miss_done */
-                  rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
                   nir_jump(b, nir_jump_break);
                }
                nir_pop_if(b, NULL);
@@ -1958,7 +1960,6 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                nir_push_if(b, nir_inot(b, ok));
                {
                   emit_ttu_diag_inc(b, diag_addr, 11); /* ttu_fail_ok_bounds */
-                  rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
                   nir_jump(b, nir_jump_break);
                }
                nir_pop_if(b, NULL);
@@ -1983,7 +1984,6 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                   nir_push_if(b, nir_uge(b, hit.prim, n));
                   {
                      emit_ttu_diag_inc(b, diag_addr, 12); /* ttu_fail_prim_bounds */
-                     rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
                      nir_jump(b, nir_jump_break);
                   }
                   nir_pop_if(b, NULL);
@@ -2028,7 +2028,6 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                         rq_store_var(b, index, vars->closest.intersection_type,
                                      nir_imm_int(b, intersection_type_triangle), 0x1);
                         emit_ttu_diag_inc(b, diag_addr, 8); /* ttu_hit_done */
-                        rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
                         nir_jump(b, nir_jump_break);
                      }
                      nir_push_else(b, NULL);
@@ -2040,12 +2039,7 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                         rq_store_var(b, index, vars->candidate.geometry_id_and_flags, geom_flags, 0x1);
                         rq_store_var(b, index, vars->candidate.barycentrics, hit.bary, 0x3);
                         rq_store_var(b, index, vars->candidate.t, hit.t, 0x1);
-                        rq_store_var(b, index, vars->candidate.opaque, nir_imm_false(b), 0x1);
                         rq_store_var(b, index, vars->candidate.frontface, frontface, 0x1);
-                        rq_store_var(b, index, vars->candidate.intersection_type,
-                                     nir_imm_int(b, intersection_type_triangle), 0x1);
-                        rq_store_var(b, index, vars->trav.ttu_resume_tmin,
-                                     nir_iadd_imm(b, hit.t, 1), 0x1);
                         rq_store_var(b, index, vars->trav.ttu_skips,
                                      nir_iadd_imm(b, skips, 1), 0x1);
                         nir_store_var(b, yielded, nir_imm_true(b), 0x1);
@@ -2076,26 +2070,19 @@ lower_rq_proceed_ttu_cand(nir_builder *b, nir_def *index, struct ray_query_vars 
                   emit_ttu_diag_inc(b, diag_addr, 13); /* ttu_fail_max_skips */
                   nir_pop_if(b, NULL);
                }
-               rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
                nir_jump(b, nir_jump_break);
             }
             nir_pop_loop(b, inner);
          }
-         nir_push_else(b, NULL);
-         {
-            rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
-         }
          nir_pop_if(b, NULL);
-      }
-      nir_push_else(b, NULL);
-      {
-         rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
       }
       nir_pop_if(b, NULL);
    }
    nir_pop_if(b, NULL);
 
-   return nir_load_var(b, yielded);
+   nir_def *res = nir_load_var(b, yielded);
+   rq_store_var(b, index, vars->incomplete, res, 0x1);
+   return res;
 }
 
 static nir_def *

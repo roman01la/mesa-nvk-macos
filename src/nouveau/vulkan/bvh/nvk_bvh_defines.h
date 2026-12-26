@@ -96,10 +96,19 @@ struct nvk_bvh_header {
 struct nvk_ttu_args {
    VOID_REF bvh;
    VOID_REF scratch;
+   VOID_REF indirect;
    uint32_t leaf_count;
    uint32_t is_tlas;
    uint32_t level;
    uint32_t levels;
+};
+
+struct nvk_ttu_refit_args {
+   VOID_REF bvh;
+   VOID_REF ir;
+   VOID_REF scratch;
+   uint32_t leaf_count;
+   uint32_t pass;
 };
 
 /* One identity TLAS enclosing each BLAS for hybrid traversal. */

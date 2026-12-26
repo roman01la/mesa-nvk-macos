@@ -147,16 +147,47 @@ fn lower_par_copy(pc: OpParCopy, sm: &ShaderModelInfo) -> MappedInstrs {
             ready.push(i);
         }
     }
-    while let Some(dst_idx) = ready.pop() {
+    let mut tmp_val: Option<SrcRef> = None;
+    let mut last_used_tmp = false;
+    while !ready.is_empty() {
+        let dst_idx = if last_used_tmp {
+            if let Some(cached_src) = tmp_val.as_ref() {
+                if let Some(pos) = ready.iter().rposition(|&idx| {
+                    graph.src(idx).is_some_and(|s_idx| {
+                        let d = vals[idx].as_reg().unwrap();
+                        let s = &vals[s_idx];
+                        copy_needs_tmp(d, s) && s == cached_src
+                    })
+                }) {
+                    ready.remove(pos)
+                } else {
+                    ready.pop().unwrap()
+                }
+            } else {
+                ready.pop().unwrap()
+            }
+        } else {
+            ready.pop().unwrap()
+        };
+
         if let Some(src_idx) = graph.src(dst_idx) {
             let dst = *vals[dst_idx].as_reg().unwrap();
             let src = vals[src_idx].clone();
             if copy_needs_tmp(&dst, &src) {
                 let tmp = pc.tmp.expect("This copy needs a temporary").comp(0);
-                b.copy_to(tmp.into(), src.into());
+                if tmp_val.as_ref() != Some(&src) {
+                    b.copy_to(tmp.into(), src.clone().into());
+                    tmp_val = Some(src);
+                }
                 b.copy_to(dst.into(), tmp.into());
+                last_used_tmp = true;
             } else {
                 b.copy_to(dst.into(), src.into());
+                last_used_tmp = false;
+            }
+            if tmp_val.as_ref() == Some(&SrcRef::Reg(dst)) {
+                tmp_val = None;
+                last_used_tmp = false;
             }
             if graph.del_edge(dst_idx, src_idx) {
                 ready.push(src_idx);
@@ -271,5 +302,119 @@ impl Shader<'_> {
                 _ => [instr].into(),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_copies(
+        instrs: &[Instr],
+        init: &[(RegRef, u32)],
+    ) -> FxHashMap<RegRef, u32> {
+        let mut state: FxHashMap<RegRef, u32> = init.iter().copied().collect();
+        for instr in instrs {
+            match &instr.op {
+                Op::Copy(copy) => {
+                    let dst = *copy.dst.as_reg().unwrap();
+                    let val = match copy.src.src_ref {
+                        SrcRef::Zero => 0,
+                        SrcRef::Imm32(v) => v,
+                        SrcRef::Reg(r) => *state.get(&r).unwrap(),
+                        _ => panic!("Unexpected src in test"),
+                    };
+                    state.insert(dst, val);
+                }
+                Op::Swap(swap) => {
+                    let x = *swap.dsts[0].as_reg().unwrap();
+                    let y = *swap.dsts[1].as_reg().unwrap();
+                    let vx = *state.get(&x).unwrap();
+                    let vy = *state.get(&y).unwrap();
+                    state.insert(x, vy);
+                    state.insert(y, vx);
+                }
+                _ => panic!("Unexpected op in lowered par_copy"),
+            }
+        }
+        state
+    }
+
+    #[test]
+    fn caches_repeated_tmp_const_to_mem() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let m0 = RegRef::new(RegFile::Mem, 0, 1);
+        let m1 = RegRef::new(RegFile::Mem, 1, 1);
+        let m2 = RegRef::new(RegFile::Mem, 2, 1);
+        let m3 = RegRef::new(RegFile::Mem, 3, 1);
+        let tmp = RegRef::new(RegFile::GPR, 32, 2);
+
+        let mut pc = OpParCopy::new();
+        pc.tmp = Some(tmp);
+        pc.push(m0.into(), Src::ZERO);
+        pc.push(m1.into(), 42u32.into());
+        pc.push(m2.into(), Src::ZERO);
+        pc.push(m3.into(), 42u32.into());
+
+        let lowered = lower_par_copy(pc, &sm);
+        let instrs: Vec<Instr> = lowered.into_iter().collect();
+
+        // 2 tmp loads (0 and 42) + 4 Mem stores = 6 copies instead of 8
+        assert_eq!(instrs.len(), 6);
+        let final_state = eval_copies(&instrs, &[]);
+        assert_eq!(final_state[&m0], 0);
+        assert_eq!(final_state[&m1], 42);
+        assert_eq!(final_state[&m2], 0);
+        assert_eq!(final_state[&m3], 42);
+    }
+
+    #[test]
+    fn preserves_semantics_with_ugpr_chain_and_mem_copies() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let m0 = RegRef::new(RegFile::Mem, 0, 1);
+        let m1 = RegRef::new(RegFile::Mem, 1, 1);
+        let u0 = RegRef::new(RegFile::UGPR, 0, 1);
+        let u1 = RegRef::new(RegFile::UGPR, 1, 1);
+        let tmp = RegRef::new(RegFile::GPR, 32, 2);
+
+        let mut pc = OpParCopy::new();
+        pc.tmp = Some(tmp);
+        pc.push(m0.into(), u0.into());
+        pc.push(u0.into(), u1.into());
+        pc.push(m1.into(), u0.into());
+
+        let lowered = lower_par_copy(pc, &sm);
+        let instrs: Vec<Instr> = lowered.into_iter().collect();
+
+        // 1 tmp load (u0) + 2 Mem stores + 1 u0=u1 copy = 4 copies
+        assert_eq!(instrs.len(), 4);
+        let final_state = eval_copies(&instrs, &[(u0, 111), (u1, 222)]);
+        assert_eq!(final_state[&m0], 111);
+        assert_eq!(final_state[&m1], 111);
+        assert_eq!(final_state[&u0], 222);
+    }
+
+    #[test]
+    fn skips_self_copy_and_lowers_gpr_cycle() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let r0 = RegRef::new(RegFile::GPR, 0, 1);
+        let r1 = RegRef::new(RegFile::GPR, 1, 1);
+        let r2 = RegRef::new(RegFile::GPR, 2, 1);
+        let tmp = RegRef::new(RegFile::GPR, 32, 1);
+
+        let mut pc = OpParCopy::new();
+        pc.tmp = Some(tmp);
+        pc.push(r0.into(), r1.into());
+        pc.push(r1.into(), r0.into());
+        pc.push(r2.into(), r2.into());
+
+        let lowered = lower_par_copy(pc, &sm);
+        let instrs: Vec<Instr> = lowered.into_iter().collect();
+
+        assert_eq!(instrs.len(), 3);
+        let final_state = eval_copies(&instrs, &[(r0, 10), (r1, 20), (r2, 30)]);
+        assert_eq!(final_state[&r0], 20);
+        assert_eq!(final_state[&r1], 10);
+        assert_eq!(final_state[&r2], 30);
     }
 }

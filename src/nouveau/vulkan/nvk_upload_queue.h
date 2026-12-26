@@ -25,6 +25,7 @@ struct nvk_upload_queue {
 
    uint32_t *last_launch_dma_dw;
    uint32_t last_launch_dma_val;
+   uint32_t disjoint_unflushed_B;
    uint64_t dirty_bloom[256];
    bool dirty_all;
    bool shadow_disjoint_batch;

@@ -252,7 +252,9 @@ static bool
 mesa_db_zap(struct mesa_cache_db *db)
 {
    /* Disable cache to prevent the recurring faults */
+   pthread_rwlock_wrlock(&db->index_rwlock);
    db->alive = false;
+   pthread_rwlock_unlock(&db->index_rwlock);
 
    /* Zap corrupted database files to start over from a clean slate */
    if (!mesa_db_truncate(db->cache.file, 0) ||
@@ -296,17 +298,23 @@ mesa_db_update_index(struct mesa_cache_db *db)
    if (file_length < db->index.offset)
       return false;
 
+   if (file_length == db->index.offset)
+      return true;
+
    if (!mesa_db_seek(db->index.file, db->index.offset))
       return false;
 
-   old_entries = _mesa_hash_table_num_entries(&db->index_db->table);
    new_entries = (file_length - db->index.offset) / sizeof(*index_entries);
-   _mesa_hash_table_reserve(&db->index_db->table, old_entries + new_entries);
-
    new_index_size = new_entries * sizeof(*index_entries);
    index_entries = malloc(new_index_size);
+   if (!index_entries)
+      return false;
    if (!mesa_db_read_data(db->index.file, index_entries, new_index_size))
       goto error;
+
+   pthread_rwlock_wrlock(&db->index_rwlock);
+   old_entries = _mesa_hash_table_num_entries(&db->index_db->table);
+   _mesa_hash_table_reserve(&db->index_db->table, old_entries + new_entries);
 
    for (i = 0, index_entry = index_entries; i < new_entries; i++, index_entry++) {
       /* Check whether the index entry looks valid or we have a corrupted DB */
@@ -326,6 +334,7 @@ mesa_db_update_index(struct mesa_cache_db *db)
 
       db->index.offset += sizeof(*index_entry);
    }
+   pthread_rwlock_unlock(&db->index_rwlock);
 
    if (mesa_db_seek(db->index.file, db->index.offset) &&
        db->index.offset == file_length)
@@ -339,9 +348,11 @@ error:
 static void
 mesa_db_hash_table_reset(struct mesa_cache_db *db)
 {
+   pthread_rwlock_wrlock(&db->index_rwlock);
    _mesa_hash_table_u64_clear(db->index_db);
    ralloc_free(db->mem_ctx);
    db->mem_ctx = ralloc_context(NULL);
+   pthread_rwlock_unlock(&db->index_rwlock);
 }
 
 static bool
@@ -392,10 +403,13 @@ mesa_db_load(struct mesa_cache_db *db, bool reload)
          goto fail;
    }
 
+   pthread_rwlock_wrlock(&db->index_rwlock);
+   db->alive = true;
+   pthread_rwlock_unlock(&db->index_rwlock);
+   __atomic_store_n(&db->last_sync_ns, os_time_get_nano(), __ATOMIC_RELEASE);
+
    if (!reload)
       mesa_db_unlock(db);
-
-   db->alive = true;
 
    return true;
 
@@ -699,6 +713,8 @@ mesa_cache_db_open(struct mesa_cache_db *db, const char *cache_path)
       goto close_index;
 
    simple_mtx_init(&db->flock_mtx, mtx_plain);
+   pthread_rwlock_init(&db->index_rwlock, NULL);
+   db->last_sync_ns = 0;
 
    db->index_db = _mesa_hash_table_u64_create(NULL);
    if (!db->index_db)
@@ -712,6 +728,7 @@ mesa_cache_db_open(struct mesa_cache_db *db, const char *cache_path)
 destroy_hash:
    _mesa_hash_table_u64_destroy(db->index_db);
 destroy_mtx:
+   pthread_rwlock_destroy(&db->index_rwlock);
    simple_mtx_destroy(&db->flock_mtx);
 
    ralloc_free(db->mem_ctx);
@@ -743,6 +760,7 @@ void
 mesa_cache_db_close(struct mesa_cache_db *db)
 {
    _mesa_hash_table_u64_destroy(db->index_db);
+   pthread_rwlock_destroy(&db->index_rwlock);
    simple_mtx_destroy(&db->flock_mtx);
    ralloc_free(db->mem_ctx);
 
@@ -774,6 +792,28 @@ mesa_cache_db_read_entry(struct mesa_cache_db *db,
    struct mesa_index_db_hash_entry *hash_entry;
    void *data = NULL;
 
+   /* Fast shared-read miss path: avoid 50x open()/flock()/fseek()/close()
+    * syscalls across all multipart DB partitions on every cold cache miss.
+    * Intra-process writes update index_db immediately under index_rwlock;
+    * cross-process updates are picked up by one thread per 2s window. */
+   const int64_t now = os_time_get_nano();
+   int64_t last = __atomic_load_n(&db->last_sync_ns, __ATOMIC_ACQUIRE);
+   bool need_disk_sync = (now - last >= 2000000000LL);
+   if (need_disk_sync) {
+      if (!__atomic_compare_exchange_n(&db->last_sync_ns, &last, now, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+         need_disk_sync = false;
+   }
+   if (!need_disk_sync) {
+      pthread_rwlock_rdlock(&db->index_rwlock);
+      bool alive = db->alive;
+      bool found = alive &&
+         (_mesa_hash_table_u64_search(db->index_db, hash) != NULL);
+      pthread_rwlock_unlock(&db->index_rwlock);
+      if (!alive || !found)
+         return NULL;
+   }
+
    if (!mesa_db_lock(db))
       return NULL;
 
@@ -785,6 +825,8 @@ mesa_cache_db_read_entry(struct mesa_cache_db *db,
 
    if (!mesa_db_update_index(db))
       goto fail_fatal;
+
+   __atomic_store_n(&db->last_sync_ns, os_time_get_nano(), __ATOMIC_RELEASE);
 
    hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
    if (!hash_entry)
@@ -900,15 +942,7 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
    index_entry.size = blob_size;
    index_entry.last_access_time = os_time_get_nano();
    index_entry.cache_db_file_offset = ftell(db->cache.file);
-
-   hash_entry = ralloc(db->mem_ctx, struct mesa_index_db_hash_entry);
-   if (!hash_entry)
-      goto fail;
-
-   hash_entry->cache_db_file_offset = index_entry.cache_db_file_offset;
-   hash_entry->index_db_file_offset = ftell(db->index.file);
-   hash_entry->last_access_time = index_entry.last_access_time;
-   hash_entry->size = index_entry.size;
+   const uint64_t index_file_offset = ftell(db->index.file);
 
    if (!mesa_db_write(db->cache.file, &cache_entry) ||
        !mesa_db_write_data(db->cache.file, blob, blob_size) ||
@@ -920,7 +954,20 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
 
    db->index.offset = ftell(db->index.file);
 
-   _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
+   pthread_rwlock_wrlock(&db->index_rwlock);
+   hash_entry = ralloc(db->mem_ctx, struct mesa_index_db_hash_entry);
+   if (hash_entry) {
+      hash_entry->cache_db_file_offset = index_entry.cache_db_file_offset;
+      hash_entry->index_db_file_offset = index_file_offset;
+      hash_entry->last_access_time = index_entry.last_access_time;
+      hash_entry->size = index_entry.size;
+      _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
+   }
+   pthread_rwlock_unlock(&db->index_rwlock);
+   __atomic_store_n(&db->last_sync_ns, os_time_get_nano(), __ATOMIC_RELEASE);
+
+   if (!hash_entry)
+      goto fail;
 
    mesa_db_unlock(db);
 
@@ -930,8 +977,6 @@ fail_fatal:
    mesa_db_zap(db);
 fail:
    mesa_db_unlock(db);
-
-   ralloc_free(hash_entry);
 
    return false;
 }

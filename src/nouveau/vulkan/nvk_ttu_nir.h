@@ -56,7 +56,7 @@ nvk_ttu_trace(nir_builder *b, nir_def *tlas_root, nir_def *origin,
       .prim = nir_iand_imm(b, ref, 0xfffff),
       .direct = nir_ieq_imm(b, nir_ushr_imm(b, ref, 20), 0x400),
       .instance = nir_iadd_imm(b, id, -1),
-      .frontface = nir_ieq_imm(b, nir_iand_imm(b, raw_u, 0x80000000u), 0),
+      .frontface = nir_ige_imm(b, raw_u, 0),
       .bary = nir_vec2(b, nir_fabs(b, raw_u), nir_channel(b, q30, 3)),
    };
 }

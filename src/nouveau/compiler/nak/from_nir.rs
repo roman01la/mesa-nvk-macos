@@ -403,7 +403,208 @@ struct ShaderFromNir<'a> {
     end_block_id: u32,
     ssa_map: FxHashMap<u32, Vec<SSAValue>>,
     saturated: FxHashSet<*const nir_def>,
+    has_bindless_b128_ldc: bool,
     nir_instr_printer: NirInstrPrinter,
+}
+
+fn adjust_ldc_cbuf_offset(
+    b: &mut impl SSABuilder,
+    cb: &CBufRef,
+    off: &Src,
+    delta_B: u16,
+) -> (CBufRef, Src) {
+    if delta_B == 0 {
+        return (cb.clone(), off.clone());
+    }
+    if off.is_zero() {
+        (cb.clone().offset(delta_B), 0.into())
+    } else if let Some(new_off) = (cb.offset as i16).checked_add(delta_B as i16)
+    {
+        (
+            CBufRef {
+                buf: cb.buf.clone(),
+                offset: new_off as u16,
+            },
+            off.clone(),
+        )
+    } else {
+        let new_off = b.iadd(off.clone(), u32::from(delta_B).into(), 0.into());
+        (cb.clone(), new_off.into())
+    }
+}
+
+fn emit_ldc_indexed(
+    b: &mut impl SSABuilder,
+    dst: &SSARef,
+    cb: CBufRef,
+    off: Src,
+    size_B: u8,
+    can_use_b128: bool,
+) {
+    if size_B < 4 {
+        b.push_op(OpLdc {
+            dst: dst.clone().into(),
+            cb: cb.into(),
+            offset: off,
+            mode: LdcMode::Indexed,
+            mem_type: MemType::from_size(size_B, false),
+        });
+        return;
+    }
+
+    assert!(size_B % 4 == 0);
+    let max_chunk_B: u8 = if can_use_b128 { 16 } else { 8 };
+    let mut byte_off: u8 = 0;
+    while byte_off < size_B {
+        let rem = size_B - byte_off;
+        let chunk_B = if rem >= 16 && max_chunk_B >= 16 {
+            16
+        } else if rem >= 8 {
+            8
+        } else {
+            4
+        };
+        let comp_start = usize::from(byte_off / 4);
+        let comp_count = usize::from(chunk_B / 4);
+        let chunk_dst = SSARef::new(&dst[comp_start..(comp_start + comp_count)]);
+        let (chunk_cb, chunk_off) =
+            adjust_ldc_cbuf_offset(b, &cb, &off, u16::from(byte_off));
+        if chunk_B == 4 && chunk_off.is_zero() {
+            b.copy_to(chunk_dst[0].into(), chunk_cb.into());
+        } else {
+            b.push_op(OpLdc {
+                dst: chunk_dst.into(),
+                cb: chunk_cb.into(),
+                offset: chunk_off,
+                mode: LdcMode::Indexed,
+                mem_type: MemType::from_size(chunk_B, false),
+            });
+        }
+        byte_off += chunk_B;
+    }
+}
+
+/// Ensures no `OpLdc` with `MemType::B128` will be lowered to warp `GPR` by
+/// `opt_uniform_instrs` (warp `LDC` only supports up to `B64`). This mirrors
+/// `opt_uniform_instrs`'s `r2ur` propagation so bindless handles whose
+/// producers lower to warp still split cleanly into two `B64` loads.
+fn split_lowered_b128_ldc(f: &mut Function, sm: &ShaderModelInfo) {
+    let mut r2ur: FxHashSet<SSAValue> = Default::default();
+
+    for b in f.blocks.iter_mut() {
+        let mut new_instrs = Vec::with_capacity(b.instrs.len());
+        for instr in b.instrs.drain(..) {
+            match &instr.op {
+                Op::Redux(_)
+                | Op::PhiDsts(_)
+                | Op::PhiSrcs(_)
+                | Op::Pin(_)
+                | Op::Unpin(_)
+                | Op::Vote(_)
+                | Op::Ldcg(_) => {
+                    new_instrs.push(instr);
+                    continue;
+                }
+                Op::Bra(_) if sm.sm() >= 80 => {
+                    if let PredRef::SSA(ssa) = &instr.pred.pred_ref {
+                        if ssa.file() == RegFile::UPred {
+                            new_instrs.push(instr);
+                            continue;
+                        }
+                    }
+                }
+                _ => (),
+            }
+
+            if !instr.is_uniform() {
+                new_instrs.push(instr);
+                continue;
+            }
+
+            let mut num_non_uniform_srcs = 0u32;
+            instr.for_each_ssa_use(|ssa| {
+                if !ssa.is_uniform() || r2ur.contains(ssa) {
+                    num_non_uniform_srcs += 1;
+                }
+            });
+
+            if sm.op_can_be_uniform(&instr.op) && num_non_uniform_srcs < 2 {
+                new_instrs.push(instr);
+                continue;
+            }
+
+            instr.for_each_ssa_def(|ssa| {
+                r2ur.insert(*ssa);
+            });
+
+            let is_b128_ldc = matches!(
+                &instr.op,
+                Op::Ldc(ldc) if ldc.mem_type == MemType::B128
+            );
+            if !is_b128_ldc {
+                new_instrs.push(instr);
+                continue;
+            }
+
+            let Op::Ldc(ldc) = instr.op else {
+                unreachable!()
+            };
+            let ldc = *ldc;
+            let Dst::SSA(dst_vec) = ldc.dst else {
+                unreachable!()
+            };
+            assert!(dst_vec.comps() == 4);
+            let SrcRef::CBuf(cb) = ldc.cb.src_ref else {
+                unreachable!()
+            };
+
+            let dst_lo = SSARef::new(&dst_vec[0..2]);
+            let dst_hi = SSARef::new(&dst_vec[2..4]);
+
+            let mut lo_instr = Instr::new(OpLdc {
+                dst: dst_lo.into(),
+                cb: cb.clone().into(),
+                offset: ldc.offset.clone(),
+                mode: ldc.mode,
+                mem_type: MemType::B64,
+            });
+            lo_instr.pred = instr.pred;
+            new_instrs.push(lo_instr);
+
+            let (cb_hi, off_hi) = if ldc.offset.is_zero() {
+                (cb.offset(8), 0.into())
+            } else if let Some(new_off) = (cb.offset as i16).checked_add(8) {
+                (
+                    CBufRef {
+                        buf: cb.buf,
+                        offset: new_off as u16,
+                    },
+                    ldc.offset,
+                )
+            } else {
+                let tmp = f.ssa_alloc.alloc(RegFile::UGPR);
+                let mut add_instr = Instr::new(OpIAdd3 {
+                    dst: tmp.into(),
+                    srcs: [ldc.offset, 8u32.into(), 0.into()],
+                    overflow: [Dst::None, Dst::None],
+                });
+                add_instr.pred = instr.pred;
+                new_instrs.push(add_instr);
+                (cb, tmp.into())
+            };
+
+            let mut hi_instr = Instr::new(OpLdc {
+                dst: dst_hi.into(),
+                cb: cb_hi.into(),
+                offset: off_hi,
+                mode: ldc.mode,
+                mem_type: MemType::B64,
+            });
+            hi_instr.pred = instr.pred;
+            new_instrs.push(hi_instr);
+        }
+        b.instrs = new_instrs;
+    }
 }
 
 impl<'a> ShaderFromNir<'a> {
@@ -428,6 +629,7 @@ impl<'a> ShaderFromNir<'a> {
             end_block_id: 0,
             ssa_map: Default::default(),
             saturated: Default::default(),
+            has_bindless_b128_ldc: false,
             nir_instr_printer: NirInstrPrinter::new().unwrap(),
         }
     }
@@ -3607,7 +3809,12 @@ impl<'a> ShaderFromNir<'a> {
                     (intrin.def.bit_size() / 8) * intrin.def.num_components();
                 let idx = &srcs[0];
 
-                let off = self.get_src(&srcs[1]);
+                let off_is_zero = srcs[1].is_zero();
+                let off = if off_is_zero {
+                    0.into()
+                } else {
+                    self.get_src(&srcs[1])
+                };
                 let off_imm = intrin.base() as u16;
 
                 let dst = b.alloc_ssa_vec(RegFile::GPR, size_B.div_ceil(4));
@@ -3618,7 +3825,9 @@ impl<'a> ShaderFromNir<'a> {
                         buf: CBuf::Binding(idx_imm),
                         offset: off_imm,
                     };
-                    if srcs[1].is_zero() && size_B >= 4 {
+                    if off_is_zero
+                        && (size_B == 4 || (size_B > 4 && self.sm.sm() < 100))
+                    {
                         for (i, comp) in dst.iter().enumerate() {
                             let i = u16::try_from(i).unwrap();
                             b.copy_to(
@@ -3627,13 +3836,17 @@ impl<'a> ShaderFromNir<'a> {
                             );
                         }
                     } else {
-                        b.push_op(OpLdc {
-                            dst: dst.clone().into(),
-                            cb: cb.into(),
-                            offset: off,
-                            mode: LdcMode::Indexed,
-                            mem_type: MemType::from_size(size_B, false),
-                        });
+                        let can_use_b128 = self.sm.sm() >= 100
+                            && dst.is_uniform()
+                            && off.is_uniform();
+                        emit_ldc_indexed(
+                            b,
+                            &dst,
+                            cb,
+                            off,
+                            size_B,
+                            can_use_b128,
+                        );
                     }
                 } else {
                     // In the IndexedSegmented mode, the hardware computes the
@@ -3645,18 +3858,69 @@ impl<'a> ShaderFromNir<'a> {
                     //
                     // So pack the index and offset accordingly
                     let idx = self.get_src(idx);
-                    let off_idx = b.prmt(off, idx, [0, 1, 4, 5]);
-                    let cb = CBufRef {
-                        buf: CBuf::Binding(0),
-                        offset: off_imm,
-                    };
-                    b.push_op(OpLdc {
-                        dst: dst.clone().into(),
-                        cb: cb.into(),
-                        offset: off_idx.into(),
-                        mode: LdcMode::IndexedSegmented,
-                        mem_type: MemType::from_size(size_B, false),
-                    });
+                    let base_off_idx =
+                        b.prmt(off.clone(), idx.clone(), [0, 1, 4, 5]);
+                    if size_B <= 8 {
+                        let cb = CBufRef {
+                            buf: CBuf::Binding(0),
+                            offset: off_imm,
+                        };
+                        b.push_op(OpLdc {
+                            dst: dst.clone().into(),
+                            cb: cb.into(),
+                            offset: base_off_idx.into(),
+                            mode: LdcMode::IndexedSegmented,
+                            mem_type: MemType::from_size(size_B, false),
+                        });
+                    } else {
+                        // IndexedSegmented cannot be uniform, so warp LDC
+                        // caps at B64; split larger loads into <= 8 B chunks.
+                        assert!(size_B % 4 == 0);
+                        let mut byte_off: u8 = 0;
+                        while byte_off < size_B {
+                            let rem = size_B - byte_off;
+                            let chunk_B = if rem >= 8 { 8 } else { 4 };
+                            let comp_start = usize::from(byte_off / 4);
+                            let comp_count = usize::from(chunk_B / 4);
+                            let chunk_dst = SSARef::new(
+                                &dst[comp_start..(comp_start + comp_count)],
+                            );
+                            let delta = u16::from(byte_off);
+                            let (chunk_off_imm, chunk_off_idx) = if delta == 0 {
+                                (off_imm, base_off_idx)
+                            } else if let Some(new_imm) =
+                                (off_imm as i16).checked_add(delta as i16)
+                            {
+                                (new_imm as u16, base_off_idx)
+                            } else {
+                                let bumped_off = b.iadd(
+                                    off.clone(),
+                                    u32::from(delta).into(),
+                                    0.into(),
+                                );
+                                (
+                                    off_imm,
+                                    b.prmt(
+                                        bumped_off.into(),
+                                        idx.clone(),
+                                        [0, 1, 4, 5],
+                                    ),
+                                )
+                            };
+                            let cb = CBufRef {
+                                buf: CBuf::Binding(0),
+                                offset: chunk_off_imm,
+                            };
+                            b.push_op(OpLdc {
+                                dst: chunk_dst.into(),
+                                cb: cb.into(),
+                                offset: chunk_off_idx.into(),
+                                mode: LdcMode::IndexedSegmented,
+                                mem_type: MemType::from_size(chunk_B, false),
+                            });
+                            byte_off += chunk_B;
+                        }
+                    }
                 }
                 self.set_dst(&intrin.def, dst);
             }
@@ -3665,7 +3929,12 @@ impl<'a> ShaderFromNir<'a> {
                     (intrin.def.bit_size() / 8) * intrin.def.num_components();
 
                 let handle = self.get_ssa_ref(&srcs[0]);
-                let off = self.get_src(&srcs[1]);
+                let off_is_zero = srcs[1].is_zero();
+                let off = if off_is_zero {
+                    0.into()
+                } else {
+                    self.get_src(&srcs[1])
+                };
 
                 let cb = CBufRef {
                     buf: CBuf::BindlessSSA(handle[..].try_into().unwrap()),
@@ -3673,7 +3942,9 @@ impl<'a> ShaderFromNir<'a> {
                 };
 
                 let dst = b.alloc_ssa_vec(RegFile::GPR, size_B.div_ceil(4));
-                if srcs[1].is_zero() && size_B >= 4 {
+                if off_is_zero
+                    && (size_B == 4 || (size_B > 4 && self.sm.sm() < 100))
+                {
                     for (i, comp) in dst.iter().enumerate() {
                         let i = u16::try_from(i).unwrap();
                         b.copy_to(
@@ -3682,13 +3953,15 @@ impl<'a> ShaderFromNir<'a> {
                         );
                     }
                 } else {
-                    b.push_op(OpLdc {
-                        dst: dst.clone().into(),
-                        cb: cb.into(),
-                        offset: off,
-                        mode: LdcMode::Indexed,
-                        mem_type: MemType::from_size(size_B, false),
-                    });
+                    let can_use_b128 = self.sm.sm() >= 100
+                        && dst.is_uniform()
+                        && handle.iter().all(|s| s.is_uniform())
+                        && off.is_uniform()
+                        && (off.is_zero() || self.sm.sm() >= 120);
+                    if can_use_b128 && size_B >= 16 {
+                        self.has_bindless_b128_ldc = true;
+                    }
+                    emit_ldc_indexed(b, &dst, cb, off, size_B, can_use_b128);
                 }
                 self.set_dst(&intrin.def, dst);
             }
@@ -4749,6 +5022,7 @@ impl<'a> ShaderFromNir<'a> {
         let mut phi_alloc = PhiAllocator::new();
         let mut phi_map = PhiAllocMap::new(&mut phi_alloc);
 
+        self.has_bindless_b128_ldc = false;
         self.parse_cf_list(&mut ssa_alloc, &mut phi_map, nfi.iter_body());
 
         let cfg = std::mem::take(&mut self.cfg).as_cfg(true);
@@ -4765,6 +5039,9 @@ impl<'a> ShaderFromNir<'a> {
             blocks: cfg,
         };
         f.repair_ssa();
+        if self.has_bindless_b128_ldc {
+            split_lowered_b128_ldc(&mut f, self.sm);
+        }
         f
     }
 

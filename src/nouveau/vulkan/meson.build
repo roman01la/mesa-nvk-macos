@@ -182,7 +182,7 @@ nvk_drirc = custom_target(
   ],
 )
 
-nvk_files += [nvk_bvh_encode_spv, nvk_bvh_copy_spv, nvk_bvh_omm_spv, nvk_bvh_ttu_spv]
+nvk_files += [nvk_bvh_encode_spv, nvk_bvh_copy_spv, nvk_bvh_omm_spv, nvk_bvh_ttu_spv, nvk_bvh_ttu_refit_spv]
 
 nvk_deps = [
   idep_nak,

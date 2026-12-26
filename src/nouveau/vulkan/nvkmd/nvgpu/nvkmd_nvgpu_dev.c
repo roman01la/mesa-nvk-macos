@@ -55,15 +55,28 @@ nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
       replay_start = heap_end;
       replay_end   = vk_info.client_va_base + vk_info.client_va_size;
    }
+   uint64_t main_sz = heap_end - heap_start;
+   uint64_t small_sz = (main_sz >= (16ULL << 30))
+                          ? (2ULL << 30)
+                          : ((main_sz / 8ULL) & ~((1ULL << 21) - 1ULL));
+   uint64_t small_start = heap_start;
+   uint64_t small_end = heap_start + small_sz;
+   uint64_t big_start = small_end;
    pthread_mutex_lock(&domain_lock);
    if (!domain.refs) {
       domain.ctx = dev->nvgpu;
+      domain.small_start = small_start;
+      domain.small_end = small_end;
       domain.replay_start = replay_start;
       domain.replay_end = replay_end;
       simple_mtx_init(&domain.heap_mutex, mtx_plain);
-      util_vma_heap_init(&domain.heap, heap_start, heap_end - heap_start);
+      util_vma_heap_init(&domain.small_heap, small_start, small_end - small_start);
+      util_vma_heap_init(&domain.heap, big_start, heap_end - big_start);
       util_vma_heap_init(&domain.replay_heap, replay_start, replay_end - replay_start);
-   } else if (domain.ctx != dev->nvgpu || domain.replay_start != replay_start ||
+   } else if (domain.ctx != dev->nvgpu ||
+              domain.small_start != small_start ||
+              domain.small_end != small_end ||
+              domain.replay_start != replay_start ||
               domain.replay_end != replay_end) {
       pthread_mutex_unlock(&domain_lock);
       goto fail;
@@ -71,7 +84,7 @@ nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
    domain.refs++;
    dev->domain = &domain;
    pthread_mutex_unlock(&domain_lock);
-   dev->base.va_start = heap_start;
+   dev->base.va_start = small_start;
    dev->base.va_end = replay_end;
    *dev_out = &dev->base;
    return VK_SUCCESS;
@@ -93,6 +106,7 @@ nvkmd_nvgpu_dev_destroy(struct nvkmd_dev *_dev)
    pthread_mutex_lock(&domain_lock);
    assert(dev->domain == &domain && domain.refs);
    if (--domain.refs == 0) {
+      util_vma_heap_finish(&domain.small_heap);
       util_vma_heap_finish(&domain.heap);
       util_vma_heap_finish(&domain.replay_heap);
       simple_mtx_destroy(&domain.heap_mutex);
