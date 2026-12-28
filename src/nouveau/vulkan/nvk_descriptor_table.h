@@ -30,6 +30,9 @@ struct nvk_descriptor_table {
 
    /* Stack for free descriptor elements */
    uint32_t *free_table;
+
+   /* Monotonic generation bumped on any table write or grow */
+   uint64_t dirty_gen;
 };
 
 VkResult nvk_descriptor_table_init(struct nvk_device *dev,

@@ -300,6 +300,7 @@ struct nak_qmd_cbuf {
 struct nak_qmd_info {
    uint64_t addr;
 
+   uint32_t code_size;
    uint32_t smem_size;
 
    uint32_t global_size[3];

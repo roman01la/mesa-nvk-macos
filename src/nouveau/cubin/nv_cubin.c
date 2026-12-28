@@ -11,6 +11,193 @@
 
 #ifdef USE_LIBELF
 #include <libelf.h>
+#else
+#include <stdlib.h>
+#include <string.h>
+
+/* Minimal bounds-checked in-memory ELF64 reader for cubin parsing on builds
+ * without external libelf (e.g. macOS x86_64 cross-builds under Rosetta). */
+#define EV_NONE     0
+#define EV_CURRENT  1
+#define ELF_K_NONE  0
+#define ELF_K_ELF   1
+#define EI_OSABI    7
+#define SHN_UNDEF   0
+#define SHN_XINDEX  0xffff
+#define SHT_SYMTAB  2
+#define SHT_NOBITS  8
+#define ELF64_ST_BIND(i)       ((i) >> 4)
+#define ELF64_ST_TYPE(i)       ((i) & 0xf)
+#define ELF64_ST_VISIBILITY(o) ((o) & 0x3)
+
+typedef struct {
+   uint8_t  e_ident[16];
+   uint16_t e_type;
+   uint16_t e_machine;
+   uint32_t e_version;
+   uint64_t e_entry;
+   uint64_t e_phoff;
+   uint64_t e_shoff;
+   uint32_t e_flags;
+   uint16_t e_ehsize;
+   uint16_t e_phentsize;
+   uint16_t e_phnum;
+   uint16_t e_shentsize;
+   uint16_t e_shnum;
+   uint16_t e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct {
+   uint32_t sh_name;
+   uint32_t sh_type;
+   uint64_t sh_flags;
+   uint64_t sh_addr;
+   uint64_t sh_offset;
+   uint64_t sh_size;
+   uint32_t sh_link;
+   uint32_t sh_info;
+   uint64_t sh_addralign;
+   uint64_t sh_entsize;
+} Elf64_Shdr;
+
+typedef struct {
+   uint32_t st_name;
+   uint8_t  st_info;
+   uint8_t  st_other;
+   uint16_t st_shndx;
+   uint64_t st_value;
+   uint64_t st_size;
+} Elf64_Sym;
+
+typedef struct {
+   void  *d_buf;
+   size_t d_size;
+} Elf_Data;
+
+typedef struct Elf_Scn {
+   struct Elf *elf;
+   size_t      index;
+   Elf64_Shdr  shdr;
+   Elf_Data    data;
+} Elf_Scn;
+
+struct Elf {
+   const uint8_t *base;
+   size_t         size;
+   Elf64_Ehdr     ehdr;
+   size_t         shnum;
+   size_t         shstrndx;
+   Elf_Scn       *scns;
+};
+typedef struct Elf Elf;
+
+static unsigned elf_version(unsigned v) { return v == EV_CURRENT ? EV_CURRENT : EV_NONE; }
+static int elf_errno(void) { return 0; }
+static const char *elf_errmsg(int err) { (void)err; return "in-memory ELF64 parser"; }
+
+static Elf *
+elf_memory(char *image, size_t size)
+{
+   if (!image || size < sizeof(Elf64_Ehdr))
+      return NULL;
+   const uint8_t *b = (const uint8_t *)image;
+   if (b[0] != 0x7f || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' ||
+       b[4] != 2 /* ELFCLASS64 */ || b[5] != 1 /* ELFDATA2LSB */)
+      return NULL;
+
+   Elf *e = calloc(1, sizeof(*e));
+   if (!e)
+      return NULL;
+   e->base = b;
+   e->size = size;
+   memcpy(&e->ehdr, b, sizeof(e->ehdr));
+
+   if (e->ehdr.e_shoff == 0 || e->ehdr.e_shentsize < sizeof(Elf64_Shdr) ||
+       e->ehdr.e_shoff >= size) {
+      free(e);
+      return NULL;
+   }
+
+   size_t shnum = e->ehdr.e_shnum;
+   size_t shstrndx = e->ehdr.e_shstrndx;
+   if (shnum == 0 || shstrndx == SHN_XINDEX) {
+      if (e->ehdr.e_shoff + sizeof(Elf64_Shdr) > size) {
+         free(e);
+         return NULL;
+      }
+      Elf64_Shdr s0;
+      memcpy(&s0, b + e->ehdr.e_shoff, sizeof(s0));
+      if (shnum == 0)
+         shnum = (size_t)s0.sh_size;
+      if (shstrndx == SHN_XINDEX)
+         shstrndx = (size_t)s0.sh_link;
+   }
+   if (shnum == 0 || shnum > (size - e->ehdr.e_shoff) / e->ehdr.e_shentsize ||
+       shstrndx >= shnum) {
+      free(e);
+      return NULL;
+   }
+
+   e->shnum = shnum;
+   e->shstrndx = shstrndx;
+   e->scns = calloc(shnum, sizeof(Elf_Scn));
+   if (!e->scns) {
+      free(e);
+      return NULL;
+   }
+   for (size_t i = 0; i < shnum; i++) {
+      Elf_Scn *scn = &e->scns[i];
+      scn->elf = e;
+      scn->index = i;
+      memcpy(&scn->shdr, b + e->ehdr.e_shoff + i * e->ehdr.e_shentsize, sizeof(Elf64_Shdr));
+      if (scn->shdr.sh_type == SHT_NOBITS) {
+         scn->data.d_buf = NULL;
+         scn->data.d_size = (size_t)scn->shdr.sh_size;
+      } else if (scn->shdr.sh_offset <= size &&
+                 scn->shdr.sh_size <= size - scn->shdr.sh_offset) {
+         scn->data.d_buf = (void *)(b + scn->shdr.sh_offset);
+         scn->data.d_size = (size_t)scn->shdr.sh_size;
+      }
+   }
+   return e;
+}
+
+static int elf_kind(Elf *e) { return e ? ELF_K_ELF : ELF_K_NONE; }
+static int elf_getshdrstrndx(Elf *e, size_t *dst) {
+   if (!e || !dst) return -1;
+   *dst = e->shstrndx;
+   return 0;
+}
+static Elf64_Ehdr *elf64_getehdr(Elf *e) { return e ? &e->ehdr : NULL; }
+static Elf_Scn *elf_getscn(Elf *e, size_t idx) {
+   return (e && idx < e->shnum) ? &e->scns[idx] : NULL;
+}
+static Elf_Scn *elf_nextscn(Elf *e, Elf_Scn *scn) {
+   if (!e) return NULL;
+   size_t next = scn ? scn->index + 1 : 1;
+   return next < e->shnum ? &e->scns[next] : NULL;
+}
+static Elf64_Shdr *elf64_getshdr(Elf_Scn *scn) { return scn ? &scn->shdr : NULL; }
+static Elf_Data *elf_getdata(Elf_Scn *scn, Elf_Data *prev) {
+   if (!scn || prev != NULL) return NULL;
+   return &scn->data;
+}
+static char *elf_strptr(Elf *e, size_t str_idx, size_t off) {
+   if (!e || str_idx >= e->shnum) return NULL;
+   Elf_Data *d = &e->scns[str_idx].data;
+   if (!d->d_buf || off >= d->d_size) return NULL;
+   const char *s = (const char *)d->d_buf + off;
+   if (!memchr(s, '\0', d->d_size - off)) return NULL;
+   return (char *)s;
+}
+static int elf_end(Elf *e) {
+   if (e) {
+      free(e->scns);
+      free(e);
+   }
+   return 0;
+}
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -452,38 +639,3 @@ nv_cubin_function_get_param_info(const struct nv_cubin_function *function,
    }
    return NULL;
 }
-#else
-bool
-nv_cubin_module_init(struct nv_cubin_module *module, const void *data,
-                     size_t size)
-{
-   (void)module;
-   (void)data;
-   (void)size;
-   return false;
-}
-
-void
-nv_cubin_module_fini(struct nv_cubin_module *module)
-{
-   (void)module;
-}
-
-const struct nv_cubin_function *
-nv_cubin_module_find_function(const struct nv_cubin_module *module,
-                              const char *name)
-{
-   (void)module;
-   (void)name;
-   return NULL;
-}
-
-const struct nv_cubin_function_param_info *
-nv_cubin_function_get_param_info(const struct nv_cubin_function *function,
-                                 uint32_t index)
-{
-   (void)function;
-   (void)index;
-   return NULL;
-}
-#endif

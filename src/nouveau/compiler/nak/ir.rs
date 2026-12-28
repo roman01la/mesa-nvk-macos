@@ -10032,6 +10032,9 @@ impl ShaderModel for ShaderModelInfo {
     fn op_can_be_uniform(&self, op: &Op) -> bool {
         sm_match!(self, |sm| sm.op_can_be_uniform(op))
     }
+    fn op_needs_scoreboard(&self, op: &Op) -> bool {
+        sm_match!(self, |sm| sm.op_needs_scoreboard(op))
+    }
 
     /// Latency before another non-NOP can execute
     fn exec_latency(&self, op: &Op) -> u32 {

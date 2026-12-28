@@ -177,8 +177,15 @@ impl ShaderModel for ShaderModel70 {
     }
 
     fn op_needs_scoreboard(&self, op: &Op) -> bool {
-        if op.no_scoreboard() {
+        if op.no_scoreboard() || op.is_virtual() {
             return false;
+        }
+
+        static OLD_SB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OLD_SB.get_or_init(|| {
+            std::env::var_os("NAK_OLD_SCOREBOARD").is_some_and(|v| v == "1")
+        }) {
+            return !op.has_fixed_latency(self.sm());
         }
 
         if self.is_blackwell() {

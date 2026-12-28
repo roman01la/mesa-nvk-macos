@@ -10,6 +10,9 @@
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
 #include "nvk_rust.h"
+#ifdef __APPLE__
+#include "nvkmd/nvgpu/nvkmd_nvgpu.h"
+#endif
 #include "vk_sync.h"
 #include "util/os_time.h"
 #include "util/u_memory.h"
@@ -18,6 +21,7 @@
 #include "nv_push_cl9039.h"
 #include "nv_push_cl9097.h"
 #include "nv_push_cl90b5.h"
+#include "nv_push_cla097.h"
 #include "nv_push_cla0c0.h"
 #include "cla1c0.h"
 #include "nv_push_clc3c0.h"
@@ -378,7 +382,11 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
 
 static VkResult
 nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
-                          struct nvk_cmd_buffer *cmd)
+                          struct nvk_cmd_buffer *cmd
+#ifdef __APPLE__
+                          , bool *need_push_sync
+#endif
+                          )
 {
    VkResult result = VK_SUCCESS;
 
@@ -386,6 +394,9 @@ nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
       util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
    STACK_ARRAY(struct nvkmd_ctx_exec, execs, max_execs);
    uint32_t exec_count = 0;
+#ifdef __APPLE__
+   uint64_t push_pb_bytes = 0;
+#endif
 
    util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {
       /* If the next nvk_cmd_push isn't an actual push, flush out the
@@ -403,11 +414,19 @@ nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
       switch (push->type) {
       case NVK_CMD_PUSH_PUSH:
          if (push->range > 0) {
+            bool no_prefetch = push->no_prefetch;
+#ifdef __APPLE__
+            push_pb_bytes += push->range;
+            if (need_push_sync && *need_push_sync) {
+               no_prefetch = true;
+               *need_push_sync = false;
+            }
+#endif
             execs[exec_count++] = (struct nvkmd_ctx_exec) {
                .addr = push->addr,
                .size_B = push->range,
                .incomplete = push->incomplete,
-               .no_prefetch = push->no_prefetch,
+               .no_prefetch = no_prefetch,
             };
          }
          break;
@@ -443,6 +462,11 @@ nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
       result = nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base,
                               exec_count, execs);
    }
+
+#ifdef __APPLE__
+   if (push_pb_bytes > 0 && !nvk_cmd_push_vram_enabled())
+      nvkmd_nvgpu_diag_record_push_pb(push_pb_bytes);
+#endif
 
 fail:
    STACK_ARRAY_FINISH(execs);
@@ -489,7 +513,40 @@ static VkResult
 nvk_promote_queue_sync_cb(void *ctx)
 {
    struct nvk_promote_cb_ctx *p = ctx;
-   return nvkmd_ctx_sync(p->queue->exec_ctx, &p->queue->vk.base);
+   struct nvk_queue *others[16];
+   uint32_t other_cnt = 0;
+
+   simple_mtx_lock(&p->dev->wsi_blit_queue_mtx);
+   list_for_each_entry(struct vk_queue, iter, &p->dev->vk.queues, link) {
+      struct nvk_queue *q = container_of(iter, struct nvk_queue, vk);
+      if (q == p->queue)
+         continue;
+      if (other_cnt >= ARRAY_SIZE(others)) {
+         simple_mtx_unlock(&p->dev->wsi_blit_queue_mtx);
+         return VK_NOT_READY;
+      }
+      others[other_cnt++] = q;
+   }
+   simple_mtx_unlock(&p->dev->wsi_blit_queue_mtx);
+
+   for (uint32_t i = 0; i < other_cnt; i++) {
+      if (others[i]->exec_ctx) {
+         VkResult r = nvkmd_nvgpu_ctx_wait_idle_timeout(others[i]->exec_ctx, 2U);
+         if (r != VK_SUCCESS)
+            return r;
+      }
+      if (others[i]->bind_ctx) {
+         VkResult r = nvkmd_nvgpu_ctx_wait_idle_timeout(others[i]->bind_ctx, 0U);
+         if (r != VK_SUCCESS)
+            return r;
+      }
+   }
+
+   VkResult r = nvkmd_ctx_sync(p->queue->exec_ctx, &p->queue->vk.base);
+   if (r != VK_SUCCESS)
+      return r;
+
+   return nvk_upload_queue_sync(p->dev, &p->dev->upload);
 }
 
 static VkResult
@@ -509,18 +566,26 @@ nvk_promote_sync_cb(void *ctx)
 #endif
 
 static VkResult
-nvk_queue_submit_exec(struct nvk_queue *queue,
-                      struct vk_queue_submit *submit)
+nvk_queue_submit_exec_locked(struct nvk_queue *queue,
+                             struct vk_queue_submit *submit
+#ifdef __APPLE__
+                             , uint64_t d_promo
+#endif
+                             )
 {
    struct nvk_device *dev = nvk_queue_device(queue);
    VkResult result;
 #ifdef __APPLE__
    const bool prof = q_prof_submit_on();
    int64_t t_a = 0, t_b = 0;
-   uint64_t d_promo = 0, d_shadow = 0, d_desc = 0, d_cmdup = 0;
+   uint64_t d_shadow = 0, d_desc = 0, d_cmdup = 0;
    uint64_t d_upflush = 0, d_waitup = 0, d_waitapp = 0, d_exec = 0, d_sig = 0;
 #endif
 
+#ifdef __APPLE__
+   bool need_push_sync = false;
+   bool ring_batched = false;
+#endif
    if (submit->command_buffer_count > 0) {
       nvk_descriptor_table_flush_map(dev, &dev->images);
       nvk_descriptor_table_flush_map(dev, &dev->samplers);
@@ -535,20 +600,9 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
       nvkmd_nvgpu_note_queue_submit(dev->nvkmd);
 
       const bool is_wsi_blit = (queue == dev->wsi_blit_queue);
+      bool uploaded_any_cmd_mem = false;
+      bool uploaded_push_vram = false;
       if (!is_wsi_blit) {
-         if (nvkmd_nvgpu_has_pending_vram_promotions()) {
-            if (prof) t_a = os_time_get_nano();
-            struct nvk_promote_cb_ctx pctx = { .dev = dev, .queue = queue };
-            result = nvkmd_nvgpu_promote_pending_vram_shadow(dev->nvkmd,
-                                                             nvk_promote_queue_sync_cb,
-                                                             nvk_promote_upload_cb,
-                                                             nvk_promote_sync_cb,
-                                                             &pctx);
-            if (prof) d_promo = (uint64_t)(os_time_get_nano() - t_a);
-            if (result != VK_SUCCESS)
-               return result;
-         }
-
          if (prof) t_a = os_time_get_nano();
          result = nvkmd_nvgpu_sync_shadow_buffers(dev->nvkmd,
                                                   nvk_shadow_upload_cb,
@@ -563,47 +617,65 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
          if (prof) d_desc = (uint64_t)(os_time_get_nano() - t_a);
          if (result != VK_SUCCESS)
             return result;
+      }
 
-         if (nvk_cmd_upload_vram_enabled()) {
-            if (prof) t_a = os_time_get_nano();
-            for (unsigned i = 0; i < submit->command_buffer_count; i++) {
-               struct nvk_cmd_buffer *cmd =
-                  container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
-               util_dynarray_foreach(&cmd->upload_mems, struct nvk_cmd_mem *, pcm) {
-                  struct nvk_cmd_mem *cm = *pcm;
-                  if (cm && cm->staging_mem != NULL && cm->used_B > cm->synced_B) {
-                     const uint32_t off = cm->synced_B & ~15U;
-                     const uint32_t end = MIN2((uint32_t)NVK_CMD_MEM_SIZE, align(cm->used_B, 16));
-                     if (end > off) {
-                        result = nvk_upload_queue_copy_va(dev, &dev->upload,
-                                                          cm->mem->va->addr + cm->mem_offset_B + off,
-                                                          cm->staging_mem->va->addr + cm->mem_offset_B + off,
-                                                          end - off, true);
-                        if (result != VK_SUCCESS)
-                           return result;
-                        cm->synced_B = cm->used_B;
+      if (nvk_cmd_upload_vram_enabled() || nvk_cmd_push_vram_enabled()) {
+         if (prof) t_a = os_time_get_nano();
+         for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+            struct nvk_cmd_buffer *cmd =
+               container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+            util_dynarray_foreach(&cmd->upload_mems, struct nvk_cmd_mem *, pcm) {
+               struct nvk_cmd_mem *cm = *pcm;
+               if (cm && cm->staging_mem != NULL && cm->used_B > cm->synced_B) {
+                  const uint32_t off = cm->synced_B & ~15U;
+                  const uint32_t end = MIN2((uint32_t)NVK_CMD_MEM_SIZE, align(cm->used_B, 16));
+                  if (end > off) {
+                     result = nvk_upload_queue_copy_va(dev, &dev->upload,
+                                                       cm->mem->va->addr + cm->mem_offset_B + off,
+                                                       cm->staging_mem->va->addr + cm->mem_offset_B + off,
+                                                       end - off, true);
+                     if (result != VK_SUCCESS)
+                        return result;
+                     if (cm->is_push) {
+                        nvkmd_nvgpu_diag_record_push_up(end - off);
+                        uploaded_push_vram = true;
+                     } else {
+                        nvkmd_nvgpu_diag_record_cmd_up(end - off);
                      }
+                     uploaded_any_cmd_mem = true;
+                     cm->synced_B = cm->used_B;
                   }
                }
             }
-            if (prof) d_cmdup = (uint64_t)(os_time_get_nano() - t_a);
          }
+         if (prof) d_cmdup = (uint64_t)(os_time_get_nano() - t_a);
       }
-#endif
 
-#ifdef __APPLE__
-      if (!is_wsi_blit) {
+      if (!is_wsi_blit || uploaded_any_cmd_mem) {
          if (prof) t_a = os_time_get_nano();
+         if (!is_wsi_blit) {
+            nvkmd_nvgpu_ring_batch_begin(dev->nvkmd);
+            ring_batched = true;
+         }
 #endif
       uint64_t upload_time_point;
       result = nvk_upload_queue_flush(dev, &dev->upload, &upload_time_point);
 #ifdef __APPLE__
          if (prof) d_upflush = (uint64_t)(os_time_get_nano() - t_a);
 #endif
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+#ifdef __APPLE__
+         if (ring_batched)
+            nvkmd_nvgpu_ring_batch_end(dev->nvkmd);
+#endif
          return result;
+      }
 
-      if (upload_time_point > 0) {
+      if (upload_time_point > 0
+#ifdef __APPLE__
+          && upload_time_point > queue->last_waited_upload_tp
+#endif
+          ) {
 #ifdef __APPLE__
          if (prof) t_a = os_time_get_nano();
 #endif
@@ -615,9 +687,19 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
          result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base, 1, &wait);
 #ifdef __APPLE__
          if (prof) d_waitup = (uint64_t)(os_time_get_nano() - t_a);
+         if (result == VK_SUCCESS) {
+            queue->last_waited_upload_tp = upload_time_point;
+            if (uploaded_push_vram)
+               need_push_sync = true;
+         }
 #endif
-         if (result != VK_SUCCESS)
+         if (result != VK_SUCCESS) {
+#ifdef __APPLE__
+            if (ring_batched)
+               nvkmd_nvgpu_ring_batch_end(dev->nvkmd);
+#endif
             return result;
+         }
       }
 #ifdef __APPLE__
       }
@@ -632,18 +714,120 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
 #ifdef __APPLE__
    if (prof) d_waitapp = (uint64_t)(os_time_get_nano() - t_a);
 #endif
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+#ifdef __APPLE__
+      if (ring_batched)
+         nvkmd_nvgpu_ring_batch_end(dev->nvkmd);
+#endif
       return result;
+   }
 
 #ifdef __APPLE__
    if (prof) t_a = os_time_get_nano();
 #endif
+   if (submit->command_buffer_count > 0 && nvk_opt_lazy_cb_inv_enabled() &&
+       (queue->engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE))) {
+      const uint64_t cur_img_gen =
+         __atomic_load_n(&dev->images.dirty_gen, __ATOMIC_ACQUIRE);
+      const uint64_t cur_smp_gen =
+         __atomic_load_n(&dev->samplers.dirty_gen, __ATOMIC_ACQUIRE);
+      const uint64_t dev_img_va = nvk_descriptor_table_base_address(&dev->images);
+      const uint64_t dev_smp_va = nvk_descriptor_table_base_address(&dev->samplers);
+
+      const bool cs_dirty =
+         (queue->engines & NVKMD_ENGINE_COMPUTE) &&
+         (cur_img_gen != queue->last_cs_images_gen ||
+          cur_smp_gen != queue->last_cs_samplers_gen ||
+          (queue->heap_state.cs.image_heap_addr != 0 &&
+           queue->heap_state.cs.image_heap_addr != dev_img_va) ||
+          (queue->heap_state.cs.sampler_heap_addr != 0 &&
+           queue->heap_state.cs.sampler_heap_addr != dev_smp_va));
+      const bool gfx_dirty =
+         (queue->engines & NVKMD_ENGINE_3D) &&
+         (cur_img_gen != queue->last_gfx_images_gen ||
+          cur_smp_gen != queue->last_gfx_samplers_gen ||
+          (queue->heap_state.gfx.image_heap_addr != 0 &&
+           queue->heap_state.gfx.image_heap_addr != dev_img_va) ||
+          (queue->heap_state.gfx.sampler_heap_addr != 0 &&
+           queue->heap_state.gfx.sampler_heap_addr != dev_smp_va));
+
+      if (unlikely(cs_dirty || gfx_dirty)) {
+         bool any_cs = false, any_gfx = false;
+         for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+            struct nvk_cmd_buffer *cmd =
+               container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+            if (cmd->used_compute) any_cs = true;
+            if (cmd->used_graphics) any_gfx = true;
+         }
+         uint32_t push_data[12];
+         struct nv_push push;
+         nv_push_init(&push, push_data, ARRAY_SIZE(push_data),
+                      nvk_queue_subchannels_from_engines(queue->engines));
+         struct nv_push *p = &push;
+
+         if (any_cs && cs_dirty) {
+            const bool custom_img = queue->heap_state.cs.image_heap_addr != 0 &&
+                                    queue->heap_state.cs.image_heap_addr != dev_img_va;
+            const bool custom_smp = queue->heap_state.cs.sampler_heap_addr != 0 &&
+                                    queue->heap_state.cs.sampler_heap_addr != dev_smp_va;
+            if (cur_smp_gen != queue->last_cs_samplers_gen || custom_smp) {
+               P_IMMD(p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
+                  .lines = LINES_ALL,
+               });
+               queue->last_cs_samplers_gen = cur_smp_gen;
+            }
+            if (cur_img_gen != queue->last_cs_images_gen || custom_img) {
+               P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
+                  .lines = LINES_ALL,
+               });
+               queue->last_cs_images_gen = cur_img_gen;
+            }
+         }
+         if (any_gfx && gfx_dirty) {
+            const bool custom_img = queue->heap_state.gfx.image_heap_addr != 0 &&
+                                    queue->heap_state.gfx.image_heap_addr != dev_img_va;
+            const bool custom_smp = queue->heap_state.gfx.sampler_heap_addr != 0 &&
+                                    queue->heap_state.gfx.sampler_heap_addr != dev_smp_va;
+            if (cur_smp_gen != queue->last_gfx_samplers_gen || custom_smp) {
+               P_IMMD(p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
+                  .lines = LINES_ALL,
+               });
+               queue->last_gfx_samplers_gen = cur_smp_gen;
+            }
+            if (cur_img_gen != queue->last_gfx_images_gen || custom_img) {
+               P_IMMD(p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
+                  .lines = LINES_ALL,
+               });
+               queue->last_gfx_images_gen = cur_img_gen;
+            }
+         }
+         if (nv_push_dw_count(p) > 0) {
+            result = nvk_queue_push(queue, p);
+            if (result != VK_SUCCESS) {
+#ifdef __APPLE__
+               if (ring_batched)
+                  nvkmd_nvgpu_ring_batch_end(dev->nvkmd);
+#endif
+               return result;
+            }
+         }
+      }
+   }
    for (unsigned i = 0; i < submit->command_buffer_count; i++) {
       struct nvk_cmd_buffer *cmd =
          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
-      result = nvk_queue_exec_cmd_buffer(queue, cmd);
-      if (result != VK_SUCCESS)
+      result = nvk_queue_exec_cmd_buffer(queue, cmd
+#ifdef __APPLE__
+                                         , &need_push_sync
+#endif
+                                         );
+      if (result != VK_SUCCESS) {
+#ifdef __APPLE__
+         if (ring_batched)
+            nvkmd_nvgpu_ring_batch_end(dev->nvkmd);
+#endif
          return result;
+      }
    }
 #ifdef __APPLE__
    if (prof) d_exec = (uint64_t)(os_time_get_nano() - t_a);
@@ -653,6 +837,8 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
    result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
                              submit->signal_count, submit->signals);
 #ifdef __APPLE__
+   if (ring_batched)
+      nvkmd_nvgpu_ring_batch_end(dev->nvkmd);
    if (prof) {
       t_b = os_time_get_nano();
       d_sig = (uint64_t)(t_b - t_a);
@@ -679,14 +865,16 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
                                   g_q_prof_waitapp_ns + g_q_prof_exec_ns + g_q_prof_sig_ns) / 1e6;
          fprintf(stderr,
                  "[nvk-prof-submit dt=%.2fs] sub=%llu cb=%llu tot=%.1fms (%.1f%% wall) | "
-                 "sh=%.1fms(diff=%.1f m1=%.1f up=%.1f mpr=%.1f[%llu] sync=%.1f sp=%llu %.1fMiB flt=%llu) "
+                 "sh=%.1fms(diff=%.1f m1=%.1f up=%.1f mpr=%.1f[%llu] sync=%.1f sp=%llu %.1fMiB sc=%.1fM par=%llu flt=%llu) "
                  "desc=%.1f cmdup=%.1f upfl=%.1f wup=%.1f wapp=%.1f exec=%.1f sig=%.1f promo=%.1f\n",
                  dt_s, (unsigned long long)g_q_prof_submits, (unsigned long long)g_q_prof_cbs,
                  tot_ms, 100.0 * tot_ms / (dt_s * 1000.0),
                  g_q_prof_shadow_ns / 1e6, sp.diff_ns / 1e6, sp.memcpy1_ns / 1e6,
                  sp.upload_fn_ns / 1e6, sp.mprotect_ns / 1e6, (unsigned long long)sp.mprotect_calls,
                  sp.sync_fn_ns / 1e6, (unsigned long long)sp.spans,
-                 sp.bytes / (1024.0 * 1024.0), (unsigned long long)sp.faults,
+                 sp.bytes / (1024.0 * 1024.0),
+                 (sp.diff_chunks * (double)nvkmd_nvgpu_shadow_chunk_kb()) / 1024.0,
+                 (unsigned long long)sp.par_calls, (unsigned long long)sp.faults,
                  g_q_prof_desc_ns / 1e6, g_q_prof_cmdup_ns / 1e6, g_q_prof_upflush_ns / 1e6,
                  g_q_prof_waitup_ns / 1e6, g_q_prof_waitapp_ns / 1e6,
                  g_q_prof_exec_ns / 1e6, g_q_prof_sig_ns / 1e6, g_q_prof_promo_ns / 1e6);
@@ -714,6 +902,47 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
 }
 
 static VkResult
+nvk_queue_submit_exec(struct nvk_queue *queue,
+                      struct vk_queue_submit *submit)
+{
+#ifdef __APPLE__
+   struct nvk_device *dev = nvk_queue_device(queue);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   uint64_t d_promo = 0;
+
+   if (submit->command_buffer_count > 0 &&
+       queue != dev->wsi_blit_queue &&
+       (pdev->queue_families[queue->vk.queue_family_index].queue_flags &
+        VK_QUEUE_GRAPHICS_BIT) != 0 &&
+       nvkmd_nvgpu_has_pending_vram_promotions()) {
+      pthread_rwlock_wrlock(&dev->promo_rwlock);
+      VkResult result = VK_SUCCESS;
+      if (nvkmd_nvgpu_has_pending_vram_promotions()) {
+         const bool prof = q_prof_submit_on();
+         int64_t t_a = prof ? os_time_get_nano() : 0;
+         struct nvk_promote_cb_ctx pctx = { .dev = dev, .queue = queue };
+         result = nvkmd_nvgpu_promote_pending_vram_shadow(dev->nvkmd,
+                                                          nvk_promote_queue_sync_cb,
+                                                          nvk_promote_upload_cb,
+                                                          nvk_promote_sync_cb,
+                                                          &pctx);
+         if (prof) d_promo = (uint64_t)(os_time_get_nano() - t_a);
+      }
+      pthread_rwlock_unlock(&dev->promo_rwlock);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   pthread_rwlock_rdlock(&dev->promo_rwlock);
+   VkResult result = nvk_queue_submit_exec_locked(queue, submit, d_promo);
+   pthread_rwlock_unlock(&dev->promo_rwlock);
+   return result;
+#else
+   return nvk_queue_submit_exec_locked(queue, submit);
+#endif
+}
+
+static VkResult
 nvk_queue_submit(struct vk_queue *vk_queue,
                  struct vk_queue_submit *submit)
 {
@@ -727,7 +956,14 @@ nvk_queue_submit(struct vk_queue *vk_queue,
        submit->image_bind_count > 0  ||
        submit->image_opaque_bind_count > 0) {
       assert(submit->command_buffer_count == 0);
+#ifdef __APPLE__
+      struct nvk_device *dev = nvk_queue_device(queue);
+      pthread_rwlock_rdlock(&dev->promo_rwlock);
       result = nvk_queue_submit_bind(queue, submit);
+      pthread_rwlock_unlock(&dev->promo_rwlock);
+#else
+      result = nvk_queue_submit_bind(queue, submit);
+#endif
       if (result != VK_SUCCESS)
          return vk_queue_set_lost(&queue->vk, "Bind operation failed");
    } else {

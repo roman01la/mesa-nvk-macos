@@ -40,7 +40,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
     let mut uses: Box<RegTracker<RegUse<(usize, usize)>>> =
         Box::new(RegTracker::new_with(&|| RegUse::new()));
 
-    let mut last_memory_op = None;
+    let mut mem_deps = MemDepTracker::new();
     let mut last_barrier_op = None;
 
     for ip in (0..instrs.len()).rev() {
@@ -57,13 +57,11 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                 for other_ip in (ip + 1)..last_ip {
                     g.add_edge(ip, other_ip, EdgeLabel { latency: 0 });
                 }
+                mem_deps.clear();
                 last_barrier_op = Some(ip);
             }
-            SideEffect::Memory => {
-                if let Some(mem_ip) = last_memory_op {
-                    g.add_edge(ip, mem_ip, EdgeLabel { latency: 0 });
-                }
-                last_memory_op = Some(ip);
+            se @ (SideEffect::MemRead(_) | SideEffect::MemWrite(_)) => {
+                mem_deps.add_reverse(&mut g, ip, se);
             }
         }
 
@@ -371,5 +369,143 @@ mod tests {
             cycle_count <= 32 + 5,
             "Expected no internal stalls, got cycle_count={cycle_count}"
         );
+    }
+
+    #[test]
+    fn mem_dep_tracker_splits_disjoint_spaces_and_reads() {
+        let ldg = |dst_idx, addr_idx| {
+            Instr::new(OpLd {
+                dst: RegRef::new(RegFile::GPR, dst_idx, 1).into(),
+                addr: RegRef::new(RegFile::GPR, addr_idx, 2).into(),
+                uniform_addr: SrcRef::Zero.into(),
+                pred: SrcRef::True.into(),
+                offset: 0,
+                stride: OffsetStride::X1,
+                access: MemAccess {
+                    mem_type: MemType::B32,
+                    space: MemSpace::Global(MemAddrType::A64),
+                    order: MemOrder::Weak,
+                    eviction_priority: MemEvictionPriority::Normal,
+                },
+            })
+        };
+        let lds = |dst_idx, addr_idx| {
+            Instr::new(OpLd {
+                dst: RegRef::new(RegFile::GPR, dst_idx, 1).into(),
+                addr: RegRef::new(RegFile::GPR, addr_idx, 1).into(),
+                uniform_addr: SrcRef::Zero.into(),
+                pred: SrcRef::True.into(),
+                offset: 0,
+                stride: OffsetStride::X1,
+                access: MemAccess {
+                    mem_type: MemType::B32,
+                    space: MemSpace::Shared,
+                    order: MemOrder::Strong(MemScope::CTA),
+                    eviction_priority: MemEvictionPriority::Normal,
+                },
+            })
+        };
+        let sts = |addr_idx, data_idx| {
+            Instr::new(OpSt {
+                addr: RegRef::new(RegFile::GPR, addr_idx, 1).into(),
+                data: RegRef::new(RegFile::GPR, data_idx, 1).into(),
+                uniform_addr: SrcRef::Zero.into(),
+                offset: 0,
+                stride: OffsetStride::X1,
+                access: MemAccess {
+                    mem_type: MemType::B32,
+                    space: MemSpace::Shared,
+                    order: MemOrder::Strong(MemScope::CTA),
+                    eviction_priority: MemEvictionPriority::Normal,
+                },
+            })
+        };
+        let ldl = |dst_idx, addr_idx| {
+            Instr::new(OpLd {
+                dst: RegRef::new(RegFile::GPR, dst_idx, 1).into(),
+                addr: RegRef::new(RegFile::GPR, addr_idx, 1).into(),
+                uniform_addr: SrcRef::Zero.into(),
+                pred: SrcRef::True.into(),
+                offset: 0,
+                stride: OffsetStride::X1,
+                access: MemAccess {
+                    mem_type: MemType::B32,
+                    space: MemSpace::Local,
+                    order: MemOrder::Strong(MemScope::CTA),
+                    eviction_priority: MemEvictionPriority::Normal,
+                },
+            })
+        };
+        let stl = |addr_idx, data_idx| {
+            Instr::new(OpSt {
+                addr: RegRef::new(RegFile::GPR, addr_idx, 1).into(),
+                data: RegRef::new(RegFile::GPR, data_idx, 1).into(),
+                uniform_addr: SrcRef::Zero.into(),
+                offset: 0,
+                stride: OffsetStride::X1,
+                access: MemAccess {
+                    mem_type: MemType::B32,
+                    space: MemSpace::Local,
+                    order: MemOrder::Strong(MemScope::CTA),
+                    eviction_priority: MemEvictionPriority::Normal,
+                },
+            })
+        };
+        let stg = |addr_idx, data_idx| {
+            Instr::new(OpSt {
+                addr: RegRef::new(RegFile::GPR, addr_idx, 2).into(),
+                data: RegRef::new(RegFile::GPR, data_idx, 1).into(),
+                uniform_addr: SrcRef::Zero.into(),
+                offset: 0,
+                stride: OffsetStride::X1,
+                access: MemAccess {
+                    mem_type: MemType::B32,
+                    space: MemSpace::Global(MemAddrType::A64),
+                    order: MemOrder::Weak,
+                    eviction_priority: MemEvictionPriority::Normal,
+                },
+            })
+        };
+
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        // 0: LDG, 1: STG, 2: LDG, 3: LDS, 4: LDS, 5: STS, 6: STS, 7: LDL, 8: LDL, 9: STL
+        let instrs = vec![
+            ldg(0, 10),
+            stg(12, 14),
+            ldg(1, 16),
+            lds(2, 18),
+            lds(3, 19),
+            sts(20, 21),
+            sts(22, 23),
+            ldl(4, 24),
+            ldl(5, 25),
+            stl(26, 27),
+        ];
+        let g = generate_dep_graph(&sm, &instrs);
+        let has_edge = |a: usize, b: usize| {
+            g.nodes[a].outgoing_edges.iter().any(|e| e.head_idx == b)
+        };
+        // Global read/write ordering preserved
+        assert!(has_edge(0, 1));
+        assert!(has_edge(1, 2));
+        // Consecutive LDS reads do NOT serialize
+        assert!(!has_edge(3, 4));
+        // LDS vs STS and STS vs STS DO serialize
+        assert!(has_edge(3, 5));
+        assert!(has_edge(4, 5));
+        assert!(has_edge(5, 6));
+        // Shared is independent of Global
+        assert!(!has_edge(0, 3));
+        assert!(!has_edge(1, 3));
+        assert!(!has_edge(1, 5));
+        assert!(!has_edge(2, 3));
+        // Consecutive LDL reads do NOT serialize; LDL vs STL serializes
+        assert!(!has_edge(7, 8));
+        assert!(has_edge(7, 9));
+        assert!(has_edge(8, 9));
+        // Local is independent of Global and Shared
+        assert!(!has_edge(1, 7));
+        assert!(!has_edge(5, 7));
+        assert!(!has_edge(6, 9));
     }
 }

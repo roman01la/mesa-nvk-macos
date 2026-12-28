@@ -1342,7 +1342,11 @@ nvk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
       const struct nvk_copy_indirect_push push_constants = {
          .in = info->copyAddressRange.address + i * info->copyAddressRange.stride,
          .in_stride = info->copyAddressRange.stride,
+#ifdef __APPLE__
+         .out = temp_mem->mem->va->addr + temp_mem->mem_offset_B,
+#else
          .out = temp_mem->mem->va->addr,
+#endif
          .count = count
       };
 

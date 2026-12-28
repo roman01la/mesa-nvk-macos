@@ -55,6 +55,14 @@ struct nvk_queue {
 
    /* CB0 for all draw commands on this queue */
    struct nvkmd_mem *draw_cb0;
+
+#ifdef __APPLE__
+   uint64_t last_waited_upload_tp;
+#endif
+   uint64_t last_cs_images_gen;
+   uint64_t last_cs_samplers_gen;
+   uint64_t last_gfx_images_gen;
+   uint64_t last_gfx_samplers_gen;
 };
 
 static inline struct nvk_device *

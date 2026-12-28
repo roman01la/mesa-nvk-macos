@@ -144,7 +144,7 @@ fn op_reg_latency(op: &Op, reader: bool, op_reg_idx: usize) -> RegLatencySM100 {
         Op::Tmml(_) => Decoupled,
         Op::Txd(_) => Decoupled,
         Op::Txq(_) => Decoupled,
-        Op::Ldc(_) => Decoupled,
+        Op::Ldc(_) | Op::Ldcg(_) => Decoupled,
         Op::ALd(_) => DecoupledAgu,
         Op::ASt(_) => DecoupledAgu,
         Op::Out(_) => DecoupledAgu,
@@ -155,15 +155,18 @@ fn op_reg_latency(op: &Op, reader: bool, op_reg_idx: usize) -> RegLatencySM100 {
         //CCtl.i,c are coupled
         Op::CCtl(_) => DecoupledAgu,
         Op::MemBar(_) => Decoupled,
-        Op::SuLd(_) => Decoupled,
-        Op::SuSt(_) => Decoupled,
+        Op::SuLd(_) | Op::SuLdGa(_) => Decoupled,
+        Op::SuSt(_) | Op::SuStGa(_) => Decoupled,
         Op::SuAtom(_) => Decoupled,
         Op::PixLd(_) => DecoupledAgu,
         Op::Isberd(_) => DecoupledAgu,
         Op::Isbewr(_) => DecoupledAgu,
         Op::LdTram(_) => DecoupledAgu,
         Op::Shfl(_) => DecoupledAgu,
-        Op::Ldsm(_) => DecoupledAgu,
+        Op::Ldsm(_) | Op::LdSharedLock(_) | Op::StSCheckUnlock(_) => {
+            DecoupledAgu
+        }
+        Op::WarpSync(_) | Op::TexDepBar(_) => Decoupled,
         Op::Nanosleep(_) => Decoupled,
 
         Op::TtuOpen(_) | Op::TtuGo(_) | Op::TtuLd(_) | Op::TtuSt(_) => {

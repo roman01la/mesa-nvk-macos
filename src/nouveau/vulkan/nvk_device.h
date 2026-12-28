@@ -15,6 +15,9 @@
 #include "vk_device.h"
 #include "vk_meta.h"
 #include "vk_queue.h"
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 struct nvk_physical_device;
 struct nvkmd_dev;
@@ -37,6 +40,8 @@ struct nvkmd_mem *
 nvk_slm_area_get_mem_ref(struct nvk_slm_area *area,
                          uint32_t *bytes_per_warp_out,
                          uint32_t *bytes_per_mp_out);
+
+struct nvk_cmd_host_slab;
 
 struct nvk_device {
    struct vk_device vk;
@@ -69,6 +74,8 @@ struct nvk_device {
    struct nvk_queue *wsi_blit_queue;
 
 #ifdef __APPLE__
+   pthread_rwlock_t promo_rwlock;
+
    simple_mtx_t vram_desc_pools_mtx;
    struct list_head vram_desc_pools;
    uint32_t vram_desc_dirty_total;
@@ -78,6 +85,16 @@ struct nvk_device {
    struct nvkmd_mem *cmd_vram_slab;
    struct nvkmd_mem *cmd_gart_slab;
    uint32_t cmd_slab_used_B;
+   struct nvkmd_mem *cmd_push_gart_slab;
+   uint32_t cmd_push_slab_used_B;
+   struct nvkmd_mem *cmd_upload_ro_slab;
+   uint32_t cmd_upload_ro_used_B;
+   struct nvkmd_mem *cmd_push_bar1_slab;
+   struct nvk_cmd_host_slab *cmd_push_host_slab;
+   uint32_t cmd_push_bar1_used_B;
+   struct nvkmd_mem *cmd_upload_bar1_slab;
+   struct nvk_cmd_host_slab *cmd_upload_host_slab;
+   uint32_t cmd_upload_bar1_used_B;
 
    struct nvkmd_mem *diag_as_mem;
    uint32_t diag_as_slots;

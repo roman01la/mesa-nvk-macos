@@ -20,6 +20,7 @@
 #include "nv_push_cl90b5.h"
 #include "nv_push_cla040.h"
 #include "nv_push_clc1b5.h"
+#include "nv_push_clc3b5.h"
 #include "nv_push_clcab5.h"
 
 static inline uint16_t
@@ -168,6 +169,17 @@ to_90b5_remap_num_comps(uint8_t num_comps)
    uint32_t num_comps_90b5 = num_comps - 1;
    assert(num_comps_90b5 == to_90b5[num_comps]);
    return num_comps_90b5;
+}
+
+static bool
+nvk_ce_batch_copy_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_CE_BATCH_COPY");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
 }
 
 static uint32_t
@@ -358,14 +370,27 @@ nouveau_copy_rect(struct nvk_cmd_buffer *cmd,
          dst_layout = NV90B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH;
       }
 
-      P_IMMD(p, NV90B5, LAUNCH_DMA, {
-         .data_transfer_type = data_transfer_type,
-         .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
-         .flush_enable = FLUSH_ENABLE_TRUE,
-         .src_memory_layout = src_layout,
-         .dst_memory_layout = dst_layout,
-         .remap_enable = copy->remap.comp_size > 0,
-      });
+      if (nvk_cmd_buffer_copy_cls(cmd) >= VOLTA_DMA_COPY_A &&
+          nvk_ce_flush_gl_enabled()) {
+         P_IMMD(p, NVC3B5, LAUNCH_DMA, {
+            .data_transfer_type = data_transfer_type,
+            .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
+            .flush_enable = FLUSH_ENABLE_TRUE,
+            .flush_type = FLUSH_TYPE_GL,
+            .src_memory_layout = src_layout,
+            .dst_memory_layout = dst_layout,
+            .remap_enable = copy->remap.comp_size > 0,
+         });
+      } else {
+         P_IMMD(p, NV90B5, LAUNCH_DMA, {
+            .data_transfer_type = data_transfer_type,
+            .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
+            .flush_enable = FLUSH_ENABLE_TRUE,
+            .src_memory_layout = src_layout,
+            .dst_memory_layout = dst_layout,
+            .remap_enable = copy->remap.comp_size > 0,
+         });
+      }
    }
 }
 
@@ -373,12 +398,29 @@ void
 nvk_cmd_copy_memory_ce(struct nvk_cmd_buffer *cmd,
                        const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
 {
+   const bool batch_copy = nvk_ce_batch_copy_enabled();
+   const bool use_flush_gl =
+      nvk_cmd_buffer_copy_cls(cmd) >= VOLTA_DMA_COPY_A &&
+      nvk_ce_flush_gl_enabled();
+   const uint64_t max_line = 1u << 17;
+   const uint64_t max_height = 1u << 15;
+
    for (unsigned r = 0; r < pCopyMemoryInfo->regionCount; r++) {
       const VkDeviceMemoryCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
 
       uint64_t src_addr = region->srcRange.address;
       uint64_t dst_addr = region->dstRange.address;
       uint64_t size = region->srcRange.size;
+#ifdef __APPLE__
+      nvkmd_nvgpu_diag_record_copy(src_addr, dst_addr, size, false);
+#endif
+
+      if (batch_copy && size >= max_line * 2) {
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
+         P_MTHD(p, NV90B5, PITCH_IN);
+         P_NV90B5_PITCH_IN(p, max_line);
+         P_NV90B5_PITCH_OUT(p, max_line);
+      }
 
       while (size) {
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
@@ -389,23 +431,53 @@ nvk_cmd_copy_memory_ce(struct nvk_cmd_buffer *cmd,
          P_NV90B5_OFFSET_OUT_UPPER(p, dst_addr >> 32);
          P_NV90B5_OFFSET_OUT_LOWER(p, dst_addr & 0xffffffff);
 
-         unsigned bytes = MIN2(size, 1 << 17);
+         uint64_t width, height;
+         bool multi_line;
+         if (batch_copy) {
+            if (size >= max_line * max_height) {
+               width = max_line;
+               height = max_height;
+            } else if (size >= max_line) {
+               width = max_line;
+               height = size / max_line;
+            } else {
+               width = size;
+               height = 1;
+            }
+            multi_line = height > 1;
+         } else {
+            width = MIN2(size, max_line);
+            height = 1;
+            multi_line = true;
+         }
+         const uint64_t dma_size = width * height;
 
          P_MTHD(p, NV90B5, LINE_LENGTH_IN);
-         P_NV90B5_LINE_LENGTH_IN(p, bytes);
-         P_NV90B5_LINE_COUNT(p, 1);
+         P_NV90B5_LINE_LENGTH_IN(p, width);
+         P_NV90B5_LINE_COUNT(p, height);
 
-         P_IMMD(p, NV90B5, LAUNCH_DMA, {
-                .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
-                .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
-                .flush_enable = FLUSH_ENABLE_TRUE,
-                .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
-                .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
-         });
+         if (use_flush_gl) {
+            P_IMMD(p, NVC3B5, LAUNCH_DMA, {
+                   .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
+                   .multi_line_enable = multi_line,
+                   .flush_enable = FLUSH_ENABLE_TRUE,
+                   .flush_type = FLUSH_TYPE_GL,
+                   .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+                   .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+            });
+         } else {
+            P_IMMD(p, NV90B5, LAUNCH_DMA, {
+                   .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
+                   .multi_line_enable = multi_line,
+                   .flush_enable = FLUSH_ENABLE_TRUE,
+                   .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+                   .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+            });
+         }
 
-         src_addr += bytes;
-         dst_addr += bytes;
-         size -= bytes;
+         src_addr += dma_size;
+         dst_addr += dma_size;
+         size -= dma_size;
       }
    }
 }
@@ -513,6 +585,13 @@ nvk_cmd_copy_memory_to_image_ce(struct nvk_cmd_buffer *cmd,
 
       nouveau_copy_rect(cmd, &copy,
                         NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED);
+#ifdef __APPLE__
+      nvkmd_nvgpu_diag_record_copy(
+         copy.src.base_addr, copy.dst.base_addr,
+         (uint64_t)copy.extent_el.width * copy.extent_el.height *
+         MAX2(copy.extent_el.depth, copy.extent_el.array_len) * copy.src.bpp,
+         true);
+#endif
       if (copy2.extent_el.width > 0)
          nouveau_copy_rect(cmd, &copy2,
                            NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED);
@@ -642,6 +721,13 @@ nvk_cmd_copy_image_to_memory_ce(struct nvk_cmd_buffer *cmd,
 
       nouveau_copy_rect(cmd, &copy,
                         NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED);
+#ifdef __APPLE__
+      nvkmd_nvgpu_diag_record_copy(
+         copy.src.base_addr, copy.dst.base_addr,
+         (uint64_t)copy.extent_el.width * copy.extent_el.height *
+         MAX2(copy.extent_el.depth, copy.extent_el.array_len) * copy.src.bpp,
+         true);
+#endif
       if (copy2.extent_el.width > 0)
          nouveau_copy_rect(cmd, &copy2,
                            NV90B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED);
@@ -940,14 +1026,27 @@ nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
       P_NV90B5_LINE_LENGTH_IN(p, width);
       P_NV90B5_LINE_COUNT(p, height);
 
-      P_IMMD(p, NV90B5, LAUNCH_DMA, {
-         .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
-         .multi_line_enable = height > 1,
-         .flush_enable = FLUSH_ENABLE_TRUE,
-         .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
-         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
-         .remap_enable = REMAP_ENABLE_TRUE,
-      });
+      if (nvk_cmd_buffer_copy_cls(cmd) >= VOLTA_DMA_COPY_A &&
+          nvk_ce_flush_gl_enabled()) {
+         P_IMMD(p, NVC3B5, LAUNCH_DMA, {
+            .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
+            .multi_line_enable = height > 1,
+            .flush_enable = FLUSH_ENABLE_TRUE,
+            .flush_type = FLUSH_TYPE_GL,
+            .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+            .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+            .remap_enable = REMAP_ENABLE_TRUE,
+         });
+      } else {
+         P_IMMD(p, NV90B5, LAUNCH_DMA, {
+            .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
+            .multi_line_enable = height > 1,
+            .flush_enable = FLUSH_ENABLE_TRUE,
+            .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+            .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+            .remap_enable = REMAP_ENABLE_TRUE,
+         });
+      }
 
       dst_addr += dma_size;
       size -= dma_size;
@@ -1012,12 +1111,24 @@ nvk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
       P_NV90B5_LINE_LENGTH_IN(p, dataSize);
       P_NV90B5_LINE_COUNT(p, 1);
 
-      P_IMMD(p, NV90B5, LAUNCH_DMA, {
-         .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
-         .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
-         .flush_enable = FLUSH_ENABLE_TRUE,
-         .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
-         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
-      });
+      if (nvk_cmd_buffer_copy_cls(cmd) >= VOLTA_DMA_COPY_A &&
+          nvk_ce_flush_gl_enabled()) {
+         P_IMMD(p, NVC3B5, LAUNCH_DMA, {
+            .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
+            .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
+            .flush_enable = FLUSH_ENABLE_TRUE,
+            .flush_type = FLUSH_TYPE_GL,
+            .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+            .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+         });
+      } else {
+         P_IMMD(p, NV90B5, LAUNCH_DMA, {
+            .data_transfer_type = DATA_TRANSFER_TYPE_PIPELINED,
+            .multi_line_enable = MULTI_LINE_ENABLE_TRUE,
+            .flush_enable = FLUSH_ENABLE_TRUE,
+            .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+            .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+         });
+      }
    }
 }

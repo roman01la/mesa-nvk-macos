@@ -5,8 +5,9 @@ use crate::api::{DEBUG, GetDebugFlags};
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, LiveSet, Liveness, SimpleLiveness};
 use crate::opt_instr_sched_common::{
-    DepGraph, EdgeLabel, FutureReadyInstr, ReadyInstr, SideEffect,
-    calc_statistics, estimate_variable_latency, side_effect_type,
+    DepGraph, EdgeLabel, FutureReadyInstr, MemDepTracker, ReadyInstr,
+    SideEffect, calc_statistics, estimate_variable_latency, nak_old_var_lat,
+    side_effect_type,
 };
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
@@ -99,7 +100,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
 
     let mut defs = FxHashMap::<SSAValue, (usize, usize)>::default();
 
-    let mut last_memory_op = None;
+    let mut mem_deps = MemDepTracker::new();
     let mut last_barrier_op = None;
     let mut last_carry_op = None;
 
@@ -117,13 +118,11 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                 for other_ip in first_ip..ip {
                     g.add_edge(other_ip, ip, EdgeLabel { latency: 0 });
                 }
+                mem_deps.clear();
                 last_barrier_op = Some(ip);
             }
-            SideEffect::Memory => {
-                if let Some(mem_ip) = last_memory_op {
-                    g.add_edge(mem_ip, ip, EdgeLabel { latency: 0 });
-                }
-                last_memory_op = Some(ip);
+            se @ (SideEffect::MemRead(_) | SideEffect::MemWrite(_)) => {
+                mem_deps.add_forward(&mut g, ip, se);
             }
         }
 
@@ -144,7 +143,27 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                     let def_instr = &instrs[def_ip];
                     let latency =
                         if def_instr.op.is_virtual() || instr.op.is_virtual() {
-                            0
+                            if !instr.op.is_virtual()
+                                && sm.sm() >= 100
+                                && !nak_old_var_lat()
+                            {
+                                if let Op::Copy(copy) = &def_instr.op {
+                                    if let SrcRef::CBuf(cb) = &copy.src.src_ref
+                                    {
+                                        match cb.buf {
+                                            CBuf::Binding(_) => 18,
+                                            CBuf::BindlessSSA(_)
+                                            | CBuf::BindlessUGPR(_) => 24,
+                                        }
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            }
                         } else {
                             max(
                                 sm.raw_latency(
@@ -167,7 +186,26 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                 let def_instr = &instrs[def_ip];
 
                 let latency = if def_instr.op.is_virtual() {
-                    0
+                    if !instr.op.is_virtual()
+                        && sm.sm() >= 100
+                        && !nak_old_var_lat()
+                    {
+                        if let Op::Copy(copy) = &def_instr.op {
+                            if let SrcRef::CBuf(cb) = &copy.src.src_ref {
+                                match cb.buf {
+                                    CBuf::Binding(_) => 18,
+                                    CBuf::BindlessSSA(_)
+                                    | CBuf::BindlessUGPR(_) => 24,
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
                 } else {
                     max(
                         sm.paw_latency(&def_instr.op, def_idx),
@@ -387,7 +425,9 @@ fn calc_score(
         return (false, Reverse(0), 0);
     }
 
-    let (mut badness, goodness) = calc_score_part(net, max_regs);
+    let mut score_regs = max_regs;
+    score_regs[RegFile::GPR] = min(max_regs[RegFile::GPR], thresholds.heuristic_threshold);
+    let (mut badness, goodness) = calc_score_part(net, score_regs);
     badness += i32::try_from(delay_cycles).unwrap();
 
     (true, Reverse(badness), goodness)
@@ -542,6 +582,7 @@ impl<'a> GenerateOrder<'a> {
             // Pick an instruction to schedule
             let next_idx = if used_regs[RegFile::GPR]
                 <= thresholds.heuristic_threshold
+                && used_regs[RegFile::UGPR] < self.max_regs[RegFile::UGPR]
                 && used_regs[RegFile::Pred] < self.max_regs[RegFile::Pred]
             {
                 let ReadyInstr { index, .. } = ready_instrs.pop_last().unwrap();
@@ -867,15 +908,83 @@ fn get_schedule_types(
     return out;
 }
 
+/// Optional per-stage GPR occupancy cap `(cap, upper)` in HW GPRs (including
+/// `hw_reserved_gprs`). Shaders whose pre-cap peak GPR usage is in `(cap, upper]`
+/// are scheduled and allocated with `max_gprs <= cap` so Blackwell SM120 reaches
+/// a higher warp occupancy tier (e.g. 128 GPRs -> 16 warps/SM instead of 8-12).
+/// Setting `upper >= 255` disables the upper guard (includes spilling shaders).
+pub(crate) fn stage_gpr_occupancy_cap(
+    sm: &ShaderModelInfo,
+    stage: &ShaderStageInfo,
+) -> Option<(u32, u32)> {
+    if sm.sm() < 100 {
+        return None;
+    }
+    match stage {
+        ShaderStageInfo::Compute(_) => {
+            static CS_CAP: std::sync::OnceLock<(u32, u32)> =
+                std::sync::OnceLock::new();
+            let (cap, upper) = *CS_CAP.get_or_init(|| {
+                let cap = std::env::var("NAK_CS_MAX_GPRS")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(128);
+                let upper = std::env::var("NAK_CS_MAX_GPRS_UPPER")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(200);
+                (cap, if upper >= 255 { u32::MAX } else { upper })
+            });
+            (cap >= 32 && upper >= cap).then_some((cap, upper))
+        }
+        ShaderStageInfo::Fragment(_) => {
+            static FS_CAP: std::sync::OnceLock<(u32, u32)> =
+                std::sync::OnceLock::new();
+            let (cap, upper) = *FS_CAP.get_or_init(|| {
+                let cap = std::env::var("NAK_FS_MAX_GPRS")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(128);
+                let upper = std::env::var("NAK_FS_MAX_GPRS_UPPER")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(200);
+                (cap, if upper >= 255 { u32::MAX } else { upper })
+            });
+            (cap >= 32 && upper >= cap).then_some((cap, upper))
+        }
+        ShaderStageInfo::Vertex(_) => {
+            static VS_CAP: std::sync::OnceLock<(u32, u32)> =
+                std::sync::OnceLock::new();
+            let (cap, upper) = *VS_CAP.get_or_init(|| {
+                let cap = std::env::var("NAK_VS_MAX_GPRS")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let upper = std::env::var("NAK_VS_MAX_GPRS_UPPER")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(200);
+                (cap, if upper >= 255 { u32::MAX } else { upper })
+            });
+            (cap >= 32 && upper >= cap).then_some((cap, upper))
+        }
+        _ => None,
+    }
+}
+
 impl Function {
     pub fn opt_instr_sched_prepass(
         &mut self,
         sm: &ShaderModelInfo,
-        max_regs: PerRegFile<i32>,
+        mut max_regs: PerRegFile<i32>,
         shared_mem: u32,
         block_size: u32,
         is_compute: bool,
+        is_fragment: bool,
+        is_mesh: bool,
         tight_pressure_retry: bool,
+        gpr_cap: Option<(u32, u32)>,
     ) {
         let liveness = SimpleLiveness::for_function(self);
         let mut live_out_sets: Vec<LiveSet> = Vec::new();
@@ -986,6 +1095,15 @@ impl Function {
             live_out_sets.push(live_set);
         }
 
+        if let Some((cap, upper)) = gpr_cap {
+            let cap_i32 = i32::try_from(cap).unwrap() - reserved_gprs;
+            let peak_hw = u32::try_from(max_gpr_target + reserved_gprs)
+                .unwrap_or(u32::MAX);
+            if cap_i32 >= 32 && peak_hw > cap && peak_hw <= upper {
+                max_regs[RegFile::GPR] = min(max_regs[RegFile::GPR], cap_i32);
+            }
+        }
+
         // Second pass: Generate a schedule for each schedule_unit
         let mut schedule_types = get_schedule_types(
             sm,
@@ -1008,23 +1126,78 @@ impl Function {
 
                 u.schedule(sm, max_regs, schedule_type, thresholds);
 
-                if u.new_order.is_none()
-                    && ((is_compute && block_size >= 128) || tight_pressure_retry)
-                {
-                    if let ScheduleType::RegLimit(gpr_target) = schedule_type {
-                        let retry_thresh = (i32::from(gpr_target) - 12).max(4);
-                        if retry_thresh < thresholds.heuristic_threshold {
-                            let retry_thresholds = ScheduleThresholds {
-                                heuristic_threshold: retry_thresh,
-                                quit_threshold: i32::from(gpr_target),
-                            };
+                let old_prepass_retry = nak_old_prepass_retry();
+                let enable_retry = if old_prepass_retry {
+                    (is_compute && block_size >= 64)
+                        || is_fragment
+                        || tight_pressure_retry
+                } else {
+                    is_compute
+                        || is_fragment
+                        || is_mesh
+                        || tight_pressure_retry
+                };
+
+                if u.new_order.is_none() && enable_retry {
+                    match schedule_type {
+                        ScheduleType::RegLimit(gpr_target) => {
+                            let t1 = (i32::from(gpr_target) - 12).max(4);
+                            if t1 < thresholds.heuristic_threshold {
+                                u.schedule(
+                                    sm,
+                                    max_regs,
+                                    schedule_type,
+                                    ScheduleThresholds {
+                                        heuristic_threshold: t1,
+                                        quit_threshold: i32::from(gpr_target),
+                                    },
+                                );
+                            }
+                            if !old_prepass_retry && u.new_order.is_none() {
+                                if gpr_target >= 48 {
+                                    let t2 =
+                                        (i32::from(gpr_target) * 3 / 5).max(4);
+                                    if t2 < t1 {
+                                        u.schedule(
+                                            sm,
+                                            max_regs,
+                                            schedule_type,
+                                            ScheduleThresholds {
+                                                heuristic_threshold: t2,
+                                                quit_threshold: i32::from(
+                                                    gpr_target,
+                                                ),
+                                            },
+                                        );
+                                    }
+                                }
+                                if u.new_order.is_none() && gpr_target >= 96 {
+                                    u.schedule(
+                                        sm,
+                                        max_regs,
+                                        schedule_type,
+                                        ScheduleThresholds {
+                                            heuristic_threshold: 4,
+                                            quit_threshold: i32::from(
+                                                gpr_target,
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        ScheduleType::Spill if !old_prepass_retry => {
                             u.schedule(
                                 sm,
                                 max_regs,
                                 schedule_type,
-                                retry_thresholds,
+                                ScheduleThresholds {
+                                    heuristic_threshold: 4,
+                                    quit_threshold: u.peak_gpr_count,
+                                },
                             );
                         }
+                        ScheduleType::Spill => {}
                     }
                 }
 
@@ -1130,10 +1303,14 @@ impl Shader<'_> {
 
         let (shared_mem, block_size) = self.info.stage.occupancy_params();
         let is_compute = matches!(self.info.stage, ShaderStageInfo::Compute(_));
+        let is_fragment =
+            matches!(self.info.stage, ShaderStageInfo::Fragment(_));
+        let is_mesh = matches!(self.info.stage, ShaderStageInfo::Mesh(_));
         let tight_pressure_retry = self.info.uses_ttu
             && self.sm.sm() >= 120
             && std::env::var_os("NAK_NO_TTU_SCHED_PRESSURE")
                 .is_none_or(|v| v != "1");
+        let gpr_cap = stage_gpr_occupancy_cap(self.sm, &self.info.stage);
         for f in &mut self.functions {
             f.opt_instr_sched_prepass(
                 self.sm,
@@ -1141,8 +1318,63 @@ impl Shader<'_> {
                 shared_mem,
                 block_size,
                 is_compute,
+                is_fragment,
+                is_mesh,
                 tight_pressure_retry,
+                gpr_cap,
             );
         }
     }
+}
+
+fn nak_old_prepass_retry() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        std::env::var_os("NAK_OLD_PREPASS_RETRY").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn prepass_retry_enabled(
+    is_compute: bool,
+    is_fragment: bool,
+    is_mesh: bool,
+    tight_pressure_retry: bool,
+) -> bool {
+    is_compute || is_fragment || is_mesh || tight_pressure_retry
+}
+
+#[cfg(test)]
+pub(crate) fn prepass_retry_thresholds(
+    gpr_target: u8,
+    orig_heuristic: i32,
+) -> Vec<i32> {
+    let mut out = Vec::new();
+    let t1 = (i32::from(gpr_target) - 12).max(4);
+    if t1 < orig_heuristic {
+        out.push(t1);
+    }
+    if gpr_target >= 48 {
+        let t2 = (i32::from(gpr_target) * 3 / 5).max(4);
+        if t2 < t1 {
+            out.push(t2);
+        }
+    }
+    if gpr_target >= 96 && !out.contains(&4) {
+        out.push(4);
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn test_prepass_retry_compute32_and_mesh() {
+    assert!(prepass_retry_enabled(true, false, false, false));
+    assert!(prepass_retry_enabled(false, false, true, false));
+    assert!(prepass_retry_enabled(false, true, false, false));
+    assert!(!prepass_retry_enabled(false, false, false, false));
+    assert_eq!(prepass_retry_thresholds(32, 28), vec![20]);
+    assert_eq!(prepass_retry_thresholds(64, 60), vec![52, 38]);
+    assert_eq!(prepass_retry_thresholds(128, 124), vec![116, 76, 4]);
+    assert_eq!(prepass_retry_thresholds(96, 92), vec![84, 57, 4]);
 }

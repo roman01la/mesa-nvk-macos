@@ -28,6 +28,7 @@ enum DebugFlags {
     Annotate,
     NoUgpr,
     Cycles,
+    NoWeakMem,
 }
 
 pub struct Debug {
@@ -36,25 +37,26 @@ pub struct Debug {
 
 impl Debug {
     fn new() -> Debug {
-        let debug_var = "NAK_DEBUG";
-        let debug_str = match env::var(debug_var) {
-            Ok(s) => s,
-            Err(_) => {
-                return Debug { flags: 0 };
-            }
-        };
-
         let mut flags = 0;
-        for flag in debug_str.split(',') {
-            match flag.trim() {
-                "panic" => flags |= 1 << DebugFlags::Panic as u8,
-                "print" => flags |= 1 << DebugFlags::Print as u8,
-                "serial" => flags |= 1 << DebugFlags::Serial as u8,
-                "spill" => flags |= 1 << DebugFlags::Spill as u8,
-                "annotate" => flags |= 1 << DebugFlags::Annotate as u8,
-                "nougpr" => flags |= 1 << DebugFlags::NoUgpr as u8,
-                "cycles" => flags |= 1 << DebugFlags::Cycles as u8,
-                unk => eprintln!("Unknown NAK_DEBUG flag \"{}\"", unk),
+        if let Ok(debug_str) = env::var("NAK_DEBUG") {
+            for flag in debug_str.split(',') {
+                match flag.trim() {
+                    "panic" => flags |= 1 << DebugFlags::Panic as u8,
+                    "print" => flags |= 1 << DebugFlags::Print as u8,
+                    "serial" => flags |= 1 << DebugFlags::Serial as u8,
+                    "spill" => flags |= 1 << DebugFlags::Spill as u8,
+                    "annotate" => flags |= 1 << DebugFlags::Annotate as u8,
+                    "nougpr" => flags |= 1 << DebugFlags::NoUgpr as u8,
+                    "cycles" => flags |= 1 << DebugFlags::Cycles as u8,
+                    "noweakmem" => flags |= 1 << DebugFlags::NoWeakMem as u8,
+                    "" => (),
+                    unk => eprintln!("Unknown NAK_DEBUG flag \"{}\"", unk),
+                }
+            }
+        }
+        if let Ok(val) = env::var("NVK_NAK_WEAK_MEM") {
+            if val.trim() == "0" {
+                flags |= 1 << DebugFlags::NoWeakMem as u8;
             }
         }
         Debug { flags: flags }
@@ -90,6 +92,10 @@ pub trait GetDebugFlags {
 
     fn cycles(&self) -> bool {
         self.debug_flags() & (1 << DebugFlags::Cycles as u8) != 0
+    }
+
+    fn no_weak_mem(&self) -> bool {
+        self.debug_flags() & (1 << DebugFlags::NoWeakMem as u8) != 0
     }
 }
 

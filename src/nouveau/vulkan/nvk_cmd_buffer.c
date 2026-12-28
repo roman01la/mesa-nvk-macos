@@ -24,6 +24,7 @@
 
 #include "clb097.h"
 #include "clb197.h"
+#include "clc7c0.h"
 #include "clcb97.h"
 #include "nv_push_cl906f.h"
 #include "nv_push_cla16f.h"
@@ -33,8 +34,172 @@
 #include "nv_push_cla0c0.h"
 #include "nv_push_clb06f.h"
 #include "nv_push_clb1c0.h"
+#include "nv_push_clc3b5.h"
 #include "nv_push_clc597.h"
 #include "nv_push_clc86f.h"
+
+bool
+nvk_lazy_subc_begin_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_LAZY_SUBC_BEGIN");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+bool
+nvk_opt_lazy_cb_inv_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_OPT_LAZY_CB_INV");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_opt_barrier_fast_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_OPT_BARRIER_FAST");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_opt_barrier_fold_const_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_OPT_BARRIER_FOLD_CONST");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_opt_no_flush_data_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_OPT_NO_FLUSH_DATA");
+      cached = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+   }
+   return cached != 0;
+}
+
+bool
+nvk_diag_barriers_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_DIAG_BARRIERS");
+      cached = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+   }
+   return cached != 0;
+}
+
+static struct {
+   uint64_t total;
+   uint64_t same_pos;
+   uint64_t elided;
+   uint64_t flush_shader_data;
+   uint64_t wfi_only;
+   uint64_t mme_data;
+   uint64_t qmd_data;
+   uint64_t inv_const;
+   uint64_t inv_tex;
+   uint64_t inv_shader_data;
+   uint64_t stripped_shader_data;
+   uint64_t disp_direct;
+   uint64_t disp_indirect;
+   uint64_t root_hit;
+   uint64_t root_miss;
+   uint64_t root_only_gc_diff;
+   uint64_t push_desc_count;
+   uint64_t push_desc_hits;
+   uint64_t push_desc_bytes;
+   uint64_t cmdup_root_bytes;
+   uint64_t cmdup_qmd_bytes;
+   uint64_t cmdup_pad_bytes;
+   uint64_t cmdup_alloc_bytes;
+} g_diag_bar;
+
+static void
+nvk_diag_barriers_maybe_dump(uint64_t total)
+{
+   if (total == 0 || (total % 20000ULL) != 0ULL)
+      return;
+   fprintf(stderr,
+           "[nvk-diag-barriers] n=%llu same_pos=%llu elided=%llu "
+           "flush_sd=%llu wfi=%llu mme=%llu qmd=%llu const=%llu tex=%llu "
+           "sd=%llu strip_sd=%llu | disp dir=%llu ind=%llu | "
+           "push_desc=%llu hit=%llu (%.1f MiB) | cmdup root=%.1f qmd=%.1f pad=%.1f tot=%.1f MiB\n",
+           (unsigned long long)total,
+           (unsigned long long)__atomic_load_n(&g_diag_bar.same_pos, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.elided, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.flush_shader_data, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.wfi_only, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.mme_data, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.qmd_data, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.inv_const, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.inv_tex, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.inv_shader_data, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.stripped_shader_data, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.disp_direct, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.disp_indirect, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.push_desc_count, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&g_diag_bar.push_desc_hits, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_diag_bar.push_desc_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
+           __atomic_load_n(&g_diag_bar.cmdup_root_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
+           __atomic_load_n(&g_diag_bar.cmdup_qmd_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
+           __atomic_load_n(&g_diag_bar.cmdup_pad_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
+           __atomic_load_n(&g_diag_bar.cmdup_alloc_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0));
+   fflush(stderr);
+}
+
+void
+nvk_diag_barriers_record_dispatch(bool indirect, bool root_hit, bool root_only_gc_diff)
+{
+   if (indirect)
+      __atomic_fetch_add(&g_diag_bar.disp_indirect, 1ULL, __ATOMIC_RELAXED);
+   else
+      __atomic_fetch_add(&g_diag_bar.disp_direct, 1ULL, __ATOMIC_RELAXED);
+   if (root_hit)
+      __atomic_fetch_add(&g_diag_bar.root_hit, 1ULL, __ATOMIC_RELAXED);
+   else if (!indirect)
+      __atomic_fetch_add(&g_diag_bar.root_miss, 1ULL, __ATOMIC_RELAXED);
+   if (root_only_gc_diff)
+      __atomic_fetch_add(&g_diag_bar.root_only_gc_diff, 1ULL, __ATOMIC_RELAXED);
+}
+
+void
+nvk_diag_barriers_record_push_desc(uint32_t bytes, bool dedup_hit)
+{
+   __atomic_fetch_add(&g_diag_bar.push_desc_count, 1ULL, __ATOMIC_RELAXED);
+   if (dedup_hit)
+      __atomic_fetch_add(&g_diag_bar.push_desc_hits, 1ULL, __ATOMIC_RELAXED);
+   else
+      __atomic_fetch_add(&g_diag_bar.push_desc_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
+}
+
+void
+nvk_diag_barriers_record_cmdup_cat(uint32_t cat, uint32_t bytes)
+{
+   if (cat == 0)
+      __atomic_fetch_add(&g_diag_bar.cmdup_root_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
+   else if (cat == 1)
+      __atomic_fetch_add(&g_diag_bar.cmdup_qmd_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
+   else if (cat == 2)
+      __atomic_fetch_add(&g_diag_bar.cmdup_pad_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
+   else
+      __atomic_fetch_add(&g_diag_bar.cmdup_alloc_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
+}
 
 static uint8_t
 nvk_cmd_buffer_subchannel_mask(struct nvk_cmd_buffer *cmd);
@@ -150,6 +315,13 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
 #endif
 
    memset(&cmd->state, 0, sizeof(cmd->state));
+   cmd->need_compute_begin = false;
+   cmd->need_graphics_begin = false;
+   cmd->used_compute = false;
+   cmd->used_graphics = false;
+   cmd->last_barrier_push_ptr = NULL;
+   cmd->last_barrier_pushes_cnt = 0;
+   cmd->last_barrier_clean_mask = 0;
 }
 
 VkQueueFlags
@@ -197,19 +369,47 @@ nvk_cmd_buffer_alloc_mem(struct nvk_cmd_buffer *cmd, bool force_gart,
       list_addtail(&(*mem_out)->link, &cmd->owned_gart_mem);
    } else {
       list_addtail(&(*mem_out)->link, &cmd->owned_mem);
-#ifdef __APPLE__
-      if ((*mem_out)->staging_mem != NULL)
-         util_dynarray_append_typed(&cmd->upload_mems, struct nvk_cmd_mem *, *mem_out);
-#endif
    }
+#ifdef __APPLE__
+   if ((*mem_out)->staging_mem != NULL)
+      util_dynarray_append_typed(&cmd->upload_mems, struct nvk_cmd_mem *, *mem_out);
+#endif
 
    return VK_SUCCESS;
 }
+
+#ifdef __APPLE__
+static inline void *
+nvk_cmd_mem_cpu_ptr(const struct nvk_cmd_mem *cm)
+{
+   if (cm->host_slab != NULL)
+      return (char *)cm->host_slab->ptr + cm->mem_offset_B;
+   if (cm->staging_mem != NULL)
+      return (char *)cm->staging_mem->map + cm->mem_offset_B;
+   return (char *)cm->mem->map + cm->mem_offset_B;
+}
+#endif
 
 static void
 nvk_cmd_buffer_flush_push(struct nvk_cmd_buffer *cmd, bool incomplete)
 {
    if (likely(cmd->push_mem != NULL)) {
+#ifdef __APPLE__
+      void *cpu_base = nvk_cmd_mem_cpu_ptr(cmd->push_mem);
+      const uint32_t chunk_off = (uint32_t)((char *)cmd->push.start - (char *)cpu_base);
+      const uint32_t range = nv_push_dw_count(&cmd->push) * 4;
+      const uint32_t end_off = chunk_off + range;
+      if (end_off > cmd->push_mem->used_B)
+         cmd->push_mem->used_B = end_off;
+
+      struct nvk_cmd_push push = {
+         .type = NVK_CMD_PUSH_PUSH,
+         .map = cmd->push.start,
+         .addr = cmd->push_mem->mem->va->addr + cmd->push_mem->mem_offset_B + chunk_off,
+         .range = range,
+         .incomplete = incomplete,
+      };
+#else
       const uint32_t mem_offset =
          (char *)cmd->push.start - (char *)cmd->push_mem->mem->map;
 
@@ -220,6 +420,7 @@ nvk_cmd_buffer_flush_push(struct nvk_cmd_buffer *cmd, bool incomplete)
          .range = nv_push_dw_count(&cmd->push) * 4,
          .incomplete = incomplete,
       };
+#endif
       util_dynarray_append(&cmd->pushes, push);
 
       cmd->prev_subc = nvk_cmd_buffer_last_subchannel(cmd);
@@ -247,9 +448,14 @@ nvk_cmd_buffer_new_push(struct nvk_cmd_buffer *cmd)
       nv_push_init(&cmd->push, push_runout, 0, subc_mask);
       cmd->push_mem_limit = &push_runout[NVK_CMD_BUFFER_MAX_PUSH];
    } else {
-      nv_push_init(&cmd->push, cmd->push_mem->mem->map, 0, subc_mask);
+#ifdef __APPLE__
+      void *base = nvk_cmd_mem_cpu_ptr(cmd->push_mem);
+#else
+      void *base = cmd->push_mem->mem->map;
+#endif
+      nv_push_init(&cmd->push, base, 0, subc_mask);
       cmd->push_mem_limit =
-         (uint32_t *)((char *)cmd->push_mem->mem->map + NVK_CMD_MEM_SIZE);
+         (uint32_t *)((char *)base + NVK_CMD_MEM_SIZE);
    }
 }
 
@@ -277,17 +483,21 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
    assert(size % 4 == 0);
    assert(size <= NVK_CMD_MEM_SIZE);
 
-   uint32_t offset = cmd->upload_offset;
+   uint32_t prev_offset = cmd->upload_offset;
+   uint32_t offset = prev_offset;
    if (alignment > 0)
       offset = align(offset, alignment);
 
    assert(offset <= NVK_CMD_MEM_SIZE);
    if (cmd->upload_mem != NULL && size <= NVK_CMD_MEM_SIZE - offset) {
+      if (unlikely(nvk_diag_barriers_enabled())) {
+         if (offset > prev_offset)
+            nvk_diag_barriers_record_cmdup_cat(2, offset - prev_offset);
+         nvk_diag_barriers_record_cmdup_cat(3, size);
+      }
 #ifdef __APPLE__
       *addr = cmd->upload_mem->mem->va->addr + cmd->upload_mem->mem_offset_B + offset;
-      void *cpu_base = cmd->upload_mem->staging_mem
-                          ? ((char *)cmd->upload_mem->staging_mem->map + cmd->upload_mem->mem_offset_B)
-                          : ((char *)cmd->upload_mem->mem->map + cmd->upload_mem->mem_offset_B);
+      void *cpu_base = nvk_cmd_mem_cpu_ptr(cmd->upload_mem);
       *ptr = (char *)cpu_base + offset;
       cmd->upload_offset = offset + size;
       if (cmd->upload_offset > cmd->upload_mem->used_B)
@@ -308,8 +518,7 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
 
 #ifdef __APPLE__
    *addr = mem->mem->va->addr + mem->mem_offset_B;
-   *ptr = mem->staging_mem ? ((char *)mem->staging_mem->map + mem->mem_offset_B)
-                           : ((char *)mem->mem->map + mem->mem_offset_B);
+   *ptr = nvk_cmd_mem_cpu_ptr(mem);
    mem->used_B = size;
 #else
    *addr = mem->mem->va->addr;
@@ -423,7 +632,20 @@ flush_mem_list(struct nvk_cmd_buffer *cmd, struct list_head *mem_list)
 {
    list_for_each_entry_safe(struct nvk_cmd_mem, mem, mem_list, link) {
 #ifdef __APPLE__
-      if (mem->staging_mem != NULL) {
+      if (mem->host_slab != NULL) {
+         if (mem->used_B > mem->synced_B) {
+            const uint32_t off = mem->synced_B & ~15U;
+            const uint32_t end = MIN2((uint32_t)NVK_CMD_MEM_SIZE, align(mem->used_B, 16));
+            if (end > off) {
+               nvkmd_nvgpu_bar1_wc_write(
+                  (uint8_t *)mem->mem->map + mem->mem_offset_B + off,
+                  (const uint8_t *)mem->host_slab->ptr + mem->mem_offset_B + off,
+                  end - off);
+               nvkmd_nvgpu_diag_record_cmd_bar1(end - off);
+               mem->synced_B = mem->used_B;
+            }
+         }
+      } else if (mem->staging_mem != NULL) {
          if (mem->used_B > 0)
             nvkmd_mem_sync_map_to_gpu(mem->staging_mem, mem->mem_offset_B, mem->used_B);
       } else {
@@ -461,6 +683,14 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
    if (commandBufferCount == 0)
       return;
+
+   for (uint32_t i = 0; i < commandBufferCount; i++) {
+      VK_FROM_HANDLE(nvk_cmd_buffer, other, pCommandBuffers[i]);
+      if (other->used_compute)
+         nvk_cmd_ensure_compute_begin(cmd);
+      if (other->used_graphics)
+         nvk_cmd_ensure_graphics_begin(cmd);
+   }
 
    nvk_cmd_buffer_flush_push(cmd, false);
 
@@ -509,6 +739,8 @@ nvk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    nvk_cmd_invalidate_graphics_state(cmd);
    nvk_cmd_invalidate_compute_state(cmd);
    memset(&cmd->state.rt, 0, sizeof(cmd->state.rt));
+   cmd->last_barrier_push_ptr = NULL;
+   cmd->last_barrier_clean_mask = 0;
 }
 
 enum nvk_barrier {
@@ -522,6 +754,7 @@ enum nvk_barrier {
    NVK_BARRIER_INVALIDATE_RASTER_CACHE    = 1 << 7,
    NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM = 1 << 8,
    NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM      = 1 << 9,
+   NVK_BARRIER_FLUSH_SHADER_CONST         = 1 << 10,
 };
 
 static enum nvk_barrier
@@ -558,7 +791,8 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
 
 static enum nvk_barrier
 nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
-                        VkAccessFlags2 access)
+                        VkAccessFlags2 access,
+                        bool skip_indirect_qmd_const)
 {
    stages = vk_expand_dst_stage_flags2(stages);
    access = vk_filter_dst_access_flags2(stages, access);
@@ -571,7 +805,8 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
                  VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT))
       barriers |= NVK_BARRIER_INVALIDATE_MME_DATA;
 
-   if (access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT)
+   if ((access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) &&
+       !skip_indirect_qmd_const)
       barriers |= NVK_BARRIER_INVALIDATE_CONSTANT |
                   NVK_BARRIER_INVALIDATE_QMD_DATA;
 
@@ -611,13 +846,10 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
    return barriers;
 }
 
-void
-nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
-                       const VkDependencyInfo *dep,
-                       bool wait)
+static enum nvk_barrier
+nvk_compute_flush_wait_barriers(struct nvk_cmd_buffer *cmd,
+                                const VkDependencyInfo *dep)
 {
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
    enum nvkmd_engines engines =
       nvk_queue_engines_from_queue_flags(queue_flags);
@@ -679,22 +911,36 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
    if (!(engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE)))
       barriers &= ~NVK_BARRIER_FLUSH_SHADER_DATA;
 
+   return barriers;
+}
+
+static void
+nvk_cmd_flush_wait_barriers(struct nvk_cmd_buffer *cmd,
+                            enum nvk_barrier barriers,
+                            bool wait)
+{
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
    if (!barriers)
       return;
 
    if (barriers & NVK_BARRIER_FLUSH_SHADER_DATA) {
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+      const bool do_flush_data = !nvk_opt_no_flush_data_enabled();
 
       /* This is also implicitly a WFI */
       if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
          P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES, {
             .data = DATA_TRUE,
-            .flush_data = FLUSH_DATA_TRUE,
+            .flush_data = do_flush_data ? FLUSH_DATA_TRUE : FLUSH_DATA_FALSE,
+            .constant = (barriers & NVK_BARRIER_FLUSH_SHADER_CONST) ? CONSTANT_TRUE : CONSTANT_FALSE,
          });
       } else {
          P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES, {
             .data = DATA_TRUE,
-            .flush_data = FLUSH_DATA_TRUE,
+            .flush_data = do_flush_data ? FLUSH_DATA_TRUE : FLUSH_DATA_FALSE,
+            .constant = (barriers & NVK_BARRIER_FLUSH_SHADER_CONST) ? CONSTANT_TRUE : CONSTANT_FALSE,
          });
       }
    } else if ((barriers & NVK_BARRIER_WFI) && wait) {
@@ -727,15 +973,28 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
             P_NV90B5_LINE_LENGTH_IN(p, 0);
             P_NV90B5_LINE_COUNT(p, 0);
 
-            P_IMMD(p, NV90B5, LAUNCH_DMA, {
-               .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
-               .multi_line_enable = false,
-               .flush_enable = FLUSH_ENABLE_TRUE,
-               /* Note: FLUSH_TYPE=SYS implicitly for NVC3B5+ */
-               .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
-               .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
-               .remap_enable = REMAP_ENABLE_TRUE,
-            });
+            if (pdev->info.cls_copy >= VOLTA_DMA_COPY_A &&
+                nvk_ce_flush_gl_enabled()) {
+               P_IMMD(p, NVC3B5, LAUNCH_DMA, {
+                  .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
+                  .multi_line_enable = false,
+                  .flush_enable = FLUSH_ENABLE_TRUE,
+                  .flush_type = FLUSH_TYPE_GL,
+                  .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+                  .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+                  .remap_enable = REMAP_ENABLE_TRUE,
+               });
+            } else {
+               P_IMMD(p, NV90B5, LAUNCH_DMA, {
+                  .data_transfer_type = DATA_TRANSFER_TYPE_NON_PIPELINED,
+                  .multi_line_enable = false,
+                  .flush_enable = FLUSH_ENABLE_TRUE,
+                  /* Note: FLUSH_TYPE=SYS implicitly for NVC3B5+ */
+                  .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
+                  .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+                  .remap_enable = REMAP_ENABLE_TRUE,
+               });
+            }
          }
          break;
       }
@@ -769,12 +1028,49 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
 }
 
 void
-nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
-                        uint32_t dep_count,
-                        const VkDependencyInfo *deps)
+nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
+                       const VkDependencyInfo *dep,
+                       bool wait)
+{
+   enum nvk_barrier barriers = nvk_compute_flush_wait_barriers(cmd, dep);
+   nvk_cmd_flush_wait_barriers(cmd, barriers, wait);
+}
+
+static bool
+nvk_local_mme_membar_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_LOCAL_MME_MEMBAR");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_dedup_barrier_wfi_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_DEDUP_BARRIER_WFI");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static enum nvk_barrier
+nvk_compute_invalidate_barriers(struct nvk_cmd_buffer *cmd,
+                                uint32_t dep_count,
+                                const VkDependencyInfo *deps)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+   const bool skip_indirect_qmd_const =
+      nvk_opt_barrier_fast_enabled() &&
+      pdev->info.cls_compute >= AMPERE_COMPUTE_B &&
+      nvk_mme_dispatch_indirect_enabled() &&
+      (queue_flags & VK_QUEUE_GRAPHICS_BIT) != 0;
 
    enum nvk_barrier barriers = 0;
 
@@ -784,13 +1080,15 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
       for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
          const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
          barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-                                             bar->dstAccessMask);
+                                             bar->dstAccessMask,
+                                             skip_indirect_qmd_const);
       }
 
       for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
          const VkBufferMemoryBarrier2 *bar = &dep->pBufferMemoryBarriers[i];
          barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-                                             bar->dstAccessMask);
+                                             bar->dstAccessMask,
+                                             skip_indirect_qmd_const);
 
          if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
             barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
@@ -799,7 +1097,8 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
       for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
          const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
          barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-                                             bar->dstAccessMask);
+                                             bar->dstAccessMask,
+                                             skip_indirect_qmd_const);
 
          if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
             barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
@@ -811,7 +1110,8 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
          for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
             const VkMemoryRangeBarrierKHR *bar = &mem_barriers_info->pMemoryRangeBarriers[i];
             barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-                                                bar->dstAccessMask);
+                                                bar->dstAccessMask,
+                                                skip_indirect_qmd_const);
 
             if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
                barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
@@ -819,7 +1119,6 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
       }
    }
 
-   VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
    enum nvkmd_engines engines =
       nvk_queue_engines_from_queue_flags(queue_flags);
 
@@ -833,10 +1132,87 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
    if (!(engines & NVKMD_ENGINE_COMPUTE))
       barriers &= ~NVK_BARRIER_INVALIDATE_QMD_DATA;
 
+   return barriers;
+}
+
+static void
+nvk_emit_host_wfi_membar(struct nv_push *p,
+                         struct nvk_cmd_buffer *cmd,
+                         const struct nvk_physical_device *pdev,
+                         enum nvk_barrier barriers)
+{
+   const bool need_host_flush =
+      (barriers & NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM) != 0;
+   const bool need_mme =
+      (barriers & NVK_BARRIER_INVALIDATE_MME_DATA) != 0;
+
+   if (!need_host_flush && !need_mme)
+      return;
+
+   if (pdev->info.cls_eng3d >= HOPPER_A && nvk_dedup_barrier_wfi_enabled() &&
+       need_host_flush && need_mme) {
+      uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
+      __push_immd(p, last_subchannel, NVC86F_WFI, 0);
+      __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
+      P_NVC86F_MEM_OP_A(p, {});
+      P_NVC86F_MEM_OP_B(p, 0);
+      P_NVC86F_MEM_OP_C(p, { .membar_type = MEMBAR_TYPE_SYS_MEMBAR });
+      P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
+      return;
+   }
+
+   if (need_host_flush) {
+      uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
+      if (pdev->info.cls_eng3d >= HOPPER_A) {
+         __push_immd(p, last_subchannel, NVC86F_WFI, 0);
+         __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
+         P_NVC86F_MEM_OP_A(p, {});
+         P_NVC86F_MEM_OP_B(p, 0);
+         P_NVC86F_MEM_OP_C(p, { .membar_type = 0 });
+         P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
+      } else {
+         __push_immd(p, last_subchannel, NV906F_SET_REFERENCE, 0);
+      }
+   }
+
+   if (need_mme) {
+      if (pdev->info.cls_eng3d >= HOPPER_A) {
+         /* Keep WFI/MEM_OP on the active subchannel to avoid Compute -> 3D -> Compute drains. */
+         uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
+         __push_immd(p, last_subchannel, NVC86F_WFI, 0);
+         __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
+         P_NVC86F_MEM_OP_A(p, {});
+         P_NVC86F_MEM_OP_B(p, 0);
+         P_NVC86F_MEM_OP_C(p, {
+            .membar_type = nvk_local_mme_membar_enabled() ? MEMBAR_TYPE_MEMBAR
+                                                          : MEMBAR_TYPE_SYS_MEMBAR,
+         });
+         P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
+
+      } else {
+         __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
+
+         if (pdev->info.cls_eng3d >= TURING_A)
+            P_IMMD(p, NVC597, MME_DMA_SYSMEMBAR, 0);
+      }
+   }
+}
+
+static void
+nvk_cmd_invalidate_deps_internal(struct nvk_cmd_buffer *cmd,
+                                 enum nvk_barrier barriers,
+                                 bool emit_host_wfi_first)
+{
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
    if (!barriers)
       return;
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 24);
+
+   if (emit_host_wfi_first)
+      nvk_emit_host_wfi_membar(p, cmd, pdev, barriers);
 
    if (barriers & NVK_BARRIER_INVALIDATE_TEX_DATA) {
       if (pdev->info.cls_eng3d >= MAXWELL_A) {
@@ -886,41 +1262,44 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
       }
    }
 
-   if (barriers & NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM) {
-      uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
-      if (pdev->info.cls_eng3d >= HOPPER_A) {
-         __push_immd(p, last_subchannel, NVC86F_WFI, 0);
-         __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
-         P_NVC86F_MEM_OP_A(p, {});
-         P_NVC86F_MEM_OP_B(p, 0);
-         P_NVC86F_MEM_OP_C(p, { .membar_type = 0 });
-         P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
-      } else {
-         __push_immd(p, last_subchannel, NV906F_SET_REFERENCE, 0);
-      }
-   }
-
-   if (barriers & (NVK_BARRIER_INVALIDATE_MME_DATA)) {
-      if (pdev->info.cls_eng3d >= HOPPER_A) {
-         /* take from the open kernel watchdog handling, might be overkill */
-         P_IMMD(p, NVC86F, WFI, 0);
-         P_MTHD(p, NVC86F, MEM_OP_A);
-         P_NVC86F_MEM_OP_A(p, {});
-         P_NVC86F_MEM_OP_B(p, 0);
-         P_NVC86F_MEM_OP_C(p, { .membar_type = 0 });
-         P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_MEMBAR });
-
-      } else {
-         __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
-
-         if (pdev->info.cls_eng3d >= TURING_A)
-            P_IMMD(p, NVC597, MME_DMA_SYSMEMBAR, 0);
-      }
-   }
+   if (!emit_host_wfi_first)
+      nvk_emit_host_wfi_membar(p, cmd, pdev, barriers);
 
    if ((barriers & NVK_BARRIER_INVALIDATE_QMD_DATA) &&
-       pdev->info.cls_compute >= MAXWELL_COMPUTE_B)
+       pdev->info.cls_compute >= MAXWELL_COMPUTE_B &&
+       (!nvk_lazy_subc_begin_enabled() ||
+        pdev->info.cls_compute < AMPERE_COMPUTE_B ||
+        nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV90C0))
       P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
+}
+
+void
+nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+                        uint32_t dep_count,
+                        const VkDependencyInfo *deps)
+{
+   enum nvk_barrier barriers =
+      nvk_compute_invalidate_barriers(cmd, dep_count, deps);
+   nvk_cmd_invalidate_deps_internal(cmd, barriers, false);
+}
+
+static bool
+nvk_dep_has_zcull_transition(const VkDependencyInfo *dep)
+{
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
+      if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+         VK_FROM_HANDLE(nvk_image, image, bar->image);
+         if ((bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+              image->zcull_mem != NULL) &&
+             bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+             bar->newLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+             image->zcull.nil.size_B > 0)
+            return true;
+      }
+   }
+   return false;
 }
 
 static void
@@ -951,10 +1330,131 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                         const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   const bool opt_fast = nvk_opt_barrier_fast_enabled();
+   const bool diag_on = nvk_diag_barriers_enabled();
 
-   nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
+   enum nvk_barrier flush_barriers =
+      nvk_compute_flush_wait_barriers(cmd, pDependencyInfo);
+   enum nvk_barrier inv_barriers =
+      nvk_compute_invalidate_barriers(cmd, 1, pDependencyInfo);
+   const bool has_zcull = nvk_dep_has_zcull_transition(pDependencyInfo);
+
+   uint32_t prev_clean = 0;
+   bool same_pos = false;
+   if (opt_fast && !has_zcull) {
+      const uint32_t cur_pushes =
+         util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
+      same_pos = cmd->last_barrier_push_ptr != NULL &&
+                 cmd->push.end == cmd->last_barrier_push_ptr &&
+                 cur_pushes == cmd->last_barrier_pushes_cnt;
+      if (same_pos) {
+         prev_clean = cmd->last_barrier_clean_mask;
+         flush_barriers &= ~prev_clean;
+         inv_barriers &= ~prev_clean;
+      } else {
+         cmd->last_barrier_clean_mask = 0;
+      }
+   }
+
+   uint64_t diag_total = 0;
+   if (diag_on) {
+      diag_total = __atomic_fetch_add(&g_diag_bar.total, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+      if (same_pos)
+         __atomic_fetch_add(&g_diag_bar.same_pos, 1ULL, __ATOMIC_RELAXED);
+      if (same_pos && flush_barriers == 0 && inv_barriers == 0 && !has_zcull)
+         __atomic_fetch_add(&g_diag_bar.elided, 1ULL, __ATOMIC_RELAXED);
+   }
+
+   if (opt_fast && !has_zcull && flush_barriers == 0 && inv_barriers == 0) {
+      if (diag_on)
+         nvk_diag_barriers_maybe_dump(diag_total);
+      return;
+   }
+
+   if (diag_on) {
+      if (flush_barriers & NVK_BARRIER_FLUSH_SHADER_DATA)
+         __atomic_fetch_add(&g_diag_bar.flush_shader_data, 1ULL, __ATOMIC_RELAXED);
+      else if (flush_barriers & NVK_BARRIER_WFI)
+         __atomic_fetch_add(&g_diag_bar.wfi_only, 1ULL, __ATOMIC_RELAXED);
+      if (inv_barriers & NVK_BARRIER_INVALIDATE_MME_DATA)
+         __atomic_fetch_add(&g_diag_bar.mme_data, 1ULL, __ATOMIC_RELAXED);
+      if (inv_barriers & NVK_BARRIER_INVALIDATE_QMD_DATA)
+         __atomic_fetch_add(&g_diag_bar.qmd_data, 1ULL, __ATOMIC_RELAXED);
+      if (inv_barriers & NVK_BARRIER_INVALIDATE_CONSTANT)
+         __atomic_fetch_add(&g_diag_bar.inv_const, 1ULL, __ATOMIC_RELAXED);
+      if (inv_barriers & NVK_BARRIER_INVALIDATE_TEX_DATA)
+         __atomic_fetch_add(&g_diag_bar.inv_tex, 1ULL, __ATOMIC_RELAXED);
+      if (inv_barriers & NVK_BARRIER_INVALIDATE_SHADER_DATA)
+         __atomic_fetch_add(&g_diag_bar.inv_shader_data, 1ULL, __ATOMIC_RELAXED);
+   }
+
+   uint32_t emitted_clean = inv_barriers;
+   if (flush_barriers & NVK_BARRIER_FLUSH_SHADER_DATA) {
+      emitted_clean |= NVK_BARRIER_WFI |
+                       NVK_BARRIER_FLUSH_SHADER_DATA |
+                       NVK_BARRIER_INVALIDATE_SHADER_DATA;
+   } else if (flush_barriers & NVK_BARRIER_WFI) {
+      emitted_clean |= NVK_BARRIER_WFI;
+   }
+   if (flush_barriers & NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM)
+      emitted_clean |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
+
+   if (nvk_dedup_barrier_wfi_enabled() && pdev->info.cls_eng3d >= HOPPER_A) {
+      uint32_t last_subc = nvk_cmd_buffer_last_subchannel(cmd);
+      if (flush_barriers == NVK_BARRIER_WFI &&
+          (last_subc == SUBC_NV9097 || last_subc == SUBC_NV90C0) &&
+          (inv_barriers & (NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM |
+                           NVK_BARRIER_INVALIDATE_MME_DATA)) != 0 &&
+          !has_zcull) {
+         /* Host NVC86F_WFI drains GR to idle before MEM_OP and _NO_WFI
+          * invalidates, replacing the redundant engine WAIT_FOR_IDLE.
+          */
+         nvk_cmd_invalidate_deps_internal(cmd, inv_barriers, true);
+         if (opt_fast) {
+            cmd->last_barrier_push_ptr = cmd->push.end;
+            cmd->last_barrier_pushes_cnt =
+               util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
+            cmd->last_barrier_clean_mask = prev_clean | emitted_clean;
+         }
+         if (diag_on)
+            nvk_diag_barriers_maybe_dump(diag_total);
+         return;
+      }
+   }
+
+   if (opt_fast && !has_zcull &&
+       (flush_barriers & NVK_BARRIER_FLUSH_SHADER_DATA) &&
+       (inv_barriers & NVK_BARRIER_INVALIDATE_SHADER_DATA)) {
+      inv_barriers &= ~NVK_BARRIER_INVALIDATE_SHADER_DATA;
+      if (diag_on)
+         __atomic_fetch_add(&g_diag_bar.stripped_shader_data, 1ULL, __ATOMIC_RELAXED);
+   }
+
+   if (opt_fast && nvk_opt_barrier_fold_const_enabled() && !has_zcull &&
+       (flush_barriers & NVK_BARRIER_FLUSH_SHADER_DATA) &&
+       (inv_barriers & NVK_BARRIER_INVALIDATE_CONSTANT)) {
+      flush_barriers |= NVK_BARRIER_FLUSH_SHADER_CONST;
+      inv_barriers &= ~NVK_BARRIER_INVALIDATE_CONSTANT;
+   }
+
+   nvk_cmd_flush_wait_barriers(cmd, flush_barriers, true);
    nvk_cmd_image_layout_transition(cmd, pDependencyInfo);
-   nvk_cmd_invalidate_deps(cmd, 1, pDependencyInfo);
+   nvk_cmd_invalidate_deps_internal(cmd, inv_barriers, false);
+
+   if (has_zcull) {
+      cmd->last_barrier_push_ptr = NULL;
+      cmd->last_barrier_clean_mask = 0;
+   } else if (opt_fast) {
+      cmd->last_barrier_push_ptr = cmd->push.end;
+      cmd->last_barrier_pushes_cnt =
+         util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
+      cmd->last_barrier_clean_mask = prev_clean | emitted_clean;
+   }
+
+   if (diag_on)
+      nvk_diag_barriers_maybe_dump(diag_total);
 }
 
 void
@@ -1244,10 +1744,13 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
    assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
    assert(next_dyn_offset <= info->dynamicOffsetCount);
 
-   for (int i = 0; i < 4; i++)
-      nvk_descriptor_state_set_root_array(cmd, desc, dynamic_buffers[i],
-                                          dyn_buffer_start, dyn_buffer_end - dyn_buffer_start,
-                                          &dynamic_buffers[i][dyn_buffer_start]);
+   if (dyn_buffer_end > dyn_buffer_start) {
+      desc->has_dynamic_buffers = true;
+      for (int i = 0; i < 4; i++)
+         nvk_descriptor_state_set_root_array(cmd, desc, dynamic_buffers[i],
+                                             dyn_buffer_start, dyn_buffer_end - dyn_buffer_start,
+                                             &dynamic_buffers[i][dyn_buffer_start]);
+   }
 
    /* We need to at least sync everything from first_set to NVK_MAX_SETS.
     * However, we only save anything if firstSet >= 4 so we may as well sync
@@ -1513,24 +2016,28 @@ nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
    const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
    VkResult result;
 
+   const bool diag_on = nvk_diag_barriers_enabled();
+
    u_foreach_bit(set_idx, desc->push_dirty) {
       if (desc->sets[set_idx].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)
          continue;
 
       struct nvk_push_descriptor_set *push_set = desc->sets[set_idx].push;
+      const uint32_t sz = push_set->max_buffer_size;
       uint64_t push_set_addr;
-      result = nvk_cmd_buffer_upload_data(cmd, push_set->data,
-                                          push_set->max_buffer_size,
+      result = nvk_cmd_buffer_upload_data(cmd, push_set->data, sz,
                                           min_cbuf_alignment,
                                           &push_set_addr);
       if (unlikely(result != VK_SUCCESS)) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;
       }
+      if (unlikely(diag_on))
+         nvk_diag_barriers_record_push_desc(sz, false);
 
       struct nvk_buffer_address set_addr = {
          .base_addr = push_set_addr,
-         .size = push_set->max_buffer_size,
+         .size = sz,
       };
       nvk_descriptor_state_set_root(cmd, desc, sets[set_idx], set_addr);
    }

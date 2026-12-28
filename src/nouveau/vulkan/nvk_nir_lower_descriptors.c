@@ -17,6 +17,11 @@
 #include "clc397.h"
 #include "clc597.h"
 
+/* Compact compute root table layout (push constants before dynamic_buffers) */
+static_assert(nvk_root_descriptor_offset(push) <
+              nvk_root_descriptor_offset(dynamic_buffers),
+              "push constants must precede dynamic_buffers for compact CS uploads");
+
 struct lower_desc_cbuf {
    struct nvk_cbuf key;
 

@@ -9,6 +9,17 @@
 /* =========================================================================
  * Exec Context (Hardware GR0 / Copy Engine GPFIFO Channel)
  * ========================================================================= */
+static bool
+nvk_skip_idle_sem_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_SKIP_IDLE_SEM");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
 static VkResult
 nvkmd_nvgpu_exec_ctx_flush(struct nvkmd_ctx *_ctx,
                            struct vk_object_base *log_obj)
@@ -20,11 +31,25 @@ nvkmd_nvgpu_exec_ctx_flush(struct nvkmd_ctx *_ctx,
       util_dynarray_num_elements(&ctx->req_waits, NVGPUVkSemOp);
    const uint32_t exec_count =
       util_dynarray_num_elements(&ctx->req_execs, NVGPUGpfifoEntry);
-   const uint32_t signal_count =
+   uint32_t signal_count =
       util_dynarray_num_elements(&ctx->req_signals, NVGPUVkSemOp);
 
    if (wait_count == 0 && exec_count == 0 && signal_count == 0)
       return VK_SUCCESS;
+
+   if (exec_count > 0) {
+      if (nvk_skip_idle_sem_enabled()) {
+         __atomic_store_n(&ctx->had_exec, true, __ATOMIC_RELEASE);
+      } else if (ctx->has_idle_sem) {
+         uint64_t next_seq = __atomic_add_fetch(&ctx->idle_seq, 1ULL, __ATOMIC_RELEASE);
+         NVGPUVkSemOp idle_op = {
+            .sem_id = ctx->idle_sem.id,
+            .value = next_seq,
+         };
+         util_dynarray_append(&ctx->req_signals, idle_op);
+         signal_count = util_dynarray_num_elements(&ctx->req_signals, NVGPUVkSemOp);
+      }
+   }
 
    int rc = nvgpu_vk_chan_submit(
       dev->nvgpu, ctx->chan,
@@ -145,6 +170,11 @@ nvkmd_nvgpu_exec_ctx_destroy(struct nvkmd_ctx *_ctx)
    util_dynarray_fini(&ctx->req_waits);
    util_dynarray_fini(&ctx->req_execs);
    util_dynarray_fini(&ctx->req_signals);
+
+   if (ctx->has_idle_sem) {
+      nvgpu_vk_sem_free(dev->nvgpu, ctx->idle_sem.id);
+      ctx->has_idle_sem = false;
+   }
 
    if (ctx->chan)
       nvgpu_vk_chan_destroy(dev->nvgpu, ctx->chan);
@@ -557,6 +587,11 @@ nvkmd_nvgpu_create_ctx(struct nvkmd_dev *_dev,
                        "nvgpu_vk_chan_create(mask=0x%x) failed", mask);
    }
 
+   if (nvgpu_vk_sem_alloc(dev->nvgpu, 0ULL, &ctx->idle_sem) == 0) {
+      ctx->has_idle_sem = true;
+      ctx->idle_seq = 0ULL;
+   }
+
    ctx->base.ops = &nvkmd_nvgpu_exec_ctx_ops;
    ctx->base.dev = &dev->base;
    ctx->req_waits = UTIL_DYNARRAY_INIT;
@@ -564,5 +599,46 @@ nvkmd_nvgpu_create_ctx(struct nvkmd_dev *_dev,
    ctx->req_signals = UTIL_DYNARRAY_INIT;
 
    *ctx_out = &ctx->base;
+   return VK_SUCCESS;
+}
+
+VkResult
+nvkmd_nvgpu_ctx_wait_idle_timeout(struct nvkmd_ctx *_ctx,
+                                  uint32_t timeout_ms)
+{
+   if (!_ctx)
+      return VK_SUCCESS;
+
+   if (_ctx->ops == &nvkmd_nvgpu_exec_ctx_ops) {
+      struct nvkmd_nvgpu_exec_ctx *ctx = nvkmd_nvgpu_exec_ctx(_ctx);
+      struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_ctx->dev);
+      if (nvk_skip_idle_sem_enabled()) {
+         if (!__atomic_load_n(&ctx->had_exec, __ATOMIC_ACQUIRE))
+            return VK_SUCCESS;
+         if (timeout_ms == 0U)
+            return VK_NOT_READY;
+         int rc = nvgpu_vk_chan_sync(dev->nvgpu, ctx->chan, timeout_ms);
+         return (rc == 0) ? VK_SUCCESS : VK_NOT_READY;
+      }
+      if (!ctx->has_idle_sem)
+         return VK_NOT_READY;
+      uint64_t target = __atomic_load_n(&ctx->idle_seq, __ATOMIC_ACQUIRE);
+      if (target == 0ULL || nvgpu_vk_sem_get(dev->nvgpu, ctx->idle_sem.id) >= target)
+         return VK_SUCCESS;
+      if (timeout_ms == 0U)
+         return VK_NOT_READY;
+      int wrc = nvgpu_vk_sem_wait(dev->nvgpu, &ctx->idle_sem.id, &target, 1,
+                                  false, (uint64_t)timeout_ms * 1000000ULL);
+      return (wrc == 0) ? VK_SUCCESS : ((wrc < 0) ? VK_ERROR_DEVICE_LOST : VK_NOT_READY);
+   }
+
+   if (_ctx->ops == &nvkmd_nvgpu_bind_ctx_ops) {
+      struct nvkmd_nvgpu_bind_ctx *ctx = nvkmd_nvgpu_bind_ctx(_ctx);
+      pthread_mutex_lock(&ctx->queue_lock);
+      bool idle = (!ctx->job_head && !ctx->worker_busy);
+      pthread_mutex_unlock(&ctx->queue_lock);
+      return idle ? VK_SUCCESS : VK_NOT_READY;
+   }
+
    return VK_SUCCESS;
 }

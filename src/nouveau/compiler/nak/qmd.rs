@@ -4,6 +4,15 @@
 extern crate nvidia_headers;
 
 use std::cmp::min;
+use std::sync::OnceLock;
+
+fn qmd_prefetch_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("NVK_QMD_PREFETCH") {
+        Ok(v) => v.trim() != "0",
+        Err(_) => true,
+    })
+}
 
 use compiler::bindings::*;
 use nak_bindings::*;
@@ -26,6 +35,7 @@ trait QMD {
     fn set_global_size(&mut self, width: u32, height: u32, depth: u32);
     fn set_local_size(&mut self, width: u16, height: u16, depth: u16);
     fn set_prog_addr(&mut self, addr: u64);
+    fn set_prog_prefetch(&mut self, _addr: u64, _size: u32) {}
     fn set_register_count(&mut self, register_count: u8);
     fn set_crs_size(&mut self, crs_size: u32);
     fn set_slm_size(&mut self, slm_size: u32);
@@ -826,6 +836,20 @@ mod qmd_5_0 {
 
         qmd_impl_set_cbuf!(clcdc0, QMDV05_00, SHIFTED6, SHIFTED4);
         qmd_impl_set_prog_addr_64!(clcdc0, QMDV05_00, SHIFTED4);
+
+        fn set_prog_prefetch(&mut self, addr: u64, size: u32) {
+            if !qmd_prefetch_enabled() || size == 0 || (addr & 0xff) != 0 {
+                return;
+            }
+            let prefetch_sz = size.div_ceil(256).clamp(1, 0x1ff);
+            let addr_sh8 = addr >> 8;
+            let mut bv = QMDBitView::new(&mut self.qmd);
+            set_field!(bv, clcdc0, QMDV05_00, PROGRAM_PREFETCH_SIZE, prefetch_sz);
+            set_enum!(bv, clcdc0, QMDV05_00, PROGRAM_PREFETCH_TYPE, PREFETCH_LAUNCH);
+            set_field!(bv, clcdc0, QMDV05_00, PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED, addr_sh8 as u32);
+            set_field!(bv, clcdc0, QMDV05_00, PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED, (addr_sh8 >> 32) as u32);
+        }
+
         qmd_impl_set_register_count!(clcdc0, QMDV05_00, REGISTER_COUNT);
         qmd_impl_set_smem_size_bounded_gb!(clcdc0, QMDV05_00);
         qmd_impl_set_slm_size!(clcdc0, QMDV05_00, SHIFTED4);
@@ -863,6 +887,7 @@ fn fill_qmd<Q: QMD>(
         cs_info.local_size[2],
     );
     qmd.set_prog_addr(qmd_info.addr);
+    qmd.set_prog_prefetch(qmd_info.addr, qmd_info.code_size);
     qmd.set_register_count(info.num_gprs);
     if dev.sm >= 80 {
         qmd.set_crs_size(0);

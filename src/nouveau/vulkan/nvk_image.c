@@ -1176,13 +1176,26 @@ nvk_image_init(struct nvk_device *dev,
       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       READ_ONLY_IMAGE_USAGE;
 
+   const bool is_aliased =
+      (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+   static int alias_zcull_enabled_cached = -1;
+   if (alias_zcull_enabled_cached < 0) {
+      const char *env = getenv("NVK_ALIAS_ZCULL");
+      alias_zcull_enabled_cached =
+         (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   const bool alias_zcull_ok = !is_aliased ||
+      (alias_zcull_enabled_cached != 0 &&
+       image->vk.array_layers == 1 &&
+       image->vk.mip_levels == 1);
+
    if ((image->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
        (image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
        !(image->vk.usage & ~ZCULL_COMPATIBLE_IMAGE_USAGE) &&
        !(image->vk.create_flags & (VK_IMAGE_CREATE_DISJOINT_BIT |
                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-                                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
-                                   VK_IMAGE_CREATE_ALIAS_BIT)) &&
+                                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) &&
+       alias_zcull_ok &&
        image->vk.image_type != VK_IMAGE_TYPE_3D &&
        image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
        pdev->info.has_zcull_info) {
@@ -1252,7 +1265,8 @@ nvk_image_init(struct nvk_device *dev,
       }
    }
 
-   if (image->zcull.nil.size_B > 0 && !sparse_bound) {
+   const bool private_zcull = sparse_bound || is_aliased;
+   if (image->zcull.nil.size_B > 0 && !private_zcull) {
       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_INVALID);
       plane_offset_B = align64(plane_offset_B, image->zcull.nil.align_B);
       image->zcull.plane_offset_B = plane_offset_B;
@@ -1279,7 +1293,9 @@ nvk_image_init(struct nvk_device *dev,
 static VkResult
 nvk_image_plane_alloc_va(struct nvk_device *dev,
                          const struct nvk_image *image,
-                         struct nvk_image_plane *plane)
+                         struct nvk_image_plane *plane,
+                         uint8_t pte_kind,
+                         uint64_t min_va_align_B)
 {
    assert(plane->va == NULL);
    VkResult result;
@@ -1290,16 +1306,16 @@ nvk_image_plane_alloc_va(struct nvk_device *dev,
       image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
    assert(sparse_bound || !sparse_resident);
 
-   if (sparse_bound || plane->nil.pte_kind) {
+   if (sparse_bound || pte_kind) {
       enum nvkmd_va_flags va_flags = 0;
       if (sparse_resident)
          va_flags |= NVKMD_VA_SPARSE;
 
-      const uint64_t va_align_B = plane->plane_align_B;
+      const uint64_t va_align_B = MAX2((uint64_t)plane->plane_align_B, min_va_align_B);
       const uint64_t va_size_B = align64(plane->nil.size_B, va_align_B);
 
       result = nvkmd_dev_alloc_va(dev->nvkmd, &dev->vk.base,
-                                  va_flags, plane->nil.pte_kind,
+                                  va_flags, pte_kind,
                                   va_size_B, va_align_B,
                                   0 /* fixed_addr */, &plane->va);
       if (result != VK_SUCCESS)
@@ -1382,27 +1398,44 @@ nvk_CreateImage(VkDevice _device,
    if (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
       for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-         result = nvk_image_plane_alloc_va(dev, image, &image->planes[plane]);
+         result = nvk_image_plane_alloc_va(dev, image, &image->planes[plane],
+                                           image->planes[plane].nil.pte_kind, 0);
          if (result != VK_SUCCESS)
             goto fail;
       }
 
       if (image->stencil_copy_temp.nil.size_B > 0) {
-         result = nvk_image_plane_alloc_va(dev, image, &image->stencil_copy_temp);
+         result = nvk_image_plane_alloc_va(dev, image, &image->stencil_copy_temp,
+                                           image->stencil_copy_temp.nil.pte_kind, 0);
          if (result != VK_SUCCESS)
             goto fail;
       }
+   }
 
-      if (image->zcull.nil.size_B > 0) {
-         if (nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
-                                 image->zcull.nil.size_B,
-                                 image->zcull.nil.align_B,
-                                 NVKMD_MEM_LOCAL,
-                                 &image->zcull_mem) == VK_SUCCESS) {
-            image->zcull.addr = image->zcull_mem->va->addr;
-         } else {
-            memset(&image->zcull, 0, sizeof(image->zcull));
+   if (image->zcull.nil.size_B > 0 &&
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                  VK_IMAGE_CREATE_ALIAS_BIT))) {
+      if (nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
+                              image->zcull.nil.size_B,
+                              image->zcull.nil.align_B,
+                              NVKMD_MEM_LOCAL,
+                              &image->zcull_mem) == VK_SUCCESS) {
+         image->zcull.addr = image->zcull_mem->va->addr;
+         if (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
+            static uint32_t alias_zcull_logs = 0;
+            uint32_t n = __atomic_fetch_add(&alias_zcull_logs, 1, __ATOMIC_RELAXED);
+            if (n < 8) {
+               fprintf(stderr,
+                       "[nvk-zcull] alias private zcull_mem %ux%u fmt=%u size=%llu B va=0x%llx\n",
+                       image->vk.extent.width, image->vk.extent.height,
+                       (unsigned)image->vk.format,
+                       (unsigned long long)image->zcull.nil.size_B,
+                       (unsigned long long)image->zcull.addr);
+            }
          }
+      } else {
+         memset(&image->zcull, 0, sizeof(image->zcull));
       }
    }
 
@@ -1731,6 +1764,19 @@ nvk_GetDeviceImageSubresourceLayoutKHR(
    nvk_image_finish(dev, &image, NULL);
 }
 
+#ifdef __APPLE__
+static bool
+nvk_placed_compression_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_PLACED_COMPRESSION");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+#endif
+
 static VkResult
 nvk_image_plane_bind(struct nvk_device *dev,
                      struct nvk_image *image,
@@ -1748,15 +1794,72 @@ nvk_image_plane_bind(struct nvk_device *dev,
          image->is_compressed = true;
          plane->addr = mem->mem->va->addr + offset_B;
       } else {
-         VkResult result = nvk_image_plane_alloc_va(dev, image, plane);
-         if (result != VK_SUCCESS)
-            return result;
+#ifdef __APPLE__
+         const bool sparse_img =
+            (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) != 0;
+         const bool is_stencil_temp = (plane == &image->stencil_copy_temp);
+         const uint64_t comp_va_align_B = MAX2((uint64_t)plane->plane_align_B, 65536ULL);
+         const uint64_t comp_va_size_B = align64(plane->nil.size_B, comp_va_align_B);
+         const bool placed_compress =
+            !is_stencil_temp &&
+            nvk_placed_compression_enabled() &&
+            image->can_compress &&
+            not_shared &&
+            !sparse_img &&
+            plane->nil.compressed_pte_kind != 0 &&
+            (mem->mem->flags & NVKMD_MEM_LOCAL) != 0 &&
+            (offset_B % 65536ULL) == 0 &&
+            plane->nil.size_B >= 65536ULL &&
+            offset_B + comp_va_size_B <= mem->mem->size_B &&
+            !(image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT);
+         const uint8_t bind_pte_kind =
+            placed_compress ? plane->nil.compressed_pte_kind : plane->nil.pte_kind;
+         const uint64_t bind_va_align_B =
+            placed_compress ? comp_va_align_B : (uint64_t)plane->plane_align_B;
+         const uint64_t bind_va_size_B =
+            align64(plane->nil.size_B, bind_va_align_B);
+         if (!is_stencil_temp) {
+            if (plane == &image->planes[0])
+               image->is_compressed = placed_compress;
+            else if (!placed_compress)
+               image->is_compressed = false;
+            if (placed_compress && plane == &image->planes[0]) {
+               static uint32_t placed_comp_logs = 0;
+               uint32_t n = __atomic_fetch_add(&placed_comp_logs, 1, __ATOMIC_RELAXED);
+               if (n < 16) {
+                  fprintf(stderr,
+                          "[nvk-comp] placed KIND=0x%x %ux%u fmt=%u alias=%d\n",
+                          (unsigned)bind_pte_kind,
+                          image->vk.extent.width, image->vk.extent.height,
+                          (unsigned)image->vk.format,
+                          (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ? 1 : 0);
+               }
+            }
+         }
+         if (!sparse_img &&
+             nvkmd_nvgpu_va_cache_acquire(dev->nvkmd, 0, bind_pte_kind,
+                                          bind_va_size_B,
+                                          bind_va_align_B,
+                                          mem->mem, offset_B, &plane->va)) {
+            plane->addr = plane->va->addr;
+         } else
+#else
+         const uint8_t bind_pte_kind = plane->nil.pte_kind;
+         const uint64_t bind_va_align_B = 0;
+#endif
+         {
+            VkResult result = nvk_image_plane_alloc_va(dev, image, plane,
+                                                       bind_pte_kind, bind_va_align_B);
+            if (result != VK_SUCCESS)
+               return result;
 
-         result = nvkmd_va_bind_mem(plane->va, &image->vk.base, 0,
-                                    mem->mem, offset_B,
-                                    plane->va->size_B);
-         if (result != VK_SUCCESS)
-            return result;
+            result = nvkmd_va_bind_mem(plane->va, &image->vk.base, 0,
+                                       mem->mem, offset_B,
+                                       plane->va->size_B);
+            if (result != VK_SUCCESS)
+               return result;
+         }
       }
    } else {
       plane->addr = mem->mem->va->addr + offset_B;

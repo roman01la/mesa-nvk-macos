@@ -862,6 +862,8 @@ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
                             struct nvk_descriptor_state *desc,
                             size_t offset, size_t size)
 {
+   nvk_cmd_ensure_graphics_begin(cmd);
+
    const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
@@ -904,12 +906,18 @@ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
 }
 
 void
-nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
-                              const VkCommandBufferBeginInfo *pBeginInfo)
+nvk_cmd_ensure_graphics_begin(struct nvk_cmd_buffer *cmd)
 {
+   cmd->used_graphics = true;
+   if (!cmd->need_graphics_begin)
+      return;
+   cmd->need_graphics_begin = false;
+
    const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 9);
+   const bool lazy_inv = nvk_opt_lazy_cb_inv_enabled();
+
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 9);
+   if (!lazy_inv) {
       P_MTHD(p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI);
       P_NV9097_INVALIDATE_SAMPLER_CACHE_NO_WFI(p, {
          .lines = LINES_ALL,
@@ -917,17 +925,27 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
       P_NV9097_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI(p, {
          .lines = LINES_ALL,
       });
+   }
+   P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
+      .constant = CONSTANT_TRUE,
+   });
+   if (dev->vk.enabled_extensions.EXT_discard_rectangles) {
+      P_IMMD(p, NV9097,
+             SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_WINDOW_CLIP_ENABLED),
+             0);
+      P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_UPDATE_WINDOW_CLIP));
+      P_INLINE_DATA(p, 1);
+   }
+}
 
-      P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
-         .constant = CONSTANT_TRUE,
-      });
-      if (dev->vk.enabled_extensions.EXT_discard_rectangles) {
-         P_IMMD(p, NV9097,
-                SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_WINDOW_CLIP_ENABLED),
-                0);
-         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_UPDATE_WINDOW_CLIP));
-         P_INLINE_DATA(p, 1);
-      }
+void
+nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
+                              const VkCommandBufferBeginInfo *pBeginInfo)
+{
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      cmd->need_graphics_begin = true;
+      if (!nvk_lazy_subc_begin_enabled())
+         nvk_cmd_ensure_graphics_begin(cmd);
    }
 
    cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
@@ -1292,6 +1310,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                       const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   nvk_cmd_ensure_graphics_begin(cmd);
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
@@ -1609,6 +1628,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
           (image->separate_zs || image->vk.format == VK_FORMAT_S8_UINT)) {
          get_depth_stencil_plane_params(iview, image->separate_zs, layer_count,
                                         &addr, &mip_level, &nil_image);
+         level = &nil_image.levels[mip_level];
          struct nil_Extent4D_Samples level_extent_sa =
             nil_image_level_extent_sa(&nil_image, mip_level);
          p_format = nil_image.format.p_format;
@@ -4442,6 +4462,8 @@ nvk_flush_feedback_loops_state(struct nvk_cmd_buffer *cmd)
 void
 nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
 {
+   nvk_cmd_ensure_graphics_begin(cmd);
+
    struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
@@ -4659,6 +4681,8 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
 static void
 nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
 {
+   nvk_cmd_ensure_graphics_begin(cmd);
+
    nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    nvk_cmd_flush_sampler_heap(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
@@ -6298,9 +6322,22 @@ nvk_cmd_begin_cond_render_copy_engine(struct nvk_cmd_buffer *cmd,
        * for operand B and the upper half of operand A are always zero.
        */
       assert(cmd->cond_render_mem->mem->size_B > 32);
+#ifdef __APPLE__
+      void *cr_cpu = cmd->cond_render_mem->host_slab
+                        ? ((char *)cmd->cond_render_mem->host_slab->ptr + cmd->cond_render_mem->mem_offset_B)
+                        : ((char *)cmd->cond_render_mem->mem->map + cmd->cond_render_mem->mem_offset_B);
+      memset(cr_cpu, 0x00, 32);
+      if (cmd->cond_render_mem->used_B < 32)
+         cmd->cond_render_mem->used_B = 32;
+#else
       memset(cmd->cond_render_mem->mem->map, 0x00, 32);
+#endif
    }
+#ifdef __APPLE__
+   const uint64_t tmp_addr = cmd->cond_render_mem->mem->va->addr + cmd->cond_render_mem->mem_offset_B;
+#else
    const uint64_t tmp_addr = cmd->cond_render_mem->mem->va->addr;
+#endif
 
    /* Frustratingly, the u64s are not packed together */
    const uint64_t operand_a_addr = tmp_addr + 0;

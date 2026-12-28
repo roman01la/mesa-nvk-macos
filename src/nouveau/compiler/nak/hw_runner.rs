@@ -618,6 +618,7 @@ impl PushBuilder {
             } else {
                 self.data_gpu_addr(shader_offset)
             },
+            code_size: shader.code_size,
             smem_size: unsafe { shader.info.__bindgen_anon_1.cs }
                 .smem_size
                 .into(),

@@ -30,6 +30,7 @@ nvk_ies_cs_qmd_init(const struct nvk_physical_device *pdev,
 {
    struct nak_qmd_info qmd_info = {
       .addr = shader->hdr_addr,
+      .code_size = shader->code_size,
       .smem_size = shader->info.cs.smem_size,
    };
 

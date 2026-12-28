@@ -1986,6 +1986,72 @@ nak_nir_opt_sink_late(nir_shader *nir, const struct nak_compiler *nak)
    return progress;
 }
 
+static bool
+nak_old_cbuf_sink(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NAK_OLD_CBUF_SINK");
+      cached = (env && strcmp(env, "1") == 0) ? 1 : 0;
+   }
+   return cached != 0;
+}
+
+/* Sink convergent ldc_nv / ldcx_nv loads strictly into deeper UNIFORM blocks
+ * within the same loop.  This shortens UGPR live ranges across uniform
+ * branches without ever demoting LDCU into divergent warp LDC.
+ */
+static bool
+nak_nir_sink_uniform_cbufs_to_uniform(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance |
+                                 nir_metadata_dominance_lca |
+                                 nir_metadata_divergence);
+
+      bool impl_progress = false;
+      nir_foreach_block_reverse(block, impl) {
+         if (nak_block_is_divergent(block))
+            continue;
+         nir_loop *def_loop = nak_get_innermost_loop(&block->cf_node);
+
+         nir_foreach_instr_reverse_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_ldc_nv &&
+                intrin->intrinsic != nir_intrinsic_ldcx_nv)
+               continue;
+            if (intrin->def.divergent)
+               continue;
+
+            nir_block *lca = NULL;
+            nir_foreach_use_including_if(use, &intrin->def) {
+               lca = nir_dominance_lca(lca, nir_src_get_block(use));
+            }
+            while (lca && lca != block &&
+                   (nak_get_innermost_loop(&lca->cf_node) != def_loop ||
+                    nak_block_is_divergent(lca))) {
+               lca = lca->imm_dom;
+            }
+            if (!lca || lca == block)
+               continue;
+
+            nir_instr_remove(instr);
+            nir_instr_insert(nir_after_phis(lca), instr);
+            impl_progress = true;
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
 static unsigned
 nak_count_uniform_cbuf_dwords(nir_shader *nir, bool *has_ttu_out)
 {
@@ -2273,15 +2339,34 @@ nak_postprocess_nir(nir_shader *nir,
        * Large lighting/RT shaders (e.g. >40 dwords of cbuf loads) otherwise
        * overflow UGPRs and spill to GPRs, costing occupancy.
        */
-      bool has_ttu = false;
-      const unsigned uniform_cbuf_dwords =
-         nak_count_uniform_cbuf_dwords(nir, &has_ttu);
-      const unsigned cbuf_limit = has_ttu ? 48u : 96u;
-      if (uniform_cbuf_dwords <= cbuf_limit) {
-         sank_mem |= OPT(nir, nir_opt_sink,
-                         nir_move_load_ubo | nir_move_only_divergent);
+      if (nak_old_cbuf_sink()) {
+         bool has_ttu = false;
+         const unsigned uniform_cbuf_dwords =
+            nak_count_uniform_cbuf_dwords(nir, &has_ttu);
+         const unsigned cbuf_limit = has_ttu ? 48u : 96u;
+         if (uniform_cbuf_dwords <= cbuf_limit) {
+            sank_mem |= OPT(nir, nir_opt_sink,
+                            nir_move_load_ubo | nir_move_only_divergent);
+         } else {
+            sank_mem |= OPT(nir, nir_opt_sink, nir_move_load_ubo);
+         }
       } else {
-         sank_mem |= OPT(nir, nir_opt_sink, nir_move_load_ubo);
+         /* Shorten UGPR live ranges across uniform branches first without
+          * demoting LDCU -> LDC, then keep the budget comfortably below
+          * Blackwell's 80 UGPRs so large shaders sink instead of spilling
+          * UGPRs into warp GPRs (SpillUniform).
+          */
+         sank_mem |= OPT(nir, nak_nir_sink_uniform_cbufs_to_uniform);
+         bool has_ttu = false;
+         const unsigned uniform_cbuf_dwords =
+            nak_count_uniform_cbuf_dwords(nir, &has_ttu);
+         const unsigned cbuf_limit = has_ttu ? 36u : 56u;
+         if (uniform_cbuf_dwords <= cbuf_limit) {
+            sank_mem |= OPT(nir, nir_opt_sink,
+                            nir_move_load_ubo | nir_move_only_divergent);
+         } else {
+            sank_mem |= OPT(nir, nir_opt_sink, nir_move_load_ubo);
+         }
       }
    } else {
       sink_opts |= nir_move_load_ubo;

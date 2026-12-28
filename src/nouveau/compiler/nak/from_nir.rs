@@ -2450,6 +2450,24 @@ impl<'a> ShaderFromNir<'a> {
         }
     }
 
+    fn get_global_mem_order(
+        &self,
+        access: gl_access_qualifier,
+        is_load: bool,
+    ) -> MemOrder {
+        if is_load && (access & ACCESS_CAN_REORDER) != 0 {
+            return MemOrder::Constant;
+        }
+        if self.sm.sm() >= 70
+            && !DEBUG.no_weak_mem()
+            && (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))
+                == 0
+        {
+            return MemOrder::Weak;
+        }
+        MemOrder::Strong(MemScope::GPU)
+    }
+
     fn get_image_dim(&mut self, intrin: &nir_intrinsic_instr) -> ImageDim {
         let is_array = intrin.image_array();
         let image_dim = intrin.image_dim();
@@ -3119,11 +3137,7 @@ impl<'a> ShaderFromNir<'a> {
                 let coord = self.get_image_coord(intrin, dim);
                 // let sample = self.get_src(&srcs[2]);
 
-                let mem_order = if (intrin.access() & ACCESS_CAN_REORDER) != 0 {
-                    MemOrder::Constant
-                } else {
-                    MemOrder::Strong(MemScope::GPU)
-                };
+                let mem_order = self.get_global_mem_order(intrin.access(), true);
 
                 let comps = intrin.num_components;
                 assert!(intrin.def.bit_size() == 32);
@@ -3152,11 +3166,7 @@ impl<'a> ShaderFromNir<'a> {
                 let coord = self.get_image_coord(intrin, dim);
                 // let sample = self.get_src(&srcs[2]);
 
-                let mem_order = if (intrin.access() & ACCESS_CAN_REORDER) != 0 {
-                    MemOrder::Constant
-                } else {
-                    MemOrder::Strong(MemScope::GPU)
-                };
+                let mem_order = self.get_global_mem_order(intrin.access(), true);
 
                 let comps = intrin.num_components;
                 assert!(intrin.def.bit_size() == 32);
@@ -3242,7 +3252,7 @@ impl<'a> ShaderFromNir<'a> {
                 b.push_op(OpSuSt {
                     image_access,
                     image_dim: dim,
-                    mem_order: MemOrder::Strong(MemScope::GPU),
+                    mem_order: self.get_global_mem_order(intrin.access(), false),
                     mem_eviction_priority: self
                         .get_eviction_priority(intrin.access()),
                     handle: handle,
@@ -3570,11 +3580,7 @@ impl<'a> ShaderFromNir<'a> {
                 let size_B =
                     (intrin.def.bit_size() / 8) * intrin.def.num_components();
                 assert!(u32::from(size_B) <= intrin.align());
-                let order = if intrin.access() & ACCESS_CAN_REORDER != 0 {
-                    MemOrder::Constant
-                } else {
-                    MemOrder::Strong(MemScope::GPU)
-                };
+                let order = self.get_global_mem_order(intrin.access(), true);
                 let access = MemAccess {
                     mem_type: MemType::from_size(size_B, false),
                     space: MemSpace::Global(MemAddrType::A64),
@@ -4005,14 +4011,33 @@ impl<'a> ShaderFromNir<'a> {
                 });
             }
             nir_intrinsic_barrier => {
+                let strict_barrier = {
+                    static STRICT: std::sync::OnceLock<bool> =
+                        std::sync::OnceLock::new();
+                    *STRICT.get_or_init(|| {
+                        std::env::var_os("NAK_STRICT_BARRIER")
+                            .is_some_and(|v| v == "1")
+                    })
+                };
                 let modes = intrin.memory_modes();
                 let semantics = intrin.memory_semantics();
-                if (modes & nir_var_mem_global) != 0
+                let l1_cache_modes = if self.sm.sm() >= 70 && !DEBUG.no_weak_mem()
+                {
+                    nir_var_mem_global | nir_var_mem_ssbo | nir_var_image
+                } else {
+                    nir_var_mem_global
+                };
+                let cta_only_l1 = self.sm.sm() >= 70
+                    && !strict_barrier
+                    && intrin.memory_scope() <= SCOPE_WORKGROUP
+                    && (modes & nir_var_image) == 0;
+                if (modes & l1_cache_modes) != 0
                     && (semantics & NIR_MEMORY_RELEASE) != 0
                 {
-                    // Pre-Volta doesn't have WBAll but it also seems that we
-                    // don't need it.
-                    if self.sm.sm() >= 70 {
+                    // Pre-Volta doesn't have WBAll. On Volta+, keep WBAll for
+                    // SCOPE_DEVICE / SCOPE_QUEUE_FAMILY and image barriers so
+                    // weak stores flush out of L1 across SMs.
+                    if self.sm.sm() >= 70 && !cta_only_l1 {
                         b.push_op(OpCCtl {
                             op: CCtlOp::WBAll,
                             mem_space: MemSpace::Global(MemAddrType::A64),
@@ -4038,16 +4063,20 @@ impl<'a> ShaderFromNir<'a> {
                         SCOPE_INVOCATION | SCOPE_SUBGROUP => MemScope::CTA,
                         // A membar.gpu is very expensive so use .cta whenever
                         // possible.
-                        // TODO: Figure out under which conditions we can relax
-                        //       them for global memory/images to CTA.
+                        // On Volta+, all CTA invocations share the SM's L1, so
+                        // SSBO/global-only workgroup barriers stay CTA-scoped.
                         SCOPE_WORKGROUP => {
-                            let global_modes = nir_var_image
-                                | nir_var_mem_global
-                                | nir_var_mem_ssbo;
-                            if intrin.memory_modes() & global_modes != 0 {
-                                MemScope::GPU
-                            } else {
+                            if cta_only_l1 {
                                 MemScope::CTA
+                            } else {
+                                let global_modes = nir_var_image
+                                    | nir_var_mem_global
+                                    | nir_var_mem_ssbo;
+                                if intrin.memory_modes() & global_modes != 0 {
+                                    MemScope::GPU
+                                } else {
+                                    MemScope::CTA
+                                }
                             }
                         }
                         SCOPE_QUEUE_FAMILY | SCOPE_DEVICE => MemScope::GPU,
@@ -4055,8 +4084,9 @@ impl<'a> ShaderFromNir<'a> {
                     };
                     b.push_op(OpMemBar { scope: mem_scope });
                 }
-                if (modes & nir_var_mem_global) != 0
+                if (modes & l1_cache_modes) != 0
                     && (semantics & NIR_MEMORY_ACQUIRE) != 0
+                    && !cta_only_l1
                 {
                     b.push_op(OpCCtl {
                         op: CCtlOp::IVAll,
@@ -4226,7 +4256,7 @@ impl<'a> ShaderFromNir<'a> {
                 let access = MemAccess {
                     mem_type: MemType::from_size(size_B, false),
                     space: MemSpace::Global(MemAddrType::A64),
-                    order: MemOrder::Strong(MemScope::GPU),
+                    order: self.get_global_mem_order(intrin.access(), false),
                     eviction_priority: self
                         .get_eviction_priority(intrin.access()),
                 };

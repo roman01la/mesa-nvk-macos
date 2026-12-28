@@ -354,14 +354,14 @@ nvk_AllocateMemory(VkDevice device,
        */
       assert(!(flags & ~mem->mem->flags & ~NVKMD_MEM_PLACEMENT_FLAGS));
    } else if (pte_kind != 0 || tile_mode != 0) {
-      result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
+      result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &mem->vk.base,
                                          aligned_size, alignment,
                                          pte_kind, tile_mode, flags,
                                          &mem->mem);
       if (result != VK_SUCCESS)
          goto fail_alloc;
    } else {
-      result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
+      result = nvkmd_dev_alloc_mem(dev->nvkmd, &mem->vk.base,
                                    aligned_size, alignment, flags,
                                    &mem->mem);
       if (result != VK_SUCCESS)

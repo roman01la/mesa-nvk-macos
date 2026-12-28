@@ -240,6 +240,10 @@ impl DepGraph {
         }
     }
 
+    pub fn dep_first_wait(&self, dep: usize) -> Option<(usize, usize)> {
+        self.deps[dep].first_wait
+    }
+
     pub fn get_instr_deps(
         &self,
         block_idx: usize,
@@ -257,52 +261,126 @@ impl DepGraph {
     }
 }
 
+fn nak_sb_coalesce_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var_os("NAK_NO_SB_COALESCE").is_none_or(|v| v != "1")
+    })
+}
+
+const MAX_BAR_REFS: usize = 16;
+
 struct BarAlloc {
     num_bars: u8,
-    bar_dep: [usize; 6],
+    bar_deps: [Vec<usize>; 6],
+    bar_min_wait: [Option<(usize, usize)>; 6],
+    bar_max_wait: [Option<(usize, usize)>; 6],
 }
 
 impl BarAlloc {
     pub fn new() -> BarAlloc {
         BarAlloc {
             num_bars: 6,
-            bar_dep: [usize::MAX; 6],
+            bar_deps: std::array::from_fn(|_| Vec::new()),
+            bar_min_wait: [None; 6],
+            bar_max_wait: [None; 6],
         }
     }
 
     pub fn bar_is_free(&self, bar: u8) -> bool {
         debug_assert!(bar < self.num_bars);
-        self.bar_dep[usize::from(bar)] == usize::MAX
+        self.bar_deps[usize::from(bar)].is_empty()
     }
 
-    pub fn set_bar_dep(&mut self, bar: u8, dep: usize) {
-        debug_assert!(self.bar_is_free(bar));
-        self.bar_dep[usize::from(bar)] = dep;
+    pub fn add_bar_dep(
+        &mut self,
+        bar: u8,
+        dep: usize,
+        first_wait: (usize, usize),
+    ) {
+        let b = usize::from(bar);
+        debug_assert!(bar < self.num_bars);
+        self.bar_deps[b].push(dep);
+        self.bar_min_wait[b] = Some(match self.bar_min_wait[b] {
+            Some(prev) => prev.min(first_wait),
+            None => first_wait,
+        });
+        self.bar_max_wait[b] = Some(match self.bar_max_wait[b] {
+            Some(prev) => prev.max(first_wait),
+            None => first_wait,
+        });
     }
 
     pub fn free_bar(&mut self, bar: u8) {
+        let b = usize::from(bar);
         debug_assert!(!self.bar_is_free(bar));
-        self.bar_dep[usize::from(bar)] = usize::MAX;
+        self.bar_deps[b].clear();
+        self.bar_min_wait[b] = None;
+        self.bar_max_wait[b] = None;
     }
 
-    pub fn try_find_free_bar(&self) -> Option<u8> {
-        (0..self.num_bars).find(|&bar| self.bar_is_free(bar))
+    pub fn try_find_free_bar(&self, exclude: Option<u8>) -> Option<u8> {
+        (0..self.num_bars)
+            .find(|&bar| Some(bar) != exclude && self.bar_is_free(bar))
     }
 
-    pub fn free_some_bar(&mut self) -> u8 {
+    pub fn try_find_matching_bar(
+        &self,
+        first_wait: (usize, usize),
+        exclude: Option<u8>,
+    ) -> Option<u8> {
+        (0..self.num_bars).find(|&bar| {
+            let b = usize::from(bar);
+            Some(bar) != exclude
+                && !self.bar_deps[b].is_empty()
+                && self.bar_deps[b].len() < MAX_BAR_REFS
+                && self.bar_min_wait[b] == Some(first_wait)
+                && self.bar_max_wait[b] == Some(first_wait)
+        })
+    }
+
+    pub fn try_find_coalesce_bar(
+        &self,
+        first_wait: (usize, usize),
+        exclude: Option<u8>,
+    ) -> Option<u8> {
+        (0..self.num_bars)
+            .filter(|&bar| {
+                let b = usize::from(bar);
+                Some(bar) != exclude
+                    && !self.bar_deps[b].is_empty()
+                    && self.bar_deps[b].len() < MAX_BAR_REFS
+                    && self.bar_min_wait[b].is_some_and(|w| w.0 == first_wait.0)
+            })
+            .max_by_key(|&bar| self.bar_min_wait[usize::from(bar)].unwrap())
+    }
+
+    pub fn free_some_bar(&mut self, exclude: Option<u8>) -> u8 {
         // Get the oldest by looking for the one with the smallest dep
-        let mut bar = 0;
-        for b in 1..self.num_bars {
-            if self.bar_dep[usize::from(b)] < self.bar_dep[usize::from(bar)] {
-                bar = b;
+        let mut best: Option<u8> = None;
+        let mut best_dep = usize::MAX;
+        for b in 0..self.num_bars {
+            if Some(b) == exclude {
+                continue;
+            }
+            let min_dep = self.bar_deps[usize::from(b)]
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(usize::MAX);
+            if best.is_none() || min_dep < best_dep {
+                best = Some(b);
+                best_dep = min_dep;
             }
         }
+        let bar = best.unwrap();
         self.free_bar(bar);
         bar
     }
 
     pub fn get_bar_for_dep(&self, dep: usize) -> Option<u8> {
-        (0..self.num_bars).find(|&bar| self.bar_dep[usize::from(bar)] == dep)
+        (0..self.num_bars)
+            .find(|&bar| self.bar_deps[usize::from(bar)].contains(&dep))
     }
 }
 
@@ -642,7 +720,460 @@ fn insert_texture_barriers(f: &mut Function, sm: &ShaderModelInfo) {
     }
 }
 
+fn nak_xblk_sb_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var_os("NAK_NO_XBLK_SB").is_none_or(|v| v != "1")
+    })
+}
+
+#[derive(Clone, Default)]
+struct BlockSbState {
+    wr_bars: SparseRegTracker<u8>,
+    rd_bars: SparseRegTracker<u8>,
+    active_bars: u8,
+    bar_refs: [u8; 6],
+    bar_age: [u32; 6],
+    bar_min_wait: [Option<(usize, usize)>; 6],
+    bar_max_wait: [Option<(usize, usize)>; 6],
+}
+
+impl BlockSbState {
+    fn free_bars(&mut self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        self.active_bars &= !mask;
+        for b in 0..6u8 {
+            if mask & (1 << b) != 0 {
+                let bi = usize::from(b);
+                self.bar_refs[bi] = 0;
+                self.bar_min_wait[bi] = None;
+                self.bar_max_wait[bi] = None;
+            }
+        }
+        let keep = !mask;
+        self.wr_bars.retain(|m| {
+            *m &= keep;
+            *m != 0
+        });
+        self.rd_bars.retain(|m| {
+            *m &= keep;
+            *m != 0
+        });
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.wr_bars.merge_with(&other.wr_bars, |a, b| *a |= *b);
+        self.rd_bars.merge_with(&other.rd_bars, |a, b| *a |= *b);
+        self.active_bars |= other.active_bars;
+        for b in 0..6 {
+            self.bar_refs[b] = self.bar_refs[b].saturating_add(other.bar_refs[b]);
+            self.bar_age[b] = max(self.bar_age[b], other.bar_age[b]);
+        }
+    }
+
+    fn try_find_free_bar(&self, exclude: Option<u8>) -> Option<u8> {
+        (0..6u8).find(|&bar| {
+            Some(bar) != exclude && (self.active_bars & (1 << bar)) == 0
+        })
+    }
+
+    fn try_find_matching_bar(
+        &self,
+        bi: usize,
+        fw: (usize, usize),
+        exclude: Option<u8>,
+    ) -> Option<u8> {
+        if fw.0 != bi {
+            return None;
+        }
+        (0..6u8).find(|&bar| {
+            let b = usize::from(bar);
+            Some(bar) != exclude
+                && (self.active_bars & (1 << bar)) != 0
+                && usize::from(self.bar_refs[b]) < MAX_BAR_REFS
+                && self.bar_min_wait[b] == Some(fw)
+                && self.bar_max_wait[b] == Some(fw)
+        })
+    }
+
+    fn try_find_coalesce_bar(
+        &self,
+        bi: usize,
+        fw: (usize, usize),
+        exclude: Option<u8>,
+    ) -> Option<u8> {
+        if fw.0 == usize::MAX {
+            (0..6u8).find(|&bar| {
+                let b = usize::from(bar);
+                Some(bar) != exclude
+                    && (self.active_bars & (1 << bar)) != 0
+                    && usize::from(self.bar_refs[b]) < MAX_BAR_REFS
+                    && self.bar_min_wait[b] == Some((usize::MAX, 0))
+                    && self.bar_max_wait[b] == Some((usize::MAX, 0))
+            })
+        } else {
+            (0..6u8)
+                .filter(|&bar| {
+                    let b = usize::from(bar);
+                    Some(bar) != exclude
+                        && (self.active_bars & (1 << bar)) != 0
+                        && usize::from(self.bar_refs[b]) < MAX_BAR_REFS
+                        && self.bar_min_wait[b].is_some_and(|w| w.0 == bi)
+                })
+                .max_by_key(|&bar| self.bar_min_wait[usize::from(bar)].unwrap())
+        }
+    }
+
+    fn find_oldest_bar(&self, exclude: Option<u8>) -> u8 {
+        let mut best: Option<u8> = None;
+        let mut best_age = u32::MAX;
+        for b in 0..6u8 {
+            if Some(b) == exclude {
+                continue;
+            }
+            let age = self.bar_age[usize::from(b)];
+            if best.is_none() || age < best_age {
+                best = Some(b);
+                best_age = age;
+            }
+        }
+        best.unwrap()
+    }
+
+    fn add_bar_dep(
+        &mut self,
+        bar: u8,
+        fw: (usize, usize),
+        tick: u32,
+    ) {
+        let b = usize::from(bar);
+        self.active_bars |= 1 << bar;
+        self.bar_refs[b] = self.bar_refs[b].saturating_add(1);
+        self.bar_age[b] = tick;
+        self.bar_min_wait[b] = Some(match self.bar_min_wait[b] {
+            Some(prev) => prev.min(fw),
+            None => fw,
+        });
+        self.bar_max_wait[b] = Some(match self.bar_max_wait[b] {
+            Some(prev) => prev.max(fw),
+            None => fw,
+        });
+    }
+}
+
+fn assign_barriers_xblk(f: &mut Function, sm: &ShaderModelInfo) {
+    let n = f.blocks.len();
+    let allow_coalesce = nak_sb_coalesce_enabled();
+
+    // Only allow carrying live scoreboards across strict forward DAG edges
+    // (all successors strictly greater in RPO) with no non-Bra branch ops.
+    // Loop back-edges, Exit, Sync, Brk, and Cont always drain all active bars.
+    let mut can_carry_out = vec![false; n];
+    for bi in 0..n {
+        let succs = f.blocks.succ_indices(bi);
+        let has_non_bra_branch = f.blocks[bi]
+            .instrs
+            .iter()
+            .any(|i| i.is_branch() && !matches!(i.op, Op::Bra(_)));
+        can_carry_out[bi] = !succs.is_empty()
+            && succs.iter().all(|&s| s > bi)
+            && !has_non_bra_branch;
+    }
+
+    // Full-CFG backward dataflow to record which registers may be written in
+    // any block reachable from `bi` (not stopping at `!can_carry_out` edges, so
+    // a source read in a preheader stays protected against overwrites after a
+    // loop or branch drain).
+    let mut written_in: Vec<SparseRegTracker<bool>> =
+        vec![SparseRegTracker::default(); n];
+    let mut written_out: Vec<SparseRegTracker<bool>> =
+        vec![SparseRegTracker::default(); n];
+    BackwardDataflow {
+        cfg: &f.blocks,
+        block_in: &mut written_in[..],
+        block_out: &mut written_out[..],
+        transfer: |_bi, block, reg_in, reg_out| {
+            let mut next = reg_out.clone();
+            for instr in &block.instrs {
+                next.for_each_instr_dst_mut(instr, |_, w| *w = true);
+            }
+            if *reg_in == next {
+                false
+            } else {
+                *reg_in = next;
+                true
+            }
+        },
+        join: |curr_out, succ_in| {
+            curr_out.merge_with(succ_in, |a, b| *a |= *b);
+        },
+    }
+    .solve();
+
+    let mut block_out_state: Vec<Option<BlockSbState>> = vec![None; n];
+    let mut tick: u32 = 0;
+
+    for bi in 0..n {
+        let mut state = BlockSbState::default();
+        for &p in f.blocks.pred_indices(bi) {
+            if let Some(pred_out) = &block_out_state[p] {
+                state.merge_from(pred_out);
+            }
+        }
+        // Reset intra-block wait bounds on block entry so we never coalesce
+        // a local wait onto an incoming cross-block barrier.
+        state.bar_min_wait = [None; 6];
+        state.bar_max_wait = [None; 6];
+
+        // Hard cap well below the hardware 6-bit scoreboard counter limit (63).
+        if !f.blocks[bi].instrs.is_empty() {
+            let mut overflow_mask = 0_u8;
+            for b in 0..6u8 {
+                if (state.active_bars & (1 << b)) != 0
+                    && state.bar_refs[usize::from(b)] >= 32
+                {
+                    overflow_mask |= 1 << b;
+                }
+            }
+            if overflow_mask != 0 {
+                f.blocks[bi].instrs[0]
+                    .deps
+                    .add_wt_bar_mask(overflow_mask);
+                state.free_bars(overflow_mask);
+            }
+        }
+
+        // Local intra-block lookahead to find exact first_wait targets inside bi.
+        let num_instrs = f.blocks[bi].instrs.len();
+        let mut rd_target: Vec<Option<(usize, usize)>> = vec![None; num_instrs];
+        let mut wr_target: Vec<Option<(usize, usize)>> = vec![None; num_instrs];
+        {
+            let mut uses = Box::new(RegTracker::new_with(&|| RegUse::None));
+            let mut deps = DepGraph::new();
+            let b = &f.blocks[bi];
+            for (ip, instr) in b.instrs.iter().enumerate() {
+                if instr.is_branch()
+                    && (!can_carry_out[bi] || !matches!(instr.op, Op::Bra(_)))
+                {
+                    deps.add_barrier(bi, ip);
+                } else {
+                    let mut waits = Vec::new();
+                    uses.for_each_instr_pred_mut(instr, |u| {
+                        let u = u.clear_write();
+                        waits.extend_from_slice(u.deps());
+                    });
+                    if sm.op_needs_scoreboard(&instr.op) {
+                        let (rd, wr) = deps.add_instr(bi, ip);
+                        uses.for_each_instr_src_mut(instr, |_, u| {
+                            deps.add_signal(rd);
+                            let u = u.add_read(rd);
+                            waits.extend_from_slice(u.deps());
+                        });
+                        uses.for_each_instr_dst_mut(instr, |_, u| {
+                            deps.add_signal(wr);
+                            let u = u.set_write(wr);
+                            for dep in u.deps() {
+                                if *dep != rd {
+                                    waits.push(*dep);
+                                }
+                            }
+                        });
+                    } else {
+                        uses.for_each_instr_src_mut(instr, |_, u| {
+                            let u = u.clear_write();
+                            waits.extend_from_slice(u.deps());
+                        });
+                        uses.for_each_instr_dst_mut(instr, |_, u| {
+                            let u = u.clear();
+                            waits.extend_from_slice(u.deps());
+                        });
+                    }
+                    deps.add_waits(bi, ip, waits);
+                }
+            }
+
+            let out_written = &written_out[bi];
+            let mut tmp_acc = SparseRegTracker::<u8>::default();
+            for (ip, instr) in b.instrs.iter().enumerate() {
+                if !sm.op_needs_scoreboard(&instr.op) {
+                    continue;
+                }
+                let (rd_dep, wr_dep) = deps.get_instr_deps(bi, ip);
+                let mut has_reg_src = false;
+                let mut has_reg_dst = false;
+                let mut src_written_out = false;
+                tmp_acc.for_each_instr_src_mut(instr, |_, _| {
+                    has_reg_src = true;
+                });
+                tmp_acc.for_each_instr_dst_mut(instr, |_, _| {
+                    has_reg_dst = true;
+                });
+                if can_carry_out[bi] && has_reg_src && has_reg_dst {
+                    let check = |reg: RegRef| -> bool {
+                        let mut hit = false;
+                        let mut probe = out_written.clone();
+                        probe.for_each_ref_mut(reg, |w| {
+                            if *w {
+                                hit = true;
+                            }
+                        });
+                        hit
+                    };
+                    for src in instr.srcs() {
+                        match &src.src_ref {
+                            SrcRef::Reg(reg) => {
+                                if check(*reg) {
+                                    src_written_out = true;
+                                }
+                            }
+                            SrcRef::CBuf(CBufRef {
+                                buf: CBuf::BindlessUGPR(reg),
+                                ..
+                            }) => {
+                                if check(*reg) {
+                                    src_written_out = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if deps.dep_is_waited_after(rd_dep, bi, ip) {
+                    rd_target[ip] = deps.dep_first_wait(rd_dep);
+                } else if can_carry_out[bi]
+                    && has_reg_src
+                    && (src_written_out || !has_reg_dst)
+                {
+                    rd_target[ip] = Some((usize::MAX, 0));
+                }
+
+                if deps.dep_is_waited_after(wr_dep, bi, ip) {
+                    wr_target[ip] = deps.dep_first_wait(wr_dep);
+                } else if can_carry_out[bi] && has_reg_dst {
+                    // Always carry live-out scoreboarded writes across forward
+                    // DAG edges so downstream reads/drains after loops or
+                    // branches can never miss the write scoreboard.
+                    wr_target[ip] = Some((usize::MAX, 0));
+                }
+            }
+        }
+
+        // Assign barriers walking forward through block bi.
+        for (ip, instr) in f.blocks[bi].instrs.iter_mut().enumerate() {
+            if instr.is_branch()
+                && (!can_carry_out[bi] || !matches!(instr.op, Op::Bra(_)))
+            {
+                let wait_mask = state.active_bars;
+                if wait_mask != 0 {
+                    instr.deps.add_wt_bar_mask(wait_mask);
+                    state.free_bars(wait_mask);
+                }
+                continue;
+            }
+
+            let mut wait_mask = 0_u8;
+            state.wr_bars.for_each_instr_pred_mut(instr, |m| {
+                wait_mask |= *m;
+            });
+            state.wr_bars.for_each_instr_src_mut(instr, |_, m| {
+                wait_mask |= *m;
+            });
+            state.wr_bars.for_each_instr_dst_mut(instr, |_, m| {
+                wait_mask |= *m;
+            });
+            state.rd_bars.for_each_instr_dst_mut(instr, |_, m| {
+                wait_mask |= *m;
+            });
+            if wait_mask != 0 {
+                instr.deps.add_wt_bar_mask(wait_mask);
+                state.free_bars(wait_mask);
+            }
+
+            if instr.needs_yield() {
+                instr.deps.set_yield(true);
+            }
+
+            if !sm.op_needs_scoreboard(&instr.op) {
+                continue;
+            }
+
+            let mut used_rd_bar: Option<u8> = None;
+            if let Some(fw) = rd_target[ip] {
+                let rd_bar = if allow_coalesce {
+                    state.try_find_matching_bar(bi, fw, None)
+                } else {
+                    None
+                }
+                .or_else(|| state.try_find_free_bar(None))
+                .or_else(|| {
+                    if allow_coalesce {
+                        state.try_find_coalesce_bar(bi, fw, None)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let bar = state.find_oldest_bar(None);
+                    instr.deps.add_wt_bar(bar);
+                    state.free_bars(1 << bar);
+                    bar
+                });
+                tick = tick.wrapping_add(1);
+                state.add_bar_dep(rd_bar, fw, tick);
+                state.rd_bars.for_each_instr_src_mut(instr, |_, m| {
+                    *m |= 1 << rd_bar;
+                });
+                instr.deps.set_rd_bar(rd_bar);
+                used_rd_bar = Some(rd_bar);
+            }
+
+            if let Some(fw) = wr_target[ip] {
+                let wr_bar = if allow_coalesce {
+                    state.try_find_matching_bar(bi, fw, used_rd_bar)
+                } else {
+                    None
+                }
+                .or_else(|| state.try_find_free_bar(used_rd_bar))
+                .or_else(|| {
+                    if allow_coalesce {
+                        state.try_find_coalesce_bar(bi, fw, used_rd_bar)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let bar = state.find_oldest_bar(used_rd_bar);
+                    instr.deps.add_wt_bar(bar);
+                    state.free_bars(1 << bar);
+                    bar
+                });
+                tick = tick.wrapping_add(1);
+                state.add_bar_dep(wr_bar, fw, tick);
+                state.wr_bars.for_each_instr_dst_mut(instr, |_, m| {
+                    *m |= 1 << wr_bar;
+                });
+                instr.deps.set_wr_bar(wr_bar);
+            }
+        }
+
+        block_out_state[bi] = if can_carry_out[bi] {
+            Some(state)
+        } else {
+            debug_assert_eq!(state.active_bars, 0);
+            None
+        };
+    }
+}
+
 fn assign_barriers(f: &mut Function, sm: &ShaderModelInfo) {
+    if sm.sm() >= 70 && nak_xblk_sb_enabled() {
+        assign_barriers_xblk(f, sm);
+        return;
+    }
+
     let mut uses = Box::new(RegTracker::new_with(&|| RegUse::None));
     let mut deps = DepGraph::new();
 
@@ -721,23 +1252,54 @@ fn assign_barriers(f: &mut Function, sm: &ShaderModelInfo) {
                 continue;
             }
 
+            let allow_coalesce = nak_sb_coalesce_enabled() && sm.sm() >= 70;
             let (rd_dep, wr_dep) = deps.get_instr_deps(bi, ip);
+            let mut used_rd_bar: Option<u8> = None;
             if deps.dep_is_waited_after(rd_dep, bi, ip) {
-                let rd_bar = bars.try_find_free_bar().unwrap_or_else(|| {
-                    let bar = bars.free_some_bar();
+                let fw = deps.dep_first_wait(rd_dep).unwrap();
+                let rd_bar = if allow_coalesce {
+                    bars.try_find_matching_bar(fw, None)
+                } else {
+                    None
+                }
+                .or_else(|| bars.try_find_free_bar(None))
+                .or_else(|| {
+                    if allow_coalesce {
+                        bars.try_find_coalesce_bar(fw, None)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let bar = bars.free_some_bar(None);
                     instr.deps.add_wt_bar(bar);
                     bar
                 });
-                bars.set_bar_dep(rd_bar, rd_dep);
+                bars.add_bar_dep(rd_bar, rd_dep, fw);
                 instr.deps.set_rd_bar(rd_bar);
+                used_rd_bar = Some(rd_bar);
             }
             if deps.dep_is_waited_after(wr_dep, bi, ip) {
-                let wr_bar = bars.try_find_free_bar().unwrap_or_else(|| {
-                    let bar = bars.free_some_bar();
+                let fw = deps.dep_first_wait(wr_dep).unwrap();
+                let wr_bar = if allow_coalesce {
+                    bars.try_find_matching_bar(fw, used_rd_bar)
+                } else {
+                    None
+                }
+                .or_else(|| bars.try_find_free_bar(used_rd_bar))
+                .or_else(|| {
+                    if allow_coalesce {
+                        bars.try_find_coalesce_bar(fw, used_rd_bar)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let bar = bars.free_some_bar(used_rd_bar);
                     instr.deps.add_wt_bar(bar);
                     bar
                 });
-                bars.set_bar_dep(wr_bar, wr_dep);
+                bars.add_bar_dep(wr_bar, wr_dep, fw);
                 instr.deps.set_wr_bar(wr_bar);
             }
         }
@@ -1201,6 +1763,364 @@ mod tests {
         assert_eq!(
             sim.push(reg_gpr(65..66)),
             Some(OpTexDepBar::MAX_TEXTURES_LEFT)
+        );
+    }
+
+    #[test]
+    fn test_bar_alloc_coalesce_and_exclude() {
+        let mut bars = BarAlloc::new();
+        // Fill 6 bars with different wait sites in block 0
+        for i in 0..6u8 {
+            bars.add_bar_dep(i, usize::from(i), (0, 20 + usize::from(i)));
+        }
+        assert_eq!(bars.try_find_free_bar(None), None);
+        // Exact match on bar 2
+        assert_eq!(bars.try_find_matching_bar((0, 22), None), Some(2));
+        // Excluded bar 2 is skipped
+        assert_eq!(bars.try_find_matching_bar((0, 22), Some(2)), None);
+        // Coalesce picks largest bar_min_wait in same block (bar 5 @ ip 25)
+        let cb = bars.try_find_coalesce_bar((0, 30), None).unwrap();
+        assert_eq!(cb, 5);
+        // Excluding bar 5 picks bar 4
+        assert_eq!(bars.try_find_coalesce_bar((0, 30), Some(5)), Some(4));
+        // Cross-block does not coalesce
+        assert_eq!(bars.try_find_coalesce_bar((1, 10), None), None);
+        // Freeing removes all deps on the bar
+        bars.add_bar_dep(5, 99, (0, 30));
+        assert_eq!(bars.get_bar_for_dep(5), Some(5));
+        assert_eq!(bars.get_bar_for_dep(99), Some(5));
+        bars.free_bar(5);
+        assert!(bars.bar_is_free(5));
+        assert_eq!(bars.get_bar_for_dep(5), None);
+        assert_eq!(bars.get_bar_for_dep(99), None);
+    }
+
+    #[test]
+    fn test_sm120_op_needs_scoreboard_delegation() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        // Fixed-latency ops must NOT consume scoreboards on SM120
+        assert!(!sm.op_needs_scoreboard(
+            &OpI2I {
+                dst: RegRef::new(RegFile::GPR, 0, 1).into(),
+                src: RegRef::new(RegFile::GPR, 1, 1).into(),
+                src_type: IntType::U32,
+                dst_type: IntType::U32,
+                saturate: false,
+                abs: false,
+                neg: false,
+            }
+            .into()
+        ));
+        assert!(!sm.op_needs_scoreboard(
+            &OpR2UR {
+                dst: RegRef::new(RegFile::UGPR, 0, 1).into(),
+                src: RegRef::new(RegFile::GPR, 1, 1).into(),
+            }
+            .into()
+        ));
+        assert!(!sm.op_needs_scoreboard(
+            &OpSrcBar {
+                src: RegRef::new(RegFile::GPR, 0, 1).into(),
+            }
+            .into()
+        ));
+        // Decoupled ops must consume scoreboards
+        assert!(sm.op_needs_scoreboard(
+            &OpWarpSync { mask: 0xffffffff }.into()
+        ));
+        assert!(sm.op_needs_scoreboard(
+            &OpLd {
+                dst: RegRef::new(RegFile::GPR, 0, 1).into(),
+                addr: RegRef::new(RegFile::GPR, 2, 2).into(),
+                uniform_addr: SrcRef::Zero.into(),
+                pred: SrcRef::True.into(),
+                offset: 0,
+                stride: OffsetStride::X1,
+                access: MemAccess {
+                    mem_type: MemType::B32,
+                    space: MemSpace::Global(MemAddrType::A64),
+                    order: MemOrder::Weak,
+                    eviction_priority: MemEvictionPriority::Normal,
+                },
+            }
+            .into()
+        ));
+    }
+
+    fn make_ldg(dst: u32, addr: u32) -> Instr {
+        Instr::new(OpLd {
+            dst: RegRef::new(RegFile::GPR, dst, 1).into(),
+            addr: RegRef::new(RegFile::GPR, addr, 2).into(),
+            uniform_addr: SrcRef::Zero.into(),
+            pred: SrcRef::True.into(),
+            offset: 0,
+            stride: OffsetStride::X1,
+            access: MemAccess {
+                mem_type: MemType::B32,
+                space: MemSpace::Global(MemAddrType::A64),
+                order: MemOrder::Weak,
+                eviction_priority: MemEvictionPriority::Normal,
+            },
+        })
+    }
+
+    fn make_iadd(dst: u32, src: u32) -> Instr {
+        Instr::new(OpIAdd3 {
+            dst: RegRef::new(RegFile::GPR, dst, 1).into(),
+            overflow: [Dst::None, Dst::None],
+            srcs: [
+                RegRef::new(RegFile::GPR, src, 1).into(),
+                SrcRef::Imm32(1).into(),
+                SrcRef::Zero.into(),
+            ],
+        })
+    }
+
+    fn make_shader_with_blocks<'a>(
+        sm: &'a ShaderModelInfo,
+        blocks: Vec<(u32, Label, Vec<Instr>)>,
+        edges: &[(u32, u32)],
+    ) -> Shader<'a> {
+        use compiler::cfg::CFGBuilder;
+        use rustc_hash::FxBuildHasher;
+        let mut builder = CFGBuilder::<u32, BasicBlock, FxBuildHasher>::new();
+        for (idx, label, instrs) in blocks {
+            builder.add_node(
+                idx,
+                BasicBlock {
+                    label,
+                    uniform: false,
+                    instrs,
+                },
+            );
+        }
+        for &(from, to) in edges {
+            builder.add_edge(from, to);
+        }
+        let f = Function {
+            ssa_alloc: SSAValueAllocator::new(),
+            phi_alloc: PhiAllocator::new(),
+            blocks: builder.as_cfg(true),
+        };
+        Shader {
+            sm,
+            info: ShaderInfo {
+                max_warps_per_sm: 0,
+                num_gprs: 0,
+                num_instrs: 0,
+                num_static_cycles: 0,
+                num_spills_to_mem: 0,
+                num_fills_from_mem: 0,
+                num_spills_to_reg: 0,
+                num_fills_from_reg: 0,
+                num_control_barriers: 0,
+                slm_size: 0,
+                max_crs_depth: 0,
+                uses_global_mem: false,
+                writes_global_mem: false,
+                uses_fp64: false,
+                uses_ttu: false,
+                stage: ShaderStageInfo::Compute(ComputeShaderInfo {
+                    local_size: [64, 1, 1],
+                    smem_size: 0,
+                }),
+                io: ShaderIoInfo::None,
+            },
+            functions: vec![f],
+        }
+    }
+
+    #[test]
+    fn test_xblk_sb_forward_diamond_defers_wait() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let mut la = LabelAllocator::new();
+        let (l0, l1, l2, l3) = (la.alloc(), la.alloc(), la.alloc(), la.alloc());
+        let b0 = vec![
+            make_ldg(4, 10),
+            Instr::new(OpBra {
+                target: l2,
+                cond: RegRef::new(RegFile::Pred, 0, 1).into(),
+            }),
+        ];
+        let b1 = vec![
+            make_iadd(8, 9),
+            Instr::new(OpBra {
+                target: l3,
+                cond: SrcRef::True.into(),
+            }),
+        ];
+        let b2 = vec![make_iadd(12, 13)];
+        let b3 = vec![
+            make_iadd(14, 4), // Consumer of R4 from B0
+            Instr::new(OpExit {}),
+        ];
+        let mut s = make_shader_with_blocks(
+            &sm,
+            vec![(0, l0, b0), (1, l1, b1), (2, l2, b2), (3, l3, b3)],
+            &[(0, 1), (0, 2), (1, 3), (2, 3)],
+        );
+        s.calc_instr_deps();
+
+        let ldg_bar = s.functions[0].blocks[0].instrs[0]
+            .deps
+            .wr_bar()
+            .expect("LDG R4 must get a wr_bar");
+        let bra_b0 = &s.functions[0].blocks[0].instrs[1];
+        assert_eq!(
+            bra_b0.deps.wt_bar_mask & (1 << ldg_bar),
+            0,
+            "forward BRA must not drain unrelated LDG bar"
+        );
+        // Hardware 2-cycle gap between wr_bar and block end must hold
+        let cycles_to_end: u32 = s.functions[0].blocks[0].instrs
+            .iter()
+            .map(|i| u32::from(i.deps.delay))
+            .sum();
+        assert!(
+            cycles_to_end >= 2,
+            "must preserve >=2 cycle gap before block exit, got {cycles_to_end}"
+        );
+        // Independent ALU in B1 and B2 must not wait on LDG bar
+        assert_eq!(
+            s.functions[0].blocks[1].instrs[0].deps.wt_bar_mask & (1 << ldg_bar),
+            0
+        );
+        assert_eq!(
+            s.functions[0].blocks[2].instrs[0].deps.wt_bar_mask & (1 << ldg_bar),
+            0
+        );
+        // Consumer of R4 in B3 MUST wait on LDG bar
+        assert_ne!(
+            s.functions[0].blocks[3].instrs[0].deps.wt_bar_mask & (1 << ldg_bar),
+            0,
+            "consumer of R4 in merge block must wait on LDG bar"
+        );
+    }
+
+    #[test]
+    fn test_xblk_sb_loop_backedge_drains() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let mut la = LabelAllocator::new();
+        let (l0, l1, l2) = (la.alloc(), la.alloc(), la.alloc());
+        let b0 = vec![make_iadd(8, 9)];
+        let b1 = vec![
+            make_ldg(4, 10),
+            Instr::new(OpBra {
+                target: l1,
+                cond: RegRef::new(RegFile::Pred, 0, 1).into(),
+            }),
+        ];
+        let b2 = vec![Instr::new(OpExit {})];
+        let mut s = make_shader_with_blocks(
+            &sm,
+            vec![(0, l0, b0), (1, l1, b1), (2, l2, b2)],
+            &[(0, 1), (1, 1), (1, 2)],
+        );
+        s.calc_instr_deps();
+
+        let ldg_bar = s.functions[0].blocks[1].instrs[0]
+            .deps
+            .wr_bar()
+            .expect("LDG R4 in loop must get a wr_bar");
+        let bra_back = &s.functions[0].blocks[1].instrs[1];
+        assert_ne!(
+            bra_back.deps.wt_bar_mask & (1 << ldg_bar),
+            0,
+            "loop back-edge BRA must drain active LDG bar"
+        );
+    }
+
+    #[test]
+    fn test_xblk_sb_forward_bra_waits_on_own_pred() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let mut la = LabelAllocator::new();
+        let (l0, l1, l2) = (la.alloc(), la.alloc(), la.alloc());
+        let dsetp = Instr::new(OpDSetP {
+            dst: RegRef::new(RegFile::Pred, 0, 1).into(),
+            cmp_op: FloatCmpOp::OrdEq,
+            srcs: [
+                RegRef::new(RegFile::GPR, 2, 2).into(),
+                RegRef::new(RegFile::GPR, 4, 2).into(),
+            ],
+            set_op: PredSetOp::And,
+            accum: SrcRef::True.into(),
+        });
+        let b0 = vec![
+            make_ldg(8, 10),
+            dsetp,
+            Instr::new(OpBra {
+                target: l2,
+                cond: RegRef::new(RegFile::Pred, 0, 1).into(),
+            }),
+        ];
+        let b1 = vec![Instr::new(OpBra {
+            target: l2,
+            cond: SrcRef::True.into(),
+        })];
+        let b2 = vec![make_iadd(14, 8), Instr::new(OpExit {})];
+        let mut s = make_shader_with_blocks(
+            &sm,
+            vec![(0, l0, b0), (1, l1, b1), (2, l2, b2)],
+            &[(0, 1), (0, 2), (1, 2)],
+        );
+        s.calc_instr_deps();
+
+        let ldg_bar = s.functions[0].blocks[0].instrs[0]
+            .deps
+            .wr_bar()
+            .expect("LDG R8 must get a wr_bar");
+        let dsetp_bar = s.functions[0].blocks[0].instrs[1]
+            .deps
+            .wr_bar()
+            .expect("DSetP P0 must get a wr_bar");
+        let bra_b0 = &s.functions[0].blocks[0].instrs[2];
+        assert_ne!(
+            bra_b0.deps.wt_bar_mask & (1 << dsetp_bar),
+            0,
+            "forward BRA must wait on its own predicate producer"
+        );
+        assert_eq!(
+            bra_b0.deps.wt_bar_mask & (1 << ldg_bar),
+            0,
+            "forward BRA must not drain unrelated LDG R8"
+        );
+        assert_ne!(
+            s.functions[0].blocks[2].instrs[0].deps.wt_bar_mask & (1 << ldg_bar),
+            0,
+            "consumer of R8 in B2 must wait on LDG bar"
+        );
+    }
+
+    #[test]
+    fn test_xblk_sb_preheader_live_across_loop() {
+        let sm = ShaderModelInfo::new(120, 48, 16, 65536);
+        let mut la = LabelAllocator::new();
+        let (l0, l1, l2) = (la.alloc(), la.alloc(), la.alloc());
+        let b0 = vec![make_ldg(4, 10)];
+        let b1 = vec![
+            make_iadd(8, 8),
+            Instr::new(OpBra {
+                target: l1,
+                cond: RegRef::new(RegFile::Pred, 0, 1).into(),
+            }),
+        ];
+        let b2 = vec![make_iadd(14, 4), Instr::new(OpExit {})];
+        let mut s = make_shader_with_blocks(
+            &sm,
+            vec![(0, l0, b0), (1, l1, b1), (2, l2, b2)],
+            &[(0, 1), (1, 1), (1, 2)],
+        );
+        s.calc_instr_deps();
+
+        let ldg_bar = s.functions[0].blocks[0].instrs[0]
+            .deps
+            .wr_bar()
+            .expect("preheader LDG R4 live across loop must get a wr_bar");
+        let loop_bra = &s.functions[0].blocks[1].instrs[1];
+        assert_ne!(
+            loop_bra.deps.wt_bar_mask & (1 << ldg_bar),
+            0,
+            "loop back-edge BRA must drain preheader LDG bar before B2 reads R4"
         );
     }
 }

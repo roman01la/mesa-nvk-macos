@@ -446,6 +446,8 @@ struct nvkmd_shadow_prof_stats {
    uint64_t bytes;
    uint64_t mprotect_calls;
    uint64_t faults;
+   uint64_t diff_chunks;
+   uint64_t par_calls;
    uint64_t gart_local_map_B;
    uint64_t gart_small_B;
    uint64_t gart_large_B;
@@ -460,6 +462,20 @@ void nvkmd_nvgpu_record_bda_va(uint64_t va, uint32_t weight);
 void nvkmd_nvgpu_note_queue_submit(struct nvkmd_dev *dev);
 bool nvkmd_nvgpu_has_pending_vram_promotions(void);
 void nvkmd_nvgpu_diag_dump_shadow_summary(void);
+void nvkmd_nvgpu_diag_record_cmd_up(uint64_t bytes);
+void nvkmd_nvgpu_diag_record_push_up(uint64_t bytes);
+void nvkmd_nvgpu_diag_record_desc_up(uint64_t bytes);
+void nvkmd_nvgpu_diag_record_push_pb(uint64_t bytes);
+void nvkmd_nvgpu_diag_record_cmd_bar1(uint64_t bytes);
+void nvkmd_nvgpu_bar1_wc_write(void *dst_wc, const void *src_wb, size_t len);
+bool nvkmd_nvgpu_bar1_has_headroom(struct nvkmd_dev *dev, uint64_t size_B);
+void nvkmd_nvgpu_diag_record_copy(uint64_t src_va, uint64_t dst_va,
+                                  uint64_t bytes, bool is_image);
+bool nvkmd_nvgpu_va_cache_acquire(struct nvkmd_dev *dev,
+                                  enum nvkmd_va_flags flags, uint8_t pte_kind,
+                                  uint64_t size_B, uint64_t align_B,
+                                  struct nvkmd_mem *mem, uint64_t mem_offset_B,
+                                  struct nvkmd_va **va_out);
 VkResult nvkmd_nvgpu_promote_pending_vram_shadow(struct nvkmd_dev *dev,
                                                  VkResult (*sync_queue_fn)(void *ctx),
                                                  nvkmd_nvgpu_shadow_upload_fn upload_fn,

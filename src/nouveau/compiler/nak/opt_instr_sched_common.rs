@@ -64,16 +64,60 @@ pub mod graph {
     }
 }
 
-#[derive(Eq, PartialEq)]
+use std::sync::OnceLock;
+
+fn nak_mem_split_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var_os("NAK_NO_MEM_SPLIT").is_none_or(|v| v != "1")
+    })
+}
+
+pub(crate) fn nak_old_var_lat() -> bool {
+    static OLD: OnceLock<bool> = OnceLock::new();
+    *OLD.get_or_init(|| {
+        std::env::var_os("NAK_OLD_VAR_LAT").is_some_and(|v| v == "1")
+    })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum MemDomain {
+    Local,
+    Shared,
+    Global,
+    Any,
+}
+
+impl MemDomain {
+    #[allow(dead_code)]
+    fn from_space(space: MemSpace) -> Self {
+        match space {
+            MemSpace::Local => MemDomain::Local,
+            MemSpace::Shared => MemDomain::Shared,
+            MemSpace::Global(_) => MemDomain::Global,
+        }
+    }
+
+    fn indices(self) -> &'static [usize] {
+        match self {
+            MemDomain::Local => &[0],
+            MemDomain::Shared => &[1],
+            MemDomain::Global => &[2],
+            MemDomain::Any => &[0, 1, 2],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum SideEffect {
     /// No side effect (ALU-like)
     None,
 
-    /// Instruction reads or writes memory
-    ///
-    /// This will be serialized with respect to other
-    /// SideEffect::Memory instructions
-    Memory,
+    /// Instruction reads memory in the given domain (may reorder with reads)
+    MemRead(MemDomain),
+
+    /// Instruction writes memory (or is strongly ordered / atomic)
+    MemWrite(MemDomain),
 
     /// This instcuction is a full code motion barrier
     ///
@@ -85,12 +129,88 @@ impl From<MemOrder> for SideEffect {
     fn from(order: MemOrder) -> Self {
         match order {
             MemOrder::Constant => SideEffect::None,
-            MemOrder::Weak | MemOrder::Strong(_) => SideEffect::Memory,
+            MemOrder::Weak | MemOrder::Strong(_) => {
+                SideEffect::MemWrite(MemDomain::Any)
+            }
+        }
+    }
+}
+
+pub struct MemDepTracker {
+    last_write: [Option<usize>; 3],
+    reads_since_write: [Vec<usize>; 3],
+}
+
+impl MemDepTracker {
+    pub fn new() -> Self {
+        Self {
+            last_write: [None; 3],
+            reads_since_write: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.last_write = [None; 3];
+        for reads in &mut self.reads_since_write {
+            reads.clear();
+        }
+    }
+
+    pub fn add_forward(&mut self, g: &mut DepGraph, ip: usize, se: SideEffect) {
+        match se {
+            SideEffect::MemRead(domain) => {
+                for &k in domain.indices() {
+                    if let Some(w_ip) = self.last_write[k] {
+                        g.add_edge(w_ip, ip, EdgeLabel { latency: 0 });
+                    }
+                    self.reads_since_write[k].push(ip);
+                }
+            }
+            SideEffect::MemWrite(domain) => {
+                for &k in domain.indices() {
+                    if let Some(w_ip) = self.last_write[k] {
+                        g.add_edge(w_ip, ip, EdgeLabel { latency: 0 });
+                    }
+                    for &r_ip in &self.reads_since_write[k] {
+                        g.add_edge(r_ip, ip, EdgeLabel { latency: 0 });
+                    }
+                    self.reads_since_write[k].clear();
+                    self.last_write[k] = Some(ip);
+                }
+            }
+            SideEffect::None | SideEffect::Barrier => (),
+        }
+    }
+
+    pub fn add_reverse(&mut self, g: &mut DepGraph, ip: usize, se: SideEffect) {
+        match se {
+            SideEffect::MemRead(domain) => {
+                for &k in domain.indices() {
+                    if let Some(w_ip) = self.last_write[k] {
+                        g.add_edge(ip, w_ip, EdgeLabel { latency: 0 });
+                    }
+                    self.reads_since_write[k].push(ip);
+                }
+            }
+            SideEffect::MemWrite(domain) => {
+                for &k in domain.indices() {
+                    if let Some(w_ip) = self.last_write[k] {
+                        g.add_edge(ip, w_ip, EdgeLabel { latency: 0 });
+                    }
+                    for &r_ip in &self.reads_since_write[k] {
+                        g.add_edge(ip, r_ip, EdgeLabel { latency: 0 });
+                    }
+                    self.reads_since_write[k].clear();
+                    self.last_write[k] = Some(ip);
+                }
+            }
+            SideEffect::None | SideEffect::Barrier => (),
         }
     }
 }
 
 pub fn side_effect_type(op: &Op) -> SideEffect {
+    let split = nak_mem_split_enabled();
     match op {
         // Float ALU
         Op::F2FP(_)
@@ -172,18 +292,67 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
         | Op::Txq(_) => SideEffect::None,
 
         // Surface ops
-        Op::SuLd(op) => op.mem_order.into(),
-        Op::SuSt(_)
-        | Op::SuAtom(_)
-        | Op::SuLdGa(_)
-        | Op::SuStGa(_) => SideEffect::Memory,
+        Op::SuLd(op) => {
+            if !split {
+                op.mem_order.into()
+            } else {
+                match op.mem_order {
+                    MemOrder::Constant => SideEffect::None,
+                    MemOrder::Weak => SideEffect::MemRead(MemDomain::Global),
+                    MemOrder::Strong(_) => SideEffect::MemWrite(MemDomain::Any),
+                }
+            }
+        }
+        Op::SuSt(_) | Op::SuStGa(_) => {
+            if split {
+                SideEffect::MemWrite(MemDomain::Global)
+            } else {
+                SideEffect::MemWrite(MemDomain::Any)
+            }
+        }
+        Op::SuAtom(_) | Op::SuLdGa(_) => SideEffect::MemWrite(MemDomain::Any),
 
         // Memory ops
         Op::Ipa(_) | Op::Ldc(_) | Op::Ldcg(_) => SideEffect::None,
-        Op::Ld(op) => op.access.order.into(),
-        Op::Ldsm(_)
-        | Op::LdSharedLock(_)
-        | Op::St(_)
+        Op::Ld(op) => {
+            if !split {
+                op.access.order.into()
+            } else {
+                match op.access.space {
+                    MemSpace::Local => SideEffect::MemRead(MemDomain::Local),
+                    MemSpace::Shared => SideEffect::MemRead(MemDomain::Shared),
+                    MemSpace::Global(_) => match op.access.order {
+                        MemOrder::Constant => SideEffect::None,
+                        MemOrder::Weak => SideEffect::MemRead(MemDomain::Global),
+                        MemOrder::Strong(_) => SideEffect::MemWrite(MemDomain::Any),
+                    },
+                }
+            }
+        }
+        Op::St(op) => {
+            if !split {
+                SideEffect::MemWrite(MemDomain::Any)
+            } else {
+                match op.access.space {
+                    MemSpace::Local => SideEffect::MemWrite(MemDomain::Local),
+                    MemSpace::Shared => SideEffect::MemWrite(MemDomain::Shared),
+                    MemSpace::Global(_) => match op.access.order {
+                        MemOrder::Strong(_) => SideEffect::MemWrite(MemDomain::Any),
+                        MemOrder::Weak | MemOrder::Constant => {
+                            SideEffect::MemWrite(MemDomain::Global)
+                        }
+                    },
+                }
+            }
+        }
+        Op::Ldsm(_) => {
+            if split {
+                SideEffect::MemRead(MemDomain::Shared)
+            } else {
+                SideEffect::MemWrite(MemDomain::Any)
+            }
+        }
+        Op::LdSharedLock(_)
         | Op::StSCheckUnlock(_)
         | Op::Atom(_)
         | Op::AL2P(_)
@@ -191,7 +360,7 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
         | Op::ASt(_)
         | Op::CCtl(_)
         | Op::LdTram(_)
-        | Op::MemBar(_) => SideEffect::Memory,
+        | Op::MemBar(_) => SideEffect::MemWrite(MemDomain::Any),
 
         // Matrix ops
         Op::Imma(_) | Op::Hmma(_) | Op::Movm(_) => SideEffect::None,
@@ -212,7 +381,7 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
         | Op::WarpSync(_) => SideEffect::Barrier,
 
         // We don't model the barrier register yet, so serialize these
-        Op::BMov(_) => SideEffect::Memory,
+        Op::BMov(_) => SideEffect::MemWrite(MemDomain::Any),
 
         // Geometry ops
         Op::Out(_) | Op::OutFinal(_) => SideEffect::Barrier,
@@ -229,7 +398,9 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
         | Op::TexDepBar(_)
         | Op::Kill(_)
         | Op::Nanosleep(_) => SideEffect::Barrier,
-        Op::Isberd(_) | Op::Isbewr(_) | Op::ViLd(_) => SideEffect::Memory,
+        Op::Isberd(_) | Op::Isbewr(_) | Op::ViLd(_) => {
+            SideEffect::MemWrite(MemDomain::Any)
+        }
         Op::CS2R(op) => {
             if op.can_reorder {
                 SideEffect::None
@@ -316,25 +487,82 @@ pub fn estimate_variable_latency(sm: &ShaderModelInfo, op: &Op) -> u32 {
         | Op::Tld4(_)
         | Op::Tmml(_)
         | Op::Txd(_)
-        | Op::Txq(_) => 32,
+        | Op::Txq(_) => {
+            if sm.sm() >= 70 && !nak_old_var_lat() {
+                96
+            } else {
+                32
+            }
+        }
 
         // Surface ops
-        Op::SuLd(_)
-        | Op::SuSt(_)
-        | Op::SuAtom(_)
-        | Op::SuLdGa(_)
-        | Op::SuStGa(_) => 32,
+        Op::SuLd(_) | Op::SuLdGa(_) => {
+            if sm.sm() >= 70 && !nak_old_var_lat() {
+                96
+            } else {
+                32
+            }
+        }
+        Op::SuSt(_) | Op::SuAtom(_) | Op::SuStGa(_) => 32,
 
         // Memory ops
-        Op::Ldc(_) | Op::Ldcg(_) => 4,
+        Op::Ldc(op) => {
+            if sm.sm() >= 100 && !nak_old_var_lat() {
+                match &op.cb.src_ref {
+                    SrcRef::CBuf(CBufRef {
+                        buf: CBuf::Binding(_),
+                        ..
+                    }) => 18,
+                    SrcRef::CBuf(CBufRef {
+                        buf: CBuf::BindlessSSA(_) | CBuf::BindlessUGPR(_),
+                        ..
+                    }) => 24,
+                    _ => 18,
+                }
+            } else {
+                4
+            }
+        }
+        Op::Ldcg(_) => {
+            if sm.sm() >= 100 && !nak_old_var_lat() {
+                24
+            } else {
+                4
+            }
+        }
 
-        Op::Ld(_)
-        | Op::Ldsm(_)
-        | Op::Movm(_)
+        Op::Ld(op) => {
+            if sm.sm() >= 70 && !nak_old_var_lat() {
+                match op.access.space {
+                    MemSpace::Shared => 28,
+                    MemSpace::Local => 36,
+                    MemSpace::Global(_) => 80,
+                }
+            } else {
+                32
+            }
+        }
+        Op::Ldsm(_) => {
+            if sm.sm() >= 70 && !nak_old_var_lat() {
+                28
+            } else {
+                32
+            }
+        }
+        Op::Atom(op) => {
+            if sm.sm() >= 70 && !nak_old_var_lat() {
+                match op.mem_space {
+                    MemSpace::Shared => 28,
+                    MemSpace::Local | MemSpace::Global(_) => 80,
+                }
+            } else {
+                32
+            }
+        }
+        Op::Movm(_)
         | Op::LdSharedLock(_)
         | Op::St(_)
         | Op::StSCheckUnlock(_)
-        | Op::Atom(_)
         | Op::AL2P(_)
         | Op::ALd(_)
         | Op::ASt(_)
@@ -486,4 +714,45 @@ pub fn save_graphviz(
     writeln!(w, "}}")?;
     w.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sm120_ldc_latency_modeling() {
+        let sm120 = ShaderModelInfo::new(120, 48, 16, 65536);
+        let sm89 = ShaderModelInfo::new(89, 48, 16, 65536);
+
+        let bound_ldc: Op = OpLdc {
+            dst: RegRef::new(RegFile::GPR, 0, 1).into(),
+            cb: CBufRef {
+                buf: CBuf::Binding(0),
+                offset: 0,
+            }
+            .into(),
+            offset: SrcRef::Zero.into(),
+            mode: LdcMode::Indexed,
+            mem_type: MemType::B32,
+        }
+        .into();
+        let bindless_ldc: Op = OpLdc {
+            dst: RegRef::new(RegFile::GPR, 0, 1).into(),
+            cb: CBufRef {
+                buf: CBuf::BindlessUGPR(RegRef::new(RegFile::UGPR, 0, 2)),
+                offset: 0,
+            }
+            .into(),
+            offset: SrcRef::Zero.into(),
+            mode: LdcMode::Indexed,
+            mem_type: MemType::B32,
+        }
+        .into();
+
+        assert_eq!(estimate_variable_latency(&sm120, &bound_ldc), 18);
+        assert_eq!(estimate_variable_latency(&sm120, &bindless_ldc), 24);
+        assert_eq!(estimate_variable_latency(&sm89, &bound_ldc), 4);
+        assert_eq!(estimate_variable_latency(&sm89, &bindless_ldc), 4);
+    }
 }

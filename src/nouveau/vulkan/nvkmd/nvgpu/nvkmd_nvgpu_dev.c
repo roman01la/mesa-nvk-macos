@@ -70,6 +70,17 @@ nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
       domain.replay_start = replay_start;
       domain.replay_end = replay_end;
       simple_mtx_init(&domain.heap_mutex, mtx_plain);
+      simple_mtx_init(&domain.va_cache_lock, mtx_plain);
+      domain.va_cache_inited = false;
+      domain.va_cache_lru_head = -1;
+      domain.va_cache_lru_tail = -1;
+      domain.va_cache_free_head = -1;
+      domain.va_cache_cnt = 0;
+      domain.va_cache_bytes = 0;
+      domain.va_cache_seq = 0;
+      domain.va_cache_hits = 0;
+      domain.va_cache_misses = 0;
+      domain.va_cache_evicts = 0;
       util_vma_heap_init(&domain.small_heap, small_start, small_end - small_start);
       util_vma_heap_init(&domain.heap, big_start, heap_end - big_start);
       util_vma_heap_init(&domain.replay_heap, replay_start, replay_end - replay_start);
@@ -106,9 +117,11 @@ nvkmd_nvgpu_dev_destroy(struct nvkmd_dev *_dev)
    pthread_mutex_lock(&domain_lock);
    assert(dev->domain == &domain && domain.refs);
    if (--domain.refs == 0) {
+      nvkmd_nvgpu_va_cache_flush_all(dev);
       util_vma_heap_finish(&domain.small_heap);
       util_vma_heap_finish(&domain.heap);
       util_vma_heap_finish(&domain.replay_heap);
+      simple_mtx_destroy(&domain.va_cache_lock);
       simple_mtx_destroy(&domain.heap_mutex);
       domain.ctx = NULL;
    }
@@ -135,6 +148,22 @@ nvkmd_nvgpu_dev_get_drm_fd(struct nvkmd_dev *_dev)
 {
    (void)_dev;
    return -1;
+}
+
+void
+nvkmd_nvgpu_ring_batch_begin(struct nvkmd_dev *_dev)
+{
+   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
+   if (dev && dev->nvgpu)
+      nvgpu_vk_ring_batch_begin(dev->nvgpu);
+}
+
+void
+nvkmd_nvgpu_ring_batch_end(struct nvkmd_dev *_dev)
+{
+   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
+   if (dev && dev->nvgpu)
+      nvgpu_vk_ring_batch_end(dev->nvgpu);
 }
 
 const struct nvkmd_dev_ops nvkmd_nvgpu_dev_ops = {

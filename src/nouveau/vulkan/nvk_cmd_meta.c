@@ -9,6 +9,9 @@
 #include "nvk_entrypoints.h"
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
+#ifdef __APPLE__
+extern const char *nvkmd_nvgpu_classify_va(struct nvkmd_dev *dev, uint64_t va);
+#endif
 
 #include "vk_format.h"
 
@@ -562,6 +565,31 @@ nvk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+#ifdef __APPLE__
+   if (unlikely(nvk_diag_barriers_enabled())) {
+      struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+      static uint32_t s_copy_seen = 0;
+      static uint32_t s_copy_log_cnt = 0;
+      for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; r++) {
+         const VkDeviceMemoryCopyKHR *reg = &pCopyMemoryInfo->pRegions[r];
+         if (reg->srcRange.size >= 524288ULL) {
+            uint32_t seen = __atomic_fetch_add(&s_copy_seen, 1u, __ATOMIC_RELAXED);
+            if (seen >= 200u && (seen % 50u) == 0u) {
+               uint32_t idx = __atomic_fetch_add(&s_copy_log_cnt, 1u, __ATOMIC_RELAXED);
+               if (idx < 30u) {
+                  fprintf(stderr,
+                          "[nvk-diag-copy #%u] qflags=0x%x cnt=%u sz=%llu src=%s dst=%s\n",
+                          idx, queue_flags, pCopyMemoryInfo->regionCount,
+                          (unsigned long long)reg->srcRange.size,
+                          nvkmd_nvgpu_classify_va(dev->nvkmd, reg->srcRange.address),
+                          nvkmd_nvgpu_classify_va(dev->nvkmd, reg->dstRange.address));
+                  fflush(stderr);
+               }
+            }
+         }
+      }
+   }
+#endif
    if (queue_flags & VK_QUEUE_COMPUTE_BIT) {
       nvk_cmd_copy_memory_meta(cmd, pCopyMemoryInfo);
    } else {

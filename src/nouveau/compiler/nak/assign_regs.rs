@@ -2949,6 +2949,18 @@ impl Shader<'_> {
                     - hw_reserved_gprs,
             );
         }
+        if let Some((env_cap, upper)) =
+            crate::opt_instr_sched_prepass::stage_gpr_occupancy_cap(
+                self.sm,
+                &self.info.stage,
+            )
+        {
+            if total_gprs + hw_reserved_gprs > env_cap
+                && total_gprs + hw_reserved_gprs <= upper
+            {
+                max_gprs = min(max_gprs, env_cap - hw_reserved_gprs);
+            }
+        }
 
         if total_gprs > max_gprs {
             // If we're spilling GPRs, we need to reserve 2 GPRs for OpParCopy

@@ -5,6 +5,7 @@
 #include "nvk_device.h"
 
 #include "nvk_cmd_buffer.h"
+#include "nvk_cmd_pool.h"
 #include "nvk_entrypoints.h"
 #include "nvk_instance.h"
 #include "nvk_physical_device.h"
@@ -232,6 +233,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    simple_mtx_init(&dev->wsi_blit_queue_mtx, mtx_plain);
 #ifdef __APPLE__
+   pthread_rwlock_init(&dev->promo_rwlock, NULL);
    simple_mtx_init(&dev->vram_desc_pools_mtx, mtx_plain);
    list_inithead(&dev->vram_desc_pools);
    dev->vram_desc_dirty_total = 0;
@@ -240,6 +242,16 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->cmd_vram_slab = NULL;
    dev->cmd_gart_slab = NULL;
    dev->cmd_slab_used_B = 0;
+   dev->cmd_push_gart_slab = NULL;
+   dev->cmd_push_slab_used_B = 0;
+   dev->cmd_upload_ro_slab = NULL;
+   dev->cmd_upload_ro_used_B = 0;
+   dev->cmd_push_bar1_slab = NULL;
+   dev->cmd_push_host_slab = NULL;
+   dev->cmd_push_bar1_used_B = 0;
+   dev->cmd_upload_bar1_slab = NULL;
+   dev->cmd_upload_host_slab = NULL;
+   dev->cmd_upload_bar1_used_B = 0;
 #endif
    dev->wsi_blit_queue = NULL;
 
@@ -488,7 +500,9 @@ fail_nvkmd:
    nvkmd_dev_destroy(dev->nvkmd);
 fail_init:
 #ifdef __APPLE__
+   simple_mtx_destroy(&dev->cmd_slab_mtx);
    simple_mtx_destroy(&dev->vram_desc_pools_mtx);
+   pthread_rwlock_destroy(&dev->promo_rwlock);
 #endif
    simple_mtx_destroy(&dev->wsi_blit_queue_mtx);
    vk_device_finish(&dev->vk);
@@ -539,6 +553,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    dev->wsi_blit_queue = NULL;
 #ifdef __APPLE__
    simple_mtx_destroy(&dev->vram_desc_pools_mtx);
+   pthread_rwlock_destroy(&dev->promo_rwlock);
 #endif
    simple_mtx_destroy(&dev->wsi_blit_queue_mtx);
 
@@ -556,6 +571,30 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       if (dev->cmd_gart_slab) {
          nvkmd_mem_unref(dev->cmd_gart_slab);
          dev->cmd_gart_slab = NULL;
+      }
+      if (dev->cmd_push_gart_slab) {
+         nvkmd_mem_unref(dev->cmd_push_gart_slab);
+         dev->cmd_push_gart_slab = NULL;
+      }
+      if (dev->cmd_upload_ro_slab) {
+         nvkmd_mem_unref(dev->cmd_upload_ro_slab);
+         dev->cmd_upload_ro_slab = NULL;
+      }
+      if (dev->cmd_push_bar1_slab) {
+         nvkmd_mem_unref(dev->cmd_push_bar1_slab);
+         dev->cmd_push_bar1_slab = NULL;
+      }
+      if (dev->cmd_push_host_slab) {
+         nvk_cmd_host_slab_unref(dev->cmd_push_host_slab);
+         dev->cmd_push_host_slab = NULL;
+      }
+      if (dev->cmd_upload_bar1_slab) {
+         nvkmd_mem_unref(dev->cmd_upload_bar1_slab);
+         dev->cmd_upload_bar1_slab = NULL;
+      }
+      if (dev->cmd_upload_host_slab) {
+         nvk_cmd_host_slab_unref(dev->cmd_upload_host_slab);
+         dev->cmd_upload_host_slab = NULL;
       }
       simple_mtx_destroy(&dev->cmd_slab_mtx);
       if (dev->diag_as_mem) {

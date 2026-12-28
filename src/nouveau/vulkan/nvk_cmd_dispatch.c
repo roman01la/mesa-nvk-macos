@@ -28,9 +28,11 @@ static uint32_t g_cs_diag_cnt;
 
 #include "cl906f.h"
 #include "cla0b5.h"
+#include "cla0c0.h"
 #include "cla1c0.h"
 #include "clc0c0.h"
 #include "clc5c0.h"
+#include "clc6c0.h"
 #include "clcbc0.h"
 #include "clcdc0.h"
 #include "nv_push_cl90c0.h"
@@ -113,20 +115,48 @@ nvk_cmd_buffer_compute_cls(struct nvk_cmd_buffer *cmd)
 }
 
 void
+nvk_cmd_ensure_compute_begin(struct nvk_cmd_buffer *cmd)
+{
+   cmd->used_compute = true;
+   if (!cmd->need_compute_begin)
+      return;
+   cmd->need_compute_begin = false;
+
+   if (nvk_opt_lazy_cb_inv_enabled()) {
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+      if (nvk_cmd_buffer_compute_cls(cmd) >= MAXWELL_COMPUTE_B &&
+          nvk_cmd_buffer_compute_cls(cmd) < AMPERE_COMPUTE_B) {
+         P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
+      }
+      P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
+         .constant = CONSTANT_TRUE,
+      });
+      return;
+   }
+
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
+   if (nvk_cmd_buffer_compute_cls(cmd) >= MAXWELL_COMPUTE_B) {
+      P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
+   }
+   P_IMMD(p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
+      .lines = LINES_ALL,
+   });
+   P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
+      .lines = LINES_ALL,
+   });
+   P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
+      .constant = CONSTANT_TRUE,
+   });
+}
+
+void
 nvk_cmd_buffer_begin_compute(struct nvk_cmd_buffer *cmd,
                              const VkCommandBufferBeginInfo *pBeginInfo)
 {
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
-      if (nvk_cmd_buffer_compute_cls(cmd) >= MAXWELL_COMPUTE_B) {
-         P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
-      }
-      P_IMMD(p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
-         .lines = LINES_ALL,
-      });
-      P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
-         .lines = LINES_ALL,
-      });
+      cmd->need_compute_begin = true;
+      if (!nvk_lazy_subc_begin_enabled())
+         nvk_cmd_ensure_compute_begin(cmd);
    }
 }
 
@@ -158,6 +188,8 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
                         uint32_t base_workgroup[3],
                         uint32_t global_size[3])
 {
+   nvk_cmd_ensure_compute_begin(cmd);
+
    struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
 
    nvk_cmd_flush_image_heap(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -203,6 +235,19 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
     */
    assert(root_size % min_cbuf_alignment == 0);
 
+   /* Allocate QMD (256 B aligned) before root_desc (64 B aligned) so root_desc
+    * packs immediately after Qmd5_0 (384 B) without leaving a 128 B alignment hole. */
+   uint64_t qmd_addr = 0;
+   void *qmd_map = NULL;
+   if (shader != NULL) {
+      result = nvk_cmd_buffer_alloc_qmd(cmd, qmd_size_B, 0x100,
+                                        &qmd_addr, &qmd_map);
+      if (unlikely(result != VK_SUCCESS))
+         return result;
+      if (unlikely(nvk_diag_barriers_enabled()))
+         nvk_diag_barriers_record_cmdup_cat(1, qmd_size_B);
+   }
+
    void *root_desc_map;
    uint64_t root_desc_addr;
    result = nvk_cmd_buffer_upload_alloc(cmd, root_size, min_cbuf_alignment,
@@ -212,10 +257,16 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
 
    memcpy(root_desc_map, root, root_size);
 
-   uint64_t qmd_addr = 0;
+   if (unlikely(nvk_diag_barriers_enabled())) {
+      nvk_diag_barriers_record_cmdup_cat(0, (uint32_t)root_size);
+      if (desc == &cmd->state.cs.descriptors)
+         nvk_diag_barriers_record_dispatch(root_desc_addr_out != NULL, false, false);
+   }
+
    if (shader != NULL) {
       struct nak_qmd_info qmd_info = {
          .addr = shader->hdr_addr,
+         .code_size = shader->code_size,
          .smem_size = shader->info.cs.smem_size,
          .global_size = {
             global_size[0],
@@ -258,13 +309,6 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
       uint32_t qmd[NAK_MAX_QMD_DWORDS];
       assert(qmd_size_B <= sizeof(qmd));
       nak_fill_qmd(&pdev->info, &shader->info, &qmd_info, qmd, qmd_size_B);
-
-      void *qmd_map;
-      result = nvk_cmd_buffer_alloc_qmd(cmd, qmd_size_B, 0x100,
-                                        &qmd_addr, &qmd_map);
-      if (unlikely(result != VK_SUCCESS))
-         return result;
-
       memcpy(qmd_map, qmd, qmd_size_B);
    }
 
@@ -273,6 +317,17 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
       *root_desc_addr_out = root_desc_addr;
 
    return VK_SUCCESS;
+}
+
+static bool
+nvk_opt_compact_cs_root_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_OPT_COMPACT_CS_ROOT");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
 }
 
 VkResult
@@ -284,9 +339,16 @@ nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
 {
    const struct nvk_descriptor_state *desc = &state->cs.descriptors;
    STATIC_ASSERT((sizeof(desc->root) & 0xff) == 0);
+   const size_t compact_sz =
+      offsetof(struct nvk_root_descriptor_table, dynamic_buffers);
+   STATIC_ASSERT((offsetof(struct nvk_root_descriptor_table, dynamic_buffers) & 0xff) == 0);
+   const size_t root_size =
+      (nvk_opt_compact_cs_root_enabled() && !desc->has_dynamic_buffers)
+         ? compact_sz
+         : sizeof(desc->root);
 
    return nvk_cmd_upload_qmd(cmd, state->cs.shader, desc,
-                             desc->root, sizeof(desc->root),
+                             desc->root, root_size,
                              global_size,
                              qmd_addr_out, root_desc_addr_out);
 }
@@ -359,25 +421,40 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
    nvk_flush_compute_state(cmd, base_workgroup, global_size);
 
 #ifdef __APPLE__
-   if (diag_cs_on() && groupCountX == 120u && groupCountY == 75u) {
-      uint32_t idx = __atomic_fetch_add(&g_cs_diag_cnt, 1u, __ATOMIC_RELAXED);
-      if (idx < 30u) {
-         const struct nvk_shader *sh = cmd->state.cs.shader;
-         uint32_t qfam = cmd->vk.pool ? cmd->vk.pool->queue_family_index : 99u;
-         fprintf(stderr,
-                 "[cs-diag #%u] qfam=%u groups=%ux%ux%u local=%ux%ux%u "
-                 "slm=%u crs=%u smem=%u gpr=%u code=%u addr=0x%llx\n",
-                 idx, qfam, groupCountX, groupCountY, groupCountZ,
-                 sh ? sh->info.cs.local_size[0] : 0u,
-                 sh ? sh->info.cs.local_size[1] : 0u,
-                 sh ? sh->info.cs.local_size[2] : 0u,
-                 sh ? sh->info.slm_size : 0u,
-                 sh ? sh->info.crs_size : 0u,
-                 sh ? sh->info.cs.smem_size : 0u,
-                 sh ? (uint32_t)sh->info.num_gprs : 0u,
-                 sh ? sh->code_size : 0u,
-                 (unsigned long long)(sh ? sh->upload_addr : 0ULL));
-         fflush(stderr);
+   if (unlikely(diag_cs_on()) &&
+       ((groupCountX == 216u && groupCountY == 140u) ||
+        (groupCountX == 54u && groupCountY == 35u) ||
+        (groupCountX == 67u && groupCountY == 43u))) {
+      const struct nvk_shader *sh = cmd->state.cs.shader;
+      const uint64_t addr = sh ? sh->upload_addr : 0ULL;
+      static uint64_t s_seen_addrs[64];
+      static uint32_t s_seen_cnt = 0;
+      bool dup = false;
+      const uint32_t n = __atomic_load_n(&s_seen_cnt, __ATOMIC_RELAXED);
+      for (uint32_t i = 0; i < n && i < 64u; i++) {
+         if (s_seen_addrs[i] == addr) { dup = true; break; }
+      }
+      if (!dup && n < 64u) {
+         uint32_t idx = __atomic_fetch_add(&s_seen_cnt, 1u, __ATOMIC_RELAXED);
+         if (idx < 64u) {
+            s_seen_addrs[idx] = addr;
+            uint32_t qfam = cmd->vk.pool ? cmd->vk.pool->queue_family_index : 99u;
+            fprintf(stderr,
+                    "[cs-diag #%u] qfam=%u groups=%ux%ux%u local=%ux%ux%u "
+                    "slm=%u crs=%u smem=%u gpr=%u warps=%u code=%u addr=0x%llx\n",
+                    idx, qfam, groupCountX, groupCountY, groupCountZ,
+                    sh ? sh->info.cs.local_size[0] : 0u,
+                    sh ? sh->info.cs.local_size[1] : 0u,
+                    sh ? sh->info.cs.local_size[2] : 0u,
+                    sh ? sh->info.slm_size : 0u,
+                    sh ? sh->info.crs_size : 0u,
+                    sh ? sh->info.cs.smem_size : 0u,
+                    sh ? (uint32_t)sh->info.num_gprs : 0u,
+                    sh ? (uint32_t)sh->info.max_warps_per_sm : 0u,
+                    sh ? sh->code_size : 0u,
+                    (unsigned long long)addr);
+            fflush(stderr);
+         }
       }
    }
 #endif
@@ -431,6 +508,8 @@ nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
                            uint32_t groupCountY,
                            uint32_t groupCountZ)
 {
+   nvk_cmd_ensure_compute_begin(cmd);
+
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 
    uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };
@@ -496,13 +575,131 @@ nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
       root.printf_buffer_addr = bo->va->addr;
    }
 
-   nvk_cmd_dispatch_with_root(cmd, shader, &root, sizeof(root),
+   const size_t root_sz = nvk_opt_compact_cs_root_enabled()
+      ? offsetof(struct nvk_root_descriptor_table, dynamic_buffers)
+      : sizeof(root);
+   nvk_cmd_dispatch_with_root(cmd, shader, &root, root_sz,
                               groupCountX, groupCountY, groupCountZ);
+}
+
+bool
+nvk_mme_dispatch_indirect_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_MME_DISPATCH_INDIRECT");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_mme_dispatch_dma_write_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_MME_DISPATCH_DMA_WRITE");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+void
+nvk_mme_dispatch_indirect(struct mme_builder *b)
+{
+   if (b->devinfo->cls_eng3d < TURING_A ||
+       b->devinfo->cls_compute < AMPERE_COMPUTE_B)
+      return;
+
+   /* Load all caller-pushed params before any early exit to drain the FIFO. */
+   struct mme_value64 dispatch_addr = mme_load_addr64(b);
+   struct mme_value64 root_gc_addr = mme_load_addr64(b);
+   struct mme_value64 qmd_grid_addr = mme_load_addr64(b);
+   struct mme_value qmd_pcas = mme_load(b);
+   struct mme_value launch_dma = mme_load(b);
+
+   mme_tu104_read_fifoed(b, dispatch_addr, mme_imm(3));
+   mme_free_reg64(b, dispatch_addr);
+
+   struct mme_value gx = mme_load(b);
+   struct mme_value gy = mme_load(b);
+   struct mme_value gz = mme_load(b);
+
+   mme_exit_if(b, ieq, gx, mme_zero());
+   mme_exit_if(b, ieq, gy, mme_zero());
+   mme_exit_if(b, ieq, gz, mme_zero());
+
+   if (nvk_mme_dispatch_dma_write_enabled()) {
+      mme_dwrite(b, mme_imm(0), gx);
+      mme_dwrite(b, mme_imm(1), gy);
+      mme_dwrite(b, mme_imm(2), gz);
+
+      /* Copy #1: 3 dwords (gx, gy, gz) -> root_desc.cs.group_count */
+      mme_mthd(b, 0x0550 /* SET_MME_MEM_ADDRESS_A */);
+      mme_emit_addr64(b, root_gc_addr);
+      mme_emit(b, mme_imm(0)); /* 0x0558 SET_MME_DATA_RAM_ADDRESS */
+      mme_mthd(b, 0x0564 /* MME_DMA_WRITE */);
+      mme_emit(b, mme_imm(3));
+
+      /* Copy #2: 3 dwords (gx, gy, gz) -> QMD grid dims */
+      mme_mthd(b, 0x0550 /* SET_MME_MEM_ADDRESS_A */);
+      mme_emit_addr64(b, qmd_grid_addr);
+      mme_emit(b, mme_imm(0)); /* 0x0558 SET_MME_DATA_RAM_ADDRESS */
+      mme_mthd(b, 0x0564 /* MME_DMA_WRITE */);
+      mme_emit(b, mme_imm(3));
+
+      /* Order MME DMA writes before SEND_PCAS2 */
+      mme_mthd(b, 0x0dec /* MME_DMA_WRITE_METHOD_BARRIER */);
+      mme_emit(b, mme_imm(0));
+   } else {
+      /* Copy #1: 12 B (gx, gy, gz) -> root_desc.cs.group_count */
+      mme_mthd(b, NVA0C0_LINE_LENGTH_IN);
+      mme_emit(b, mme_imm(12));
+      mme_emit(b, mme_imm(1));
+      mme_emit_addr64(b, root_gc_addr);
+      mme_mthd(b, NVA0C0_LAUNCH_DMA);
+      mme_emit(b, launch_dma);
+      mme_mthd(b, NVA0C0_LOAD_INLINE_DATA);
+      mme_emit(b, gx);
+      mme_mthd(b, NVA0C0_LOAD_INLINE_DATA);
+      mme_emit(b, gy);
+      mme_mthd(b, NVA0C0_LOAD_INLINE_DATA);
+      mme_emit(b, gz);
+
+      /* Copy #2: 12 B (gx, gy, gz) -> QMD grid dims */
+      mme_mthd(b, NVA0C0_LINE_LENGTH_IN);
+      mme_emit(b, mme_imm(12));
+      mme_emit(b, mme_imm(1));
+      mme_emit_addr64(b, qmd_grid_addr);
+      mme_mthd(b, NVA0C0_LAUNCH_DMA);
+      mme_emit(b, launch_dma);
+      mme_mthd(b, NVA0C0_LOAD_INLINE_DATA);
+      mme_emit(b, gx);
+      mme_mthd(b, NVA0C0_LOAD_INLINE_DATA);
+      mme_emit(b, gy);
+      mme_mthd(b, NVA0C0_LOAD_INLINE_DATA);
+      mme_emit(b, gz);
+   }
+
+   /* Launch QMD */
+   mme_mthd(b, NVA0C0_SEND_PCAS_A);
+   mme_emit(b, qmd_pcas);
+   mme_mthd(b, NVC6C0_SEND_SIGNALING_PCAS2_B);
+   mme_emit(b, mme_imm(NVC6C0_SEND_SIGNALING_PCAS2_B_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE));
+
+   mme_free_reg(b, gx);
+   mme_free_reg(b, gy);
+   mme_free_reg(b, gz);
+   mme_free_reg(b, launch_dma);
+   mme_free_reg(b, qmd_pcas);
+   mme_free_reg64(b, qmd_grid_addr);
+   mme_free_reg64(b, root_gc_addr);
 }
 
 static void
 nvk_cmd_compute_indirect_copy(struct nvk_cmd_buffer *cmd, uint64_t dst_addr,
-                              uint64_t src_addr, uint32_t size)
+                              uint64_t src_addr, uint32_t size,
+                              bool sysmembar_disable)
 {
    /* The size granuality of I2M is in byte and can support unaligned addresses.
     * We allow those cases here.
@@ -517,6 +714,7 @@ nvk_cmd_compute_indirect_copy(struct nvk_cmd_buffer *cmd, uint64_t dst_addr,
    P_NVA0C0_LAUNCH_DMA(p, {
       .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
       .completion_type = COMPLETION_TYPE_FLUSH_ONLY,
+      .sysmembar_disable = false,
    });
    nv_push_update_count(p, DIV_ROUND_UP(size, 4));
    nvk_cmd_buffer_push_indirect(cmd, src_addr, ALIGN_POT(size, 4));
@@ -537,6 +735,42 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    uint32_t global_size[3] = { 0, 0, 0 };
    nvk_flush_compute_state(cmd, base_workgroup, global_size);
 
+#ifdef __APPLE__
+   if (unlikely(diag_cs_on())) {
+      const struct nvk_shader *sh = cmd->state.cs.shader;
+      if (sh && sh->info.num_gprs >= 64) {
+         const uint64_t addr = sh->upload_addr;
+         static uint64_t s_ind_addrs[64];
+         static uint32_t s_ind_cnt = 0;
+         bool dup = false;
+         const uint32_t n = __atomic_load_n(&s_ind_cnt, __ATOMIC_RELAXED);
+         for (uint32_t i = 0; i < n && i < 64u; i++) {
+            if (s_ind_addrs[i] == addr) { dup = true; break; }
+         }
+         if (!dup && n < 64u) {
+            uint32_t idx = __atomic_fetch_add(&s_ind_cnt, 1u, __ATOMIC_RELAXED);
+            if (idx < 64u) {
+               s_ind_addrs[idx] = addr;
+               uint32_t qfam = cmd->vk.pool ? cmd->vk.pool->queue_family_index : 99u;
+               fprintf(stderr,
+                       "[cs-ind-diag #%u] qfam=%u local=%ux%ux%u "
+                       "slm=%u crs=%u smem=%u gpr=%u warps=%u code=%u addr=0x%llx\n",
+                       idx, qfam,
+                       sh->info.cs.local_size[0],
+                       sh->info.cs.local_size[1],
+                       sh->info.cs.local_size[2],
+                       sh->info.slm_size, sh->info.crs_size,
+                       sh->info.cs.smem_size,
+                       (uint32_t)sh->info.num_gprs,
+                       (uint32_t)sh->info.max_warps_per_sm,
+                       sh->code_size, (unsigned long long)addr);
+               fflush(stderr);
+            }
+         }
+      }
+   }
+#endif
+
    uint64_t qmd_addr = 0, root_desc_addr = 0;
    VkResult result = nvk_cmd_flush_cs_qmd(cmd, &cmd->state, global_size,
                                           &qmd_addr, &root_desc_addr);
@@ -545,10 +779,64 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
       return;
    }
 
+   const bool has_cs_inv_query =
+      cmd->state.cs.active_compute_invocations_query ||
+      (cmd->state.inherited_pipeline_statistics &
+       VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
+   const bool upload_is_vram =
+      cmd->upload_mem != NULL &&
+      (cmd->upload_mem->mem->flags & NVKMD_MEM_LOCAL) != 0;
+   const uint64_t root_desc_group_count_addr =
+      root_desc_addr +
+      offsetof(struct nvk_root_descriptor_table, cs.group_count);
+
+   struct nak_qmd_dispatch_size_layout qmd_layout =
+      nak_get_qmd_dispatch_size_layout(&pdev->nvkmd->dev_info);
+
+   assert(qmd_layout.x_start % 32 == 0 &&
+          qmd_layout.x_end == qmd_layout.x_start + 32);
+
+   /* Sanity check that we have a granuality in byte at the very least */
+   assert(qmd_layout.x_start % 8 == 0 &&
+          qmd_layout.x_end % 8 == 0 &&
+          qmd_layout.y_start % 8 == 0 &&
+          qmd_layout.y_end % 8 == 0 &&
+          qmd_layout.z_start % 8 == 0 &&
+          qmd_layout.z_end % 8 == 0);
+
+   if (nvk_mme_dispatch_indirect_enabled() &&
+       !has_cs_inv_query &&
+       nvk_cmd_buffer_compute_cls(cmd) >= AMPERE_COMPUTE_B &&
+       (nvk_cmd_buffer_queue_flags(cmd) & VK_QUEUE_GRAPHICS_BIT) &&
+       qmd_layout.z_start == qmd_layout.y_start + 32) {
+      static int logged_once = 0;
+      if (!__atomic_exchange_n(&logged_once, 1, __ATOMIC_RELAXED)) {
+         fprintf(stderr,
+                 "[nvk-mme] NVK_MME_DISPATCH_INDIRECT active (upload_vram=%d)\n",
+                 (int)upload_is_vram);
+      }
+      uint32_t launch_dma = 0;
+      V_NVA0C0_LAUNCH_DMA(launch_dma, {
+         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
+         .completion_type = COMPLETION_TYPE_FLUSH_ONLY,
+         .sysmembar_disable = false,
+      });
+      const uint64_t qmd_grid_addr = qmd_addr + qmd_layout.x_start / 8;
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 9);
+      P_1INC(p, NVC7C0, CALL_MME_MACRO(NVK_MME_DISPATCH_INDIRECT));
+      P_INLINE_DATA(p, dispatch_addr >> 32);
+      P_INLINE_DATA(p, dispatch_addr);
+      P_INLINE_DATA(p, root_desc_group_count_addr >> 32);
+      P_INLINE_DATA(p, root_desc_group_count_addr);
+      P_INLINE_DATA(p, qmd_grid_addr >> 32);
+      P_INLINE_DATA(p, qmd_grid_addr);
+      P_INLINE_DATA(p, qmd_addr >> 8);
+      P_INLINE_DATA(p, launch_dma);
+      return;
+   }
+
    /* First, only emit this if we have a compute shader invocations query */
-   if (cmd->state.cs.active_compute_invocations_query ||
-       cmd->state.inherited_pipeline_statistics &
-          VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
+   if (has_cs_inv_query) {
 
       /* We split the command buffer, first to load the indirect values and then
        * the local size is pushed on the new command buffer.
@@ -570,49 +858,34 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    }
 
    /* Then we update the root table with the group count */
-   const uint64_t root_desc_group_count_addr =
-      root_desc_addr +
-      offsetof(struct nvk_root_descriptor_table, cs.group_count);
    nvk_cmd_compute_indirect_copy(cmd, root_desc_group_count_addr,
                                  dispatch_addr,
-                                 sizeof(VkDispatchIndirectCommand));
+                                 sizeof(VkDispatchIndirectCommand),
+                                 upload_is_vram);
 
    /* Now we are update the QMD */
-   struct nak_qmd_dispatch_size_layout qmd_layout =
-      nak_get_qmd_dispatch_size_layout(&pdev->nvkmd->dev_info);
-
-   assert(qmd_layout.x_start % 32 == 0 &&
-          qmd_layout.x_end == qmd_layout.x_start + 32);
-
-   /* Sanity check that we have a granuality in byte at the very least */
-   assert(qmd_layout.x_start % 8 == 0 &&
-          qmd_layout.x_end % 8 == 0 &&
-          qmd_layout.y_start % 8 == 0 &&
-          qmd_layout.y_end % 8 == 0 &&
-          qmd_layout.z_start % 8 == 0 &&
-          qmd_layout.z_end % 8 == 0);
-
    if (qmd_layout.z_start == qmd_layout.y_start + 32) {
       /* In case the layout is aligned to 32-bit we can do it in one copy (Turing+) */
       nvk_cmd_compute_indirect_copy(cmd, qmd_addr + qmd_layout.x_start / 8,
                                     dispatch_addr,
-                                    sizeof(VkDispatchIndirectCommand));
+                                    sizeof(VkDispatchIndirectCommand),
+                                    upload_is_vram);
    } else {
       /* In case the layout is not aligned to 32-bit, do partial copies */
       nvk_cmd_compute_indirect_copy(
          cmd, qmd_addr + qmd_layout.x_start / 8,
          dispatch_addr + offsetof(struct VkDispatchIndirectCommand, x),
-         sizeof(uint32_t));
+         sizeof(uint32_t), upload_is_vram);
 
       nvk_cmd_compute_indirect_copy(
          cmd, qmd_addr + qmd_layout.y_start / 8,
          dispatch_addr + offsetof(struct VkDispatchIndirectCommand, y),
-         sizeof(uint16_t));
+         sizeof(uint16_t), upload_is_vram);
 
       nvk_cmd_compute_indirect_copy(
          cmd, qmd_addr + qmd_layout.z_start / 8,
          dispatch_addr + offsetof(struct VkDispatchIndirectCommand, z),
-         sizeof(uint16_t));
+         sizeof(uint16_t), upload_is_vram);
    };
 
    /* Finally we schedule the QMD */
@@ -637,6 +910,8 @@ nvk_cmd_dispatch_rt(struct nvk_cmd_buffer *cmd,
                     uint32_t groupCountY,
                     uint32_t groupCountZ)
 {
+   nvk_cmd_ensure_compute_begin(cmd);
+
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    struct nvk_descriptor_state *desc = &cmd->state.rt.descriptors;
 
@@ -836,6 +1111,8 @@ nvk_cmd_dispatch_rt_indirect(struct nvk_cmd_buffer *cmd,
                              uint64_t indirect_addr,
                              bool is_indirect2)
 {
+   nvk_cmd_ensure_compute_begin(cmd);
+
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    struct nvk_descriptor_state *desc = &cmd->state.rt.descriptors;

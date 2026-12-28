@@ -36,7 +36,220 @@ nvk_cmd_upload_vram_enabled(void)
    return cached != 0;
 }
 
+bool
+nvk_cmd_push_vram_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("NVK_CMD_PUSH_VRAM");
+      if (e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T'))
+         cached = 1;
+      else
+         cached = 0; /* Opt-in only: SYNC_WAIT drains GR0 and adds +190 MB/s pex_drx */
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_cmd_upload_gart_ro_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("NVK_CMD_UPLOAD_GART_RO");
+      if (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F')) {
+         cached = 0;
+      } else if (e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T')) {
+         cached = 1;
+      } else {
+         const char *ev = getenv("NVK_CMD_UPLOAD_VRAM");
+         if (ev && (ev[0] == '0' || ev[0] == 'n' || ev[0] == 'N' || ev[0] == 'f' || ev[0] == 'F'))
+            cached = 1; /* Fall back to GART_RO when VRAM upload is explicitly disabled */
+         else
+            cached = 0; /* Default to VRAM upload slabs (proven +15-30% FPS vs GART_RO) */
+      }
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_cmd_bar1_slab_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("NVK_CMD_BAR1_SLAB");
+      if (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F')) {
+         cached = 0;
+      } else if (e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T')) {
+         cached = 1;
+      } else {
+         cached = 0; /* Prefer 3 GB/s COPY5 VRAM slabs over BAR1 MMIO writes */
+      }
+   }
+   return cached != 0;
+}
+
+static bool
+nvk_cmd_push_bar1_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("NVK_CMD_PUSH_BAR1");
+      if (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N' || e[0] == 'f' || e[0] == 'F'))
+         cached = 0;
+      else
+         cached = 1;
+   }
+   return cached != 0;
+}
+
+static struct nvk_cmd_host_slab *
+nvk_cmd_host_slab_create(size_t size)
+{
+   struct nvk_cmd_host_slab *slab = malloc(sizeof(*slab));
+   if (!slab)
+      return NULL;
+   void *ptr = NULL;
+   if (posix_memalign(&ptr, 4096, size) != 0 || !ptr) {
+      free(slab);
+      return NULL;
+   }
+   slab->refcnt = 1;
+   slab->ptr = ptr;
+   return slab;
+}
+
+static inline void
+nvk_cmd_host_slab_ref(struct nvk_cmd_host_slab *slab)
+{
+   __atomic_add_fetch(&slab->refcnt, 1, __ATOMIC_RELAXED);
+}
+
+void
+nvk_cmd_host_slab_unref(struct nvk_cmd_host_slab *slab)
+{
+   if (slab && __atomic_sub_fetch(&slab->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+      free(slab->ptr);
+      free(slab);
+   }
+}
+
 #define NVK_CMD_SLAB_SIZE (2U << 20) /* 2 MiB huge-page slab = 32 x 64 KiB chunks */
+
+static VkResult
+nvk_cmd_alloc_bar1_slab_chunk(struct nvk_device *dev,
+                              struct vk_object_base *log_obj,
+                              struct nvk_cmd_mem *mem,
+                              bool is_push)
+{
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&dev->cmd_slab_mtx);
+   struct nvkmd_mem **slab_ptr = is_push ? &dev->cmd_push_bar1_slab : &dev->cmd_upload_bar1_slab;
+   struct nvk_cmd_host_slab **host_ptr = is_push ? &dev->cmd_push_host_slab : &dev->cmd_upload_host_slab;
+   uint32_t *used_ptr = is_push ? &dev->cmd_push_bar1_used_B : &dev->cmd_upload_bar1_used_B;
+
+   if (*slab_ptr == NULL || *host_ptr == NULL ||
+       *used_ptr + NVK_CMD_MEM_SIZE > NVK_CMD_SLAB_SIZE) {
+      if (!nvkmd_nvgpu_bar1_has_headroom(dev->nvkmd, NVK_CMD_SLAB_SIZE)) {
+         simple_mtx_unlock(&dev->cmd_slab_mtx);
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
+      struct nvkmd_mem *bar1_slab = NULL;
+      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, log_obj,
+                                          NVK_CMD_SLAB_SIZE, NVK_CMD_SLAB_SIZE,
+                                          NVKMD_MEM_VRAM, NVKMD_MEM_MAP_WR,
+                                          &bar1_slab);
+      if (result == VK_SUCCESS) {
+         struct nvk_cmd_host_slab *host_slab = nvk_cmd_host_slab_create(NVK_CMD_SLAB_SIZE);
+         if (!host_slab) {
+            nvkmd_mem_unref(bar1_slab);
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         } else {
+            if (*slab_ptr)
+               nvkmd_mem_unref(*slab_ptr);
+            if (*host_ptr)
+               nvk_cmd_host_slab_unref(*host_ptr);
+            *slab_ptr = bar1_slab;
+            *host_ptr = host_slab;
+            *used_ptr = 0;
+         }
+      }
+   }
+   if (result == VK_SUCCESS) {
+      nvkmd_mem_ref(*slab_ptr);
+      nvk_cmd_host_slab_ref(*host_ptr);
+      mem->mem = *slab_ptr;
+      mem->host_slab = *host_ptr;
+      mem->staging_mem = NULL;
+      mem->mem_offset_B = *used_ptr;
+      *used_ptr += NVK_CMD_MEM_SIZE;
+   }
+   simple_mtx_unlock(&dev->cmd_slab_mtx);
+   return result;
+}
+
+static VkResult
+nvk_cmd_alloc_push_gart_slab_chunk(struct nvk_device *dev,
+                                   struct vk_object_base *log_obj,
+                                   struct nvk_cmd_mem *mem)
+{
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&dev->cmd_slab_mtx);
+   if (dev->cmd_push_gart_slab == NULL ||
+       dev->cmd_push_slab_used_B + NVK_CMD_MEM_SIZE > NVK_CMD_SLAB_SIZE) {
+      struct nvkmd_mem *slab = NULL;
+      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, log_obj,
+                                          NVK_CMD_SLAB_SIZE, NVK_CMD_SLAB_SIZE,
+                                          NVKMD_MEM_GART | NVKMD_MEM_COHERENT,
+                                          NVKMD_MEM_MAP_WR, &slab);
+      if (result == VK_SUCCESS) {
+         if (dev->cmd_push_gart_slab)
+            nvkmd_mem_unref(dev->cmd_push_gart_slab);
+         dev->cmd_push_gart_slab = slab;
+         dev->cmd_push_slab_used_B = 0;
+      }
+   }
+   if (result == VK_SUCCESS) {
+      nvkmd_mem_ref(dev->cmd_push_gart_slab);
+      mem->mem = dev->cmd_push_gart_slab;
+      mem->staging_mem = NULL;
+      mem->mem_offset_B = dev->cmd_push_slab_used_B;
+      dev->cmd_push_slab_used_B += NVK_CMD_MEM_SIZE;
+   }
+   simple_mtx_unlock(&dev->cmd_slab_mtx);
+   return result;
+}
+
+static VkResult
+nvk_cmd_alloc_upload_ro_slab_chunk(struct nvk_device *dev,
+                                   struct vk_object_base *log_obj,
+                                   struct nvk_cmd_mem *mem)
+{
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&dev->cmd_slab_mtx);
+   if (dev->cmd_upload_ro_slab == NULL ||
+       dev->cmd_upload_ro_used_B + NVK_CMD_MEM_SIZE > NVK_CMD_SLAB_SIZE) {
+      struct nvkmd_mem *slab = NULL;
+      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, log_obj,
+                                          NVK_CMD_SLAB_SIZE, NVK_CMD_SLAB_SIZE,
+                                          NVKMD_MEM_GART | NVKMD_MEM_GART_CACHED_RO,
+                                          NVKMD_MEM_MAP_WR, &slab);
+      if (result == VK_SUCCESS) {
+         if (dev->cmd_upload_ro_slab)
+            nvkmd_mem_unref(dev->cmd_upload_ro_slab);
+         dev->cmd_upload_ro_slab = slab;
+         dev->cmd_upload_ro_used_B = 0;
+      }
+   }
+   if (result == VK_SUCCESS) {
+      nvkmd_mem_ref(dev->cmd_upload_ro_slab);
+      mem->mem = dev->cmd_upload_ro_slab;
+      mem->staging_mem = NULL;
+      mem->mem_offset_B = dev->cmd_upload_ro_used_B;
+      dev->cmd_upload_ro_used_B += NVK_CMD_MEM_SIZE;
+   }
+   simple_mtx_unlock(&dev->cmd_slab_mtx);
+   return result;
+}
 
 static VkResult
 nvk_cmd_alloc_vram_slab_chunk(struct nvk_device *dev,
@@ -98,13 +311,30 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
       return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
 
 #ifdef __APPLE__
-   if (!force_gart && nvk_cmd_upload_bar1_enabled()) {
-      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
-                                          NVK_CMD_MEM_SIZE, 0,
-                                          NVKMD_MEM_VRAM, NVKMD_MEM_MAP_WR,
-                                          &mem->mem);
-   } else if (!force_gart && nvk_cmd_upload_vram_enabled()) {
-      result = nvk_cmd_alloc_vram_slab_chunk(dev, &pool->vk.base, mem);
+   mem->is_push = force_gart;
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   const bool has_l2_inv =
+      (pdev->queue_families[pool->vk.queue_family_index].queue_flags &
+       (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0;
+   if (force_gart) {
+      if (nvk_cmd_bar1_slab_enabled() && nvk_cmd_push_bar1_enabled())
+         result = nvk_cmd_alloc_bar1_slab_chunk(dev, &pool->vk.base, mem, true);
+      if (result != VK_SUCCESS && nvk_cmd_push_vram_enabled())
+         result = nvk_cmd_alloc_vram_slab_chunk(dev, &pool->vk.base, mem);
+      if (result != VK_SUCCESS)
+         result = nvk_cmd_alloc_push_gart_slab_chunk(dev, &pool->vk.base, mem);
+   } else {
+      if (nvk_cmd_bar1_slab_enabled())
+         result = nvk_cmd_alloc_bar1_slab_chunk(dev, &pool->vk.base, mem, false);
+      else if (nvk_cmd_upload_bar1_enabled())
+         result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pool->vk.base,
+                                             NVK_CMD_MEM_SIZE, 0,
+                                             NVKMD_MEM_VRAM, NVKMD_MEM_MAP_WR,
+                                             &mem->mem);
+      if (result != VK_SUCCESS && has_l2_inv && nvk_cmd_upload_gart_ro_enabled())
+         result = nvk_cmd_alloc_upload_ro_slab_chunk(dev, &pool->vk.base, mem);
+      if (result != VK_SUCCESS && nvk_cmd_upload_vram_enabled())
+         result = nvk_cmd_alloc_vram_slab_chunk(dev, &pool->vk.base, mem);
    }
 #endif
    if (result != VK_SUCCESS) {
@@ -129,6 +359,8 @@ static void
 nvk_cmd_mem_destroy(struct nvk_cmd_pool *pool, struct nvk_cmd_mem *mem)
 {
 #ifdef __APPLE__
+   if (mem->host_slab)
+      nvk_cmd_host_slab_unref(mem->host_slab);
    if (mem->staging_mem)
       nvkmd_mem_unref(mem->staging_mem);
 #endif
@@ -247,8 +479,9 @@ nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool, bool force_gart,
 #endif
    if (unlikely(pdev->debug_flags & NVK_DEBUG_TRASH_MEMORY)) {
 #ifdef __APPLE__
-      void *dst = mem->staging_mem ? ((char *)mem->staging_mem->map + mem->mem_offset_B)
-                                   : ((char *)mem->mem->map + mem->mem_offset_B);
+      void *dst = mem->host_slab ? ((char *)mem->host_slab->ptr + mem->mem_offset_B)
+                                 : (mem->staging_mem ? ((char *)mem->staging_mem->map + mem->mem_offset_B)
+                                                     : ((char *)mem->mem->map + mem->mem_offset_B));
       memset(dst, 0xF1, NVK_CMD_MEM_SIZE);
 #else
       void *dst = mem->mem->map;

@@ -91,20 +91,23 @@ struct nvk_root_descriptor_table {
     * padding so they're appropriately aligned.
     */
 
+   /* Client push constants (placed before dynamic_buffers so compute
+    * dispatches without dynamic descriptors only upload 1024 B instead of 2048 B) */
+   uint8_t push[NVK_MAX_PUSH_SIZE];
+
    /* Dynamic buffer bindings (swizzled form of nvk_buffer_descriptor) */
    uint32_t dynamic_buffers[4][NVK_MAX_DYNAMIC_BUFFERS];
-
-   /* Client push constants */
-   uint8_t push[NVK_MAX_PUSH_SIZE];
 };
 
 /* helper macro for computing root descriptor byte offsets */
 #define nvk_root_descriptor_offset(member)\
    offsetof(struct nvk_root_descriptor_table, member)
 
-/* Push constants should be aligned properly */
-static_assert(nvk_root_descriptor_offset(push) % 8 == 0,
-              "Push constants should be aligned properly");
+/* Push constants and dynamic_buffers must stay 256-byte bank aligned */
+static_assert(nvk_root_descriptor_offset(push) % 0x100 == 0,
+              "Push constants should be 256-byte aligned");
+static_assert(nvk_root_descriptor_offset(dynamic_buffers) % 0x100 == 0,
+              "Dynamic buffers should be 256-byte aligned");
 
 #define nvk_hw_root_table_index(member)\
    (nvk_root_descriptor_offset(member) / NVK_HW_ROOT_TABLE_SIZE)
@@ -138,6 +141,7 @@ struct nvk_descriptor_state {
 
    struct nvk_descriptor_set_binding sets[NVK_MAX_SETS];
    uint32_t push_dirty;
+   bool has_dynamic_buffers;
 };
 
 #define nvk_descriptor_state_get_root(desc, member, dst) do { \
@@ -355,6 +359,14 @@ struct nvk_cmd_buffer {
    struct util_dynarray pushes;
 
    uint8_t prev_subc;
+   bool need_compute_begin;
+   bool need_graphics_begin;
+   bool used_compute;
+   bool used_graphics;
+
+   uint32_t *last_barrier_push_ptr;
+   uint32_t last_barrier_pushes_cnt;
+   uint32_t last_barrier_clean_mask;
 };
 
 VK_DEFINE_HANDLE_CASTS(nvk_cmd_buffer, vk.base, VkCommandBuffer,
@@ -404,6 +416,27 @@ void nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
                                    const VkCommandBufferBeginInfo *pBeginInfo);
 void nvk_cmd_buffer_begin_compute(struct nvk_cmd_buffer *cmd,
                                   const VkCommandBufferBeginInfo *pBeginInfo);
+
+bool nvk_lazy_subc_begin_enabled(void);
+bool nvk_opt_lazy_cb_inv_enabled(void);
+bool nvk_mme_dispatch_indirect_enabled(void);
+bool nvk_diag_barriers_enabled(void);
+void nvk_diag_barriers_record_dispatch(bool indirect, bool root_hit, bool root_only_gc_diff);
+void nvk_diag_barriers_record_push_desc(uint32_t bytes, bool dedup_hit);
+void nvk_diag_barriers_record_cmdup_cat(uint32_t cat, uint32_t bytes);
+void nvk_cmd_ensure_compute_begin(struct nvk_cmd_buffer *cmd);
+void nvk_cmd_ensure_graphics_begin(struct nvk_cmd_buffer *cmd);
+
+static inline bool
+nvk_ce_flush_gl_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("NVK_CE_FLUSH_GL");
+      cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   }
+   return cached != 0;
+}
 
 void nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd);
 void nvk_cmd_invalidate_compute_state(struct nvk_cmd_buffer *cmd);

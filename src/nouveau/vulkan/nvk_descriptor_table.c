@@ -72,6 +72,7 @@ nvk_descriptor_table_grow_locked(struct nvk_device *dev,
    table->free_table = new_free_table;
 
    table->alloc = new_alloc;
+   __atomic_fetch_add(&table->dirty_gen, 1ULL, __ATOMIC_RELEASE);
 
    return VK_SUCCESS;
 }
@@ -106,6 +107,7 @@ nvk_descriptor_table_init(struct nvk_device *dev,
    table->max_alloc = max_descriptor_count;
    table->next_desc = 0;
    table->free_count = 0;
+   table->dirty_gen = 1ULL;
 
    result = nvk_descriptor_table_grow_locked(dev, table, min_descriptor_count);
    if (result != VK_SUCCESS) {
@@ -156,6 +158,7 @@ nvk_descriptor_table_write_locked(struct nvk_device *dev,
                       (uint64_t)index * table->desc_size;
       nvk_upload_queue_upload(dev, &dev->upload, addr, desc_data, desc_size);
    }
+   __atomic_fetch_add(&table->dirty_gen, 1ULL, __ATOMIC_RELEASE);
 }
 
 static void

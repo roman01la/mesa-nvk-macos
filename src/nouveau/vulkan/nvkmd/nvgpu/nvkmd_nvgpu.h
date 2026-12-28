@@ -33,6 +33,28 @@ struct nvkmd_nvgpu_pdev {
 
 NVKMD_DECL_SUBCLASS(pdev, nvgpu);
 
+#define NVKMD_NVGPU_VA_CACHE_MAX       16384U
+#define NVKMD_NVGPU_VA_CACHE_HT_SIZE   32768U
+#define NVKMD_NVGPU_VA_CACHE_MAX_BYTES (32ULL << 30)
+
+struct nvkmd_nvgpu_va_cache_entry {
+   uint64_t va_addr;
+   uint64_t phys_or_iova;
+   uint64_t size_B;
+   enum nvkmd_va_flags flags;
+   uint8_t pte_kind;
+   uint8_t gart_cache_mode;
+   bool is_gart;
+   bool from_small_heap;
+   bool in_use;
+   uint32_t hash_bucket;
+   int32_t lru_prev;
+   int32_t lru_next;
+   int32_t hash_prev;
+   int32_t hash_next;
+   uint64_t lru_seq;
+};
+
 /* All logical devices sharing a broker connection see the same GPU VA
  * space. Keep allocation and replay reservations in a common domain. */
 struct nvkmd_nvgpu_domain {
@@ -46,6 +68,21 @@ struct nvkmd_nvgpu_domain {
    struct util_vma_heap replay_heap;
    uint64_t replay_start;
    uint64_t replay_end;
+
+   /* Bounded O(1) hash+LRU cache of mapped placed-image VAs to avoid per-frame MMU/TLB churn */
+   simple_mtx_t va_cache_lock;
+   bool va_cache_inited;
+   struct nvkmd_nvgpu_va_cache_entry va_cache[NVKMD_NVGPU_VA_CACHE_MAX];
+   int32_t va_cache_ht[NVKMD_NVGPU_VA_CACHE_HT_SIZE];
+   int32_t va_cache_lru_head; /* MRU */
+   int32_t va_cache_lru_tail; /* LRU */
+   int32_t va_cache_free_head;
+   uint32_t va_cache_cnt;
+   uint64_t va_cache_bytes;
+   uint64_t va_cache_seq;
+   uint64_t va_cache_hits;
+   uint64_t va_cache_misses;
+   uint64_t va_cache_evicts;
 };
 
 struct nvkmd_nvgpu_mem;
@@ -71,6 +108,7 @@ struct nvkmd_nvgpu_mem {
 
    bool is_gart;
    bool is_bar1;
+   bool bar1_shadowed;
    bool is_vram_shadow;
    uint8_t gart_cache_mode;
    uint64_t imported_export_id; /* Non-zero if imported via VK_KHR_external_memory_fd */
@@ -82,6 +120,9 @@ struct nvkmd_nvgpu_mem {
 
    /* VRAM-backed host-shadowed HOST_VISIBLE overflow state (is_vram_shadow == true) */
    struct list_head shadow_link;
+   struct list_head gart_diag_link;
+   bool gart_diag_linked;
+   uint8_t alloc_obj_type;
    pthread_mutex_t shadow_lock;
    void *shadow_client_map;      /* Active client Mach VM alias tracked via PROT_READ traps */
    uint64_t *shadow_dirty_bits;  /* 1 bit per NVK_VRAM_SHADOW_CHUNK_B (64 KB) chunk */
@@ -125,6 +166,10 @@ NVKMD_DECL_SUBCLASS(mem, nvgpu);
 struct nvkmd_nvgpu_va {
    struct nvkmd_va base;
    bool from_small_heap;
+   bool cache_eligible;
+   bool bound_is_gart;
+   uint8_t bound_gart_cache_mode;
+   uint64_t bound_phys_or_iova;
 };
 
 NVKMD_DECL_SUBCLASS(va, nvgpu);
@@ -138,6 +183,10 @@ struct nvkmd_nvgpu_exec_ctx {
    struct nvkmd_ctx base;
 
    NVGPUVkChannel *chan;
+   NVGPUVkSem idle_sem;
+   bool has_idle_sem;
+   bool had_exec;
+   uint64_t idle_seq;
    struct util_dynarray req_waits;   /* NVGPUVkSemOp */
    struct util_dynarray req_execs;   /* NVGPUGpfifoEntry */
    struct util_dynarray req_signals; /* NVGPUVkSemOp */
@@ -216,10 +265,27 @@ VkResult nvkmd_nvgpu_alloc_va(struct nvkmd_dev *dev,
                               uint64_t size_B, uint64_t align_B,
                               uint64_t fixed_addr, struct nvkmd_va **va_out);
 
+bool nvkmd_nvgpu_va_cache_acquire(struct nvkmd_dev *dev,
+                                  enum nvkmd_va_flags flags, uint8_t pte_kind,
+                                  uint64_t size_B, uint64_t align_B,
+                                  struct nvkmd_mem *mem, uint64_t mem_offset_B,
+                                  struct nvkmd_va **va_out);
+
+void nvkmd_nvgpu_va_cache_evict_phys(struct nvkmd_nvgpu_dev *dev,
+                                     uint64_t phys_start, uint64_t size_B,
+                                     bool is_gart);
+
+void nvkmd_nvgpu_va_cache_flush_all(struct nvkmd_nvgpu_dev *dev);
+
+void nvkmd_nvgpu_va_cache_dump_stats(void);
+
 VkResult nvkmd_nvgpu_create_ctx(struct nvkmd_dev *dev,
                                 struct vk_object_base *log_obj,
                                 enum nvkmd_engines engines,
                                 struct nvkmd_ctx **ctx_out);
+
+VkResult nvkmd_nvgpu_ctx_wait_idle_timeout(struct nvkmd_ctx *ctx,
+                                           uint32_t timeout_ms);
 
 struct vk_sync_type nvkmd_nvgpu_sync_get_type(void);
 struct nvkmd_nvgpu_sync *nvkmd_nvgpu_sync_from_vk(struct vk_sync *sync);
@@ -231,5 +297,9 @@ void nvkmd_nvgpu_diag_dump_mem(const char *tag);
 void nvkmd_nvgpu_set_ext_promo_callbacks(struct nvkmd_dev *dev,
                                          nvkmd_nvgpu_ext_promo_attach_fn attach_fn,
                                          nvkmd_nvgpu_ext_promo_detach_fn detach_fn);
+
+void nvkmd_nvgpu_ring_batch_begin(struct nvkmd_dev *dev);
+void nvkmd_nvgpu_ring_batch_end(struct nvkmd_dev *dev);
+uint32_t nvkmd_nvgpu_shadow_chunk_kb(void);
 
 #endif /* NVKMD_NVGPU_H */

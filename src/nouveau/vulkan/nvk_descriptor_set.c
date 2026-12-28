@@ -1438,12 +1438,13 @@ nvk_device_flush_vram_desc_pools(struct nvk_device *dev)
                const uint64_t off = (uint64_t)run_start << NVK_DESC_POOL_CHUNK_SHIFT;
                const uint64_t end = MIN2(pool->mem_size_B,
                                          (uint64_t)run_end << NVK_DESC_POOL_CHUNK_SHIFT);
-               result = nvk_upload_queue_upload(dev, &dev->upload,
-                                                pool->mem->va->addr + off,
-                                                (const char *)pool->host_mem + off,
-                                                end - off);
+               result = nvk_upload_queue_upload_disjoint(dev, &dev->upload,
+                                                         pool->mem->va->addr + off,
+                                                         (const char *)pool->host_mem + off,
+                                                         end - off);
                if (result != VK_SUCCESS)
                   goto out;
+               nvkmd_nvgpu_diag_record_desc_up(end - off);
                run_start = UINT32_MAX;
                run_end = 0;
             }
@@ -1466,12 +1467,13 @@ nvk_device_flush_vram_desc_pools(struct nvk_device *dev)
                const uint64_t off = (uint64_t)run_start << NVK_DESC_POOL_CHUNK_SHIFT;
                const uint64_t end = MIN2(pool->mem_size_B,
                                          (uint64_t)run_end << NVK_DESC_POOL_CHUNK_SHIFT);
-               result = nvk_upload_queue_upload(dev, &dev->upload,
-                                                pool->mem->va->addr + off,
-                                                (const char *)pool->host_mem + off,
-                                                end - off);
+               result = nvk_upload_queue_upload_disjoint(dev, &dev->upload,
+                                                         pool->mem->va->addr + off,
+                                                         (const char *)pool->host_mem + off,
+                                                         end - off);
                if (result != VK_SUCCESS)
                   goto out;
+               nvkmd_nvgpu_diag_record_desc_up(end - off);
                run_start = c;
                run_end = c + 1;
             }
@@ -1482,12 +1484,13 @@ nvk_device_flush_vram_desc_pools(struct nvk_device *dev)
          const uint64_t off = (uint64_t)run_start << NVK_DESC_POOL_CHUNK_SHIFT;
          const uint64_t end = MIN2(pool->mem_size_B,
                                    (uint64_t)run_end << NVK_DESC_POOL_CHUNK_SHIFT);
-         result = nvk_upload_queue_upload(dev, &dev->upload,
-                                          pool->mem->va->addr + off,
-                                          (const char *)pool->host_mem + off,
-                                          end - off);
+         result = nvk_upload_queue_upload_disjoint(dev, &dev->upload,
+                                                   pool->mem->va->addr + off,
+                                                   (const char *)pool->host_mem + off,
+                                                   end - off);
          if (result != VK_SUCCESS)
             goto out;
+         nvkmd_nvgpu_diag_record_desc_up(end - off);
       }
    }
 

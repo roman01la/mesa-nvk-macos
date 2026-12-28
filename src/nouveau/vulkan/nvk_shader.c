@@ -801,9 +801,55 @@ nvk_shader_get_shader_size(struct nvk_device *dev, struct nvk_shader *shader,
    return total_size;
 }
 
+static void
+nvk_shader_upload_stats_record(const struct nvk_shader *shader)
+{
+   static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+   static int init = 0;
+   static FILE *fp = NULL;
+
+   if (!init) {
+      pthread_mutex_lock(&mtx);
+      if (!init) {
+         const char *path = getenv("NVK_SHADER_UPLOAD_STATS");
+         if (path && path[0] != '\0') {
+            fp = fopen(path, "a");
+            if (fp)
+               setvbuf(fp, NULL, _IOLBF, 0);
+         }
+         init = 1;
+      }
+      pthread_mutex_unlock(&mtx);
+   }
+
+   if (!fp)
+      return;
+
+   const struct nak_shader_info *info = &shader->info;
+   pthread_mutex_lock(&mtx);
+   fprintf(fp,
+           "stage=%s gpr=%u warps=%u slm=%u spills_m=%u spills_r=%u "
+           "instrs=%u cyc=%llu code=%u smem=%u local=%ux%ux%u\n",
+           _mesa_shader_stage_to_string(info->stage),
+           (unsigned)info->num_gprs,
+           info->max_warps_per_sm,
+           info->slm_size,
+           info->num_spills_to_mem,
+           info->num_spills_to_reg,
+           info->num_instrs,
+           (unsigned long long)info->num_static_cycles,
+           shader->code_size,
+           info->stage == MESA_SHADER_COMPUTE ? info->cs.smem_size : 0u,
+           info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[0] : 0u,
+           info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[1] : 0u,
+           info->stage == MESA_SHADER_COMPUTE ? info->cs.local_size[2] : 0u);
+   pthread_mutex_unlock(&mtx);
+}
+
 static VkResult
 nvk_shader_upload(struct nvk_device *dev, struct nvk_shader *shader)
 {
+   nvk_shader_upload_stats_record(shader);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
    const bool has_mesh_gs_sph = shader->info.stage == MESA_SHADER_MESH &&
