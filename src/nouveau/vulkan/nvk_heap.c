@@ -26,6 +26,7 @@ nvk_heap_init(struct nvk_device *dev, struct nvk_heap *heap,
 
    assert(overalloc < NVK_MEM_ARENA_MIN_SIZE);
    heap->overalloc = overalloc;
+   heap->dirty_gen = 0;
    util_vma_heap_init(&heap->heap, 0, 0);
 
    return VK_SUCCESS;
@@ -150,6 +151,8 @@ nvk_heap_upload(struct nvk_device *dev, struct nvk_heap *heap,
          return result;
       }
    }
+
+   __atomic_fetch_add(&heap->dirty_gen, 1ULL, __ATOMIC_RELEASE);
 
    return VK_SUCCESS;
 }

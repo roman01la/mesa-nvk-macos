@@ -725,6 +725,39 @@ nvk_queue_submit_exec_locked(struct nvk_queue *queue,
 #ifdef __APPLE__
    if (prof) t_a = os_time_get_nano();
 #endif
+   if (submit->command_buffer_count > 0 &&
+       (queue->engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE))) {
+      const uint64_t cur_sh_gen =
+         __atomic_load_n(&dev->shader_heap.dirty_gen, __ATOMIC_ACQUIRE);
+      if (unlikely(cur_sh_gen != queue->last_shader_heap_gen)) {
+         uint32_t sh_push_data[6];
+         struct nv_push sh_push;
+         nv_push_init(&sh_push, sh_push_data, ARRAY_SIZE(sh_push_data),
+                      nvk_queue_subchannels_from_engines(queue->engines));
+         struct nv_push *sp = &sh_push;
+         if (queue->engines & NVKMD_ENGINE_COMPUTE) {
+            P_IMMD(sp, NVA0C0, INVALIDATE_SHADER_CACHES, {
+               .instruction = INSTRUCTION_TRUE,
+               .constant = CONSTANT_TRUE,
+            });
+         } else {
+            P_IMMD(sp, NVA097, INVALIDATE_SHADER_CACHES, {
+               .instruction = INSTRUCTION_TRUE,
+               .constant = CONSTANT_TRUE,
+            });
+         }
+         result = nvk_queue_push(queue, sp);
+         if (result != VK_SUCCESS) {
+#ifdef __APPLE__
+            if (ring_batched)
+               nvkmd_nvgpu_ring_batch_end(dev->nvkmd);
+#endif
+            return result;
+         }
+         queue->last_shader_heap_gen = cur_sh_gen;
+      }
+   }
+
    if (submit->command_buffer_count > 0 && nvk_opt_lazy_cb_inv_enabled() &&
        (queue->engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE))) {
       const uint64_t cur_img_gen =

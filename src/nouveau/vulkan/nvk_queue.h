@@ -63,6 +63,7 @@ struct nvk_queue {
    uint64_t last_cs_samplers_gen;
    uint64_t last_gfx_images_gen;
    uint64_t last_gfx_samplers_gen;
+   uint64_t last_shader_heap_gen;
 };
 
 static inline struct nvk_device *

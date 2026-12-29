@@ -83,9 +83,11 @@ struct nvk_bvh_header {
    uint32_t ttu_leaf_count;
 };
 
-/* For >12 leaves we have room for 12 counters and N-1 classification
- * words in one retired 2*N word sort buffer. */
-#define NVK_TTU_LEVELS 11u
+/* Support up to 31 12-wide levels for deeply skewed PLOC/LBVH BLASes.
+ * For 13..63 leaves, use_indirect is off so sort_buffer[0..1] provides
+ * >= 4*N words (>= 52 >= 31 + N); for >= 64 leaves, sort_buffer[0] alone
+ * holds 2*N words (>= 31 + N) and sort_buffer[1] holds >= 512 B (>= 31*16 B). */
+#define NVK_TTU_LEVELS 31u
 #define NVK_TTU_CLASSIFY 0xffffffffu
 #define NVK_TTU_BUILD_ALL 0xfffffffeu
 #define NVK_TTU_BUILD_TOP3 0xfffffffdu

@@ -138,8 +138,17 @@ nvk_ttu_build(VkCommandBuffer cb, struct vk_device *device,
    bool batch_has_indirect = false;
    if (ind_on && coop_on) {
       for (uint32_t i = 0; i < count; ++i) {
-         if (vk_get_as_geometry_type(states[i].build_info) == VK_GEOMETRY_TYPE_INSTANCES_KHR &&
-             states[i].leaf_node_count >= 32u) {
+         if (nvk_as_can_fast_ttu_refit(pdev, &states[i]))
+            continue;
+         const VkGeometryTypeKHR type = vk_get_as_geometry_type(states[i].build_info);
+         VK_FROM_HANDLE(vk_acceleration_structure, dst, states[i].build_info->dstAccelerationStructure);
+         struct nvk_ttu_layout l = nvk_ttu_destination(true, &states[i], dst);
+         const bool use_coop = l.levels > 1u &&
+                               type != VK_GEOMETRY_TYPE_INSTANCES_KHR &&
+                               (states[i].leaf_node_count <= 63u ||
+                                (count >= 4u && states[i].leaf_node_count <= 512u));
+         const bool use_top3 = !use_coop && l.levels > 3u;
+         if (l.offset && use_top3 && states[i].leaf_node_count >= 64u) {
             batch_has_indirect = true;
             break;
          }
@@ -159,13 +168,12 @@ nvk_ttu_build(VkCommandBuffer cb, struct vk_device *device,
          VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
          struct nvk_ttu_layout l = nvk_ttu_destination(true, state, dst);
          const bool use_coop = coop_on && l.levels > 1u &&
-                               count >= 4u &&
                                type != VK_GEOMETRY_TYPE_INSTANCES_KHR &&
-                               state->leaf_node_count <= 512u;
+                               (state->leaf_node_count <= 63u ||
+                                (count >= 4u && state->leaf_node_count <= 512u));
          const bool use_top3 = coop_on && !use_coop && l.levels > 3u;
          const bool use_indirect = ind_on && use_top3 &&
-                                   type == VK_GEOMETRY_TYPE_INSTANCES_KHR &&
-                                   state->leaf_node_count >= 32u;
+                                   state->leaf_node_count >= 64u;
          /* Small BLASes and single-node TLASes need only pass 0; cooperative builds need pass 0 + 1;
           * TOP3 fuses levels 0..2 into pass 1 (saving 2 global barriers) while keeping full SM fanout on levels 3+. */
          const unsigned max_pass = (l.levels == 1u) ? 0u :
@@ -204,7 +212,7 @@ nvk_ttu_build(VkCommandBuffer cb, struct vk_device *device,
             nodes = 1;
          } else if (level < l.levels) {
             for (unsigned d = 0; d < level; d++)
-               nodes = MIN2(nodes * 12u, l.nodes);
+               nodes = (uint32_t)MIN2((uint64_t)nodes * 12ull, (uint64_t)l.nodes);
          }
          const uint64_t indirect_va =
             use_indirect ? (state->build_info->scratchData.deviceAddress +

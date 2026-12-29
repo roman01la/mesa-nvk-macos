@@ -15,6 +15,7 @@ struct nvk_heap {
    struct nvk_mem_arena arena;
    uint32_t overalloc;
    struct util_vma_heap heap;
+   uint64_t dirty_gen;
 };
 
 VkResult nvk_heap_init(struct nvk_device *dev, struct nvk_heap *heap,
