@@ -107,5 +107,5 @@ export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_ROOT/compute/build:$NVGPU_ROOT/userspa
 export NVK_EXPERIMENTAL="dlss,dlss_backwards_compat"
 ```
 
-- **DART safety:** Always run live GPU tests (`vulkaninfo`, native verification binaries, `../real-vk-apps`) inside a single self-cleaning script that starts `nvgpu-brokerd` and halts it via `SIGTERM` on exit (confirming `[gsp] GSP RISC-V halted cleanly (CPUCTL=0x000002a0)`). Never `kill -9` `nvgpu-brokerd`.
+- **DART safety:** Always run live GPU tests (`vulkaninfo`, native verification binaries) inside a single self-cleaning script that starts `nvgpu-brokerd` and halts it via `SIGTERM` on exit (confirming `[gsp] GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)`). Never `kill -9` `nvgpu-brokerd`.
 - **Debugging shader compile failures:** Do not set `MESA_DEBUG=silent` when diagnosing `VK_ERROR_UNKNOWN` (`-13`) from pipeline creation; inspect stderr for NIR validation or NAK errors (`nvk_shader.c`).

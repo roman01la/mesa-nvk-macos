@@ -1,8 +1,8 @@
 # Mesa NVK for macOS Apple Silicon (`mesa-nvk-macos`)
 
-> **Full Setup Guide:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete end-to-end hardware, macOS/Recovery OS, firmware, Mesa NVK, and Windows gaming setup guide.
+> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete end-to-end hardware, macOS/Recovery OS, firmware, Mesa NVK, and Windows gaming setup guide, or install **[`NVGPU-macOS-1.2.6-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
 
-Fork of Mesa 27.0-devel adding a native macOS Apple Silicon backend (`nvkmd/nvgpu/`) to **NVK** (the open-source NVIDIA Vulkan 1.4 driver) backed by [`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext). Part of the four-repo Apple Silicon RTX 5070 eGPU stack alongside [`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext), [`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd), and [`win-stack`](https://github.com/roman01la/win-stack) (select Mesa NVK in `sikarugir-rtx5070` with `NVK_BACKEND=nvk`; `nvidia-linux-d3d12` is the default Windows DX12 backend).
+Fork of Mesa 27.0-devel adding a native macOS Apple Silicon backend (`nvkmd/nvgpu/`) to **NVK** (the open-source NVIDIA Vulkan 1.4 driver) backed by [`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext). Part of the five-repo Apple Silicon RTX 5070 eGPU stack alongside [`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext), [`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd), [`win-stack`](https://github.com/roman01la/win-stack), and [`nvgpu-installer`](https://github.com/roman01la/nvgpu-installer) (powering native macOS ARM64/Universal Vulkan applications via `nvgpu-brokerd` / `nvgpu run -- ./app`, while Windows Steam/DX11/DX12 gaming defaults to `nvidia-linux-d3d12` in `nv-vm`).
 
 Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `sm_120`, 12 GB GDDR7)** connected over USB4 / PCIe Gen4 x4 on macOS 15.6 Apple Silicon.
 
