@@ -231,9 +231,15 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
    uint64_t max_size = 0;
    const char *max_size_str;
 
+#ifdef __APPLE__
+   const bool db_cache_default = true;
+#else
+   const bool db_cache_default = false;
+#endif
+
    if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false)) {
       cache_type = DISK_CACHE_SINGLE_FILE;
-   } else if (debug_get_bool_option("MESA_DISK_CACHE_DATABASE", false)) {
+   } else if (debug_get_bool_option("MESA_DISK_CACHE_DATABASE", db_cache_default)) {
       cache_type = DISK_CACHE_DATABASE;
       /* Since switching the default cache to <mesa_shader_cache_db>, remove the
        * old cache folder if it hasn't been modified for more than 7 days.
@@ -288,9 +294,13 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
       }
    }
 
-   /* Default to 1GB for maximum cache size. */
+   /* Default to 4GB on macOS (1GB elsewhere) for maximum cache size. */
    if (max_size == 0) {
-      max_size = 1024*1024*1024;
+#ifdef __APPLE__
+      max_size = 4ULL * 1024 * 1024 * 1024;
+#else
+      max_size = 1024 * 1024 * 1024;
+#endif
    }
 
    /* Create main writable cache. */
