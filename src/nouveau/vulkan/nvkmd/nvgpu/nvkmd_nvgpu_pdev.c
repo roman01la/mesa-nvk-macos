@@ -21,7 +21,7 @@ nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
    if (nvgpu_vk_probe(&hw) != 0)
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
-   if (hw.pci_vendor_id != NVIDIA_VENDOR_ID || hw.pci_device_id != 0x2f04)
+   if (hw.pci_vendor_id != NVIDIA_VENDOR_ID || (hw.chipset & 0xfff0U) != 0x01b0U)
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    struct nvkmd_nvgpu_pdev *pdev = CALLOC_STRUCT(nvkmd_nvgpu_pdev);
@@ -38,7 +38,7 @@ nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
    info->device_id = hw.pci_device_id;
    info->chipset = hw.chipset;
    snprintf(info->device_name, sizeof(info->device_name), "%s", hw.device_name);
-   snprintf(info->chipset_name, sizeof(info->chipset_name), "GB205");
+   snprintf(info->chipset_name, sizeof(info->chipset_name), "GB20%u", hw.chipset & 0xfU);
 
    info->pci.domain = 0;
    info->pci.bus = hw.pci_bus;

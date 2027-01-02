@@ -1,6 +1,10 @@
-# Mesa NVK for macOS Apple Silicon (`mesa-nvk-macos`)
+# Mesa NVK for macOS Apple Silicon (`mesa-nvk-macos`) — Archived
 
-> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete end-to-end hardware, macOS/Recovery OS, firmware, Mesa NVK, and Windows gaming setup guide, or install **[`NVGPU-macOS-1.2.7-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
+> [!IMPORTANT]
+> **Archived Repository:** `mesa-nvk-macos` is retired and no longer used by the NVGPU macOS eGPU stack.
+> - **Windows DX11 / DX12 / Vulkan Gaming, Hardware Ray Tracing & DLSS 4:** Run via **[`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd)** (`nv-vm` + official NVIDIA `620.85.02` ARM64 ICD + native ARM64 VKD3D-Proton 3.2) and **[`win-stack`](https://github.com/roman01la/win-stack)**.
+> - **CUDA 13, PyTorch, Triton, ComfyUI, vLLM & Bare-Metal `sm_120` Compute:** Run via **[`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd)** (`nv-vm --compute` + universal `libcuda.dylib`) and **[`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext)** (`libcudart.dylib` / `libcublas.dylib` / `cuBLASLt` over `nvgpu-brokerd`).
+> - **Full Setup Guide & `.pkg` Installer:** See **[`nvgpu-apple-kext/README.md`](https://github.com/roman01la/nvgpu-apple-kext#readme)** and **[`nvgpu-installer`](https://github.com/roman01la/nvgpu-installer/releases/latest)**.
 
 Fork of Mesa 27.0-devel adding a native macOS Apple Silicon backend (`nvkmd/nvgpu/`) to **NVK** (the open-source NVIDIA Vulkan 1.4 driver) backed by [`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext). Part of the five-repo Apple Silicon RTX 5070 eGPU stack alongside [`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext), [`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd), [`win-stack`](https://github.com/roman01la/win-stack), and [`nvgpu-installer`](https://github.com/roman01la/nvgpu-installer) (powering native macOS ARM64/Universal Vulkan applications via `nvgpu-brokerd` / `nvgpu run -- ./app`, while Windows Steam/DX11/DX12 gaming defaults to `nvidia-linux-d3d12` in `nv-vm`).
 
